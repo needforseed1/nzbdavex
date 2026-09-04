@@ -14,7 +14,7 @@ export function ProviderScoreboard({ providers, window }: ProviderScoreboardProp
         <div className={styles.container}>
             <div className={styles.header}>
                 <h3 className={styles.title}>Providers</h3>
-                <div className={styles.sub}>Per-provider fetches, {window === "all" ? "all time" : `last ${window}`}</div>
+                <div className={styles.sub}>Per-provider fetch attempts, {window === "all" ? "retained history (up to 365 days)" : `last ${window}`}</div>
             </div>
 
             {providers.length === 0 ? (
@@ -26,8 +26,8 @@ export function ProviderScoreboard({ providers, window }: ProviderScoreboardProp
                         <tr>
                             <th>Provider</th>
                             <th className={styles.sparkCol}>Activity</th>
-                            <th className={styles.numCol}>Articles</th>
-                            <th className={styles.numCol}>Read</th>
+                            <th className={styles.numCol}>Attempts</th>
+                            <th className={styles.numCol}>Fetched</th>
                             <th className={styles.numCol}>Share</th>
                             <th className={styles.numCol}>Errors</th>
                             <th className={styles.numCol}>Retries</th>

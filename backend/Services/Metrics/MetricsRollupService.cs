@@ -9,8 +9,7 @@ namespace NzbWebDAV.Services.Metrics;
 /// <summary>
 /// Materializes per-minute and per-hour rollups from the raw SegmentFetch /
 /// ReadSession event tables. Runs once a minute, idempotently upserting the
-/// last fully-elapsed minute. On the hour boundary it folds the 60 finished
-/// minutes into ProviderHourly. Re-running any window is safe.
+/// last fully-elapsed minute and refreshing recent ProviderHourly buckets. Re-running any window is safe.
 /// </summary>
 public class MetricsRollupService(ProviderBytesTracker bytesTracker) : BackgroundService
 {
@@ -55,11 +54,6 @@ public class MetricsRollupService(ProviderBytesTracker bytesTracker) : Backgroun
         for (var minute = start; minute <= targetMinute; minute += OneMinute)
         {
             await RollupMinuteAsync(db, minute).ConfigureAwait(false);
-            if (minute % OneHour == 0 && minute > 0)
-            {
-                await RollupHourAsync(db, minute - OneHour).ConfigureAwait(false);
-                await RollupFailoverHourAsync(db, minute - OneHour).ConfigureAwait(false);
-            }
             _lastMinuteRolled = minute;
         }
 
@@ -68,6 +62,20 @@ public class MetricsRollupService(ProviderBytesTracker bytesTracker) : Backgroun
         // so re-runs (catch-up after restart) are idempotent: any closed minute
         // contributes at most once because DrainClosed pops the bucket.
         await ApplyByteCountersAsync(db, currentMinute).ConfigureAwait(false);
+
+        // Refresh the open hour as well as the previous one after bytes have been
+        // applied, so article/error counts and byte totals have the same freshness.
+        await RefreshRecentHoursAsync(db, targetMinute).ConfigureAwait(false);
+    }
+
+    internal static async Task RefreshRecentHoursAsync(MetricsDbContext db, long targetMinute)
+    {
+        var currentHour = FloorTo(targetMinute, OneHour);
+        for (var hour = currentHour - OneHour; hour <= currentHour; hour += OneHour)
+        {
+            await RollupHourAsync(db, hour).ConfigureAwait(false);
+            await RollupFailoverHourAsync(db, hour).ConfigureAwait(false);
+        }
     }
 
     private async Task ApplyByteCountersAsync(MetricsDbContext db, long currentMinute)

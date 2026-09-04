@@ -60,8 +60,7 @@ public class GetOverviewStatsController(
             window == GetOverviewStatsRequest.OverviewWindow.Last30Days ||
             window == GetOverviewStatsRequest.OverviewWindow.AllTime;
 
-        // Sessions live up to 90 d, so they work fine for every window. We keep using
-        // the raw ReadSessions table for sessions stats regardless of `useRollups`.
+        // Session totals cover completed reads retained for up to 90 days.
         var sessions = await metrics.ReadSessions
             .Where(x => x.EndedAt >= windowStart)
             .Select(x => new { x.StartedAt, x.EndedAt, x.DurationMs, x.BytesServed, x.FailoverSaves })
@@ -96,7 +95,14 @@ public class GetOverviewStatsController(
                 .Select(h => new { h.Hour, h.Provider, h.Articles, h.BytesFetched, h.Errors, h.Retries, h.FailoverSaves, h.SumDurationMs })
                 .ToListAsync().ConfigureAwait(false);
 
-            liveTiles = BuildLiveTiles(articlesLastMinute: 0, errorsLastMinute: 0);
+            var sinceMinute = nowMs - OneMinute;
+            var recent = await metrics.SegmentFetches
+                .Where(f => f.At >= sinceMinute)
+                .GroupBy(f => f.Status)
+                .Select(g => new { Status = g.Key, Count = g.LongCount() })
+                .ToListAsync().ConfigureAwait(false);
+            liveTiles = BuildLiveTiles(recent.Sum(x => x.Count),
+                recent.Where(x => x.Status != SegmentFetch.FetchStatus.Ok).Sum(x => x.Count));
             throughput = BuildThroughputFromHourly(hours.Select(h => (h.Hour, h.Articles, h.Errors, h.BytesFetched)), sessions.Select(s => (s.EndedAt, s.BytesServed)), bucketSize);
             providers = BuildProvidersFromHourly(hours, windowStart, bucketSize, nowMs, nicknamesByHost);
             latency = new GetOverviewStatsResponse.LatencyBlock();
@@ -133,7 +139,7 @@ public class GetOverviewStatsController(
 
             liveTiles = BuildLiveTiles(articlesLastMinute, errorsLastMinute);
             throughput = BuildThroughput(fetches.Select(f => (f.At, f.Status)), sessions.Select(s => (s.EndedAt, s.BytesServed)), bucketSize);
-            providers = BuildProviders(fetches, perMinuteBytes, windowStart, bucketSize, window, nicknamesByHost);
+            providers = BuildProviders(fetches, perMinuteBytes, windowStart, nowMs, nicknamesByHost);
             latency = BuildLatency(fetches.Where(f => f.Status == SegmentFetch.FetchStatus.Ok).Select(f => f.DurationMs));
             errors = BuildErrors(fetches.Select(f => f.Status));
             totalArticles = throughput.Sum(p => p.Articles);
@@ -149,6 +155,8 @@ public class GetOverviewStatsController(
                 failoverEdges.Select(e => (e.FromProvider, e.Reason, 1L)),
                 totalArticles, sessions.Count, readsSaved, previousSaves, failoverBucket, nicknamesByHost);
         }
+
+        throughput = FillThroughputGaps(throughput, windowStart, nowMs, bucketSize);
 
         var catalogue = await BuildCatalogueAsync().ConfigureAwait(false);
         var sessionsBlock = BuildSessionsBlock(sessions.Select(s => (s.DurationMs, s.BytesServed)));
@@ -401,14 +409,10 @@ public class GetOverviewStatsController(
         List<T> fetches,
         IReadOnlyDictionary<string, long> bytesByProvider,
         long windowStart,
-        long bucketSize,
-        GetOverviewStatsRequest.OverviewWindow window,
+        long nowMs,
         IReadOnlyDictionary<string, string?> nicknamesByHost) where T : class
     {
-        var is7d = window == GetOverviewStatsRequest.OverviewWindow.Last7Days;
-        var sparkBuckets = is7d ? 168 : 24;
-        var sparkSize = OneHour;
-        var sparkStart = windowStart - (windowStart % sparkSize);
+        var (sparkStart, sparkSize, sparkBuckets) = ResolveSparkWindow(windowStart, nowMs, OneHour);
 
         var byProvider = new Dictionary<string, ProviderAccumulator>();
         foreach (var f in fetches.Cast<dynamic>())
@@ -449,11 +453,7 @@ public class GetOverviewStatsController(
         long nowMs,
         IReadOnlyDictionary<string, string?> nicknamesByHost)
     {
-        // Spark for 30d/all-time rolls up to daily.
-        var totalSpan = nowMs - windowStart;
-        var sparkSize = OneDay;
-        var sparkBuckets = Math.Max(1, (int)Math.Min(60, totalSpan / sparkSize + 1));
-        var sparkStart = windowStart - (windowStart % sparkSize);
+        var (sparkStart, sparkSize, sparkBuckets) = ResolveSparkWindow(windowStart, nowMs, OneDay);
 
         var byProvider = new Dictionary<string, ProviderAccumulator>();
         foreach (var h in hours)
@@ -486,6 +486,27 @@ public class GetOverviewStatsController(
             })
             .OrderByDescending(r => r.Articles)
             .ToList();
+    }
+
+    internal static (long Start, long Size, int Count) ResolveSparkWindow(long windowStart, long nowMs, long size)
+    {
+        // The All view uses the most recent retained year, never the Unix epoch.
+        if (windowStart == 0) windowStart = nowMs - 365 * OneDay;
+        var start = windowStart - windowStart % size;
+        return (start, size, (int)((nowMs - start) / size) + 1);
+    }
+
+    internal static List<GetOverviewStatsResponse.ThroughputPoint> FillThroughputGaps(
+        List<GetOverviewStatsResponse.ThroughputPoint> points, long windowStart, long nowMs, long bucketSize)
+    {
+        if (points.Count == 0) return points;
+        var start = windowStart == 0 ? points.Min(p => p.Bucket) : windowStart;
+        start -= start % bucketSize;
+        var byBucket = points.ToDictionary(p => p.Bucket);
+        var result = new List<GetOverviewStatsResponse.ThroughputPoint>();
+        for (var bucket = start; bucket <= nowMs; bucket += bucketSize)
+            result.Add(byBucket.GetValueOrDefault(bucket) ?? new GetOverviewStatsResponse.ThroughputPoint { Bucket = bucket });
+        return result;
     }
 
     private sealed class ProviderAccumulator

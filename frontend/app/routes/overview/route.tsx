@@ -33,7 +33,7 @@ const WINDOWS: { value: OverviewWindow, label: string }[] = [
     { value: "24h", label: "24h" },
     { value: "7d", label: "7d" },
     { value: "30d", label: "30d" },
-    { value: "all", label: "All" },
+    { value: "all", label: "Retained" },
 ];
 
 const DEFAULT_ROW_ORDER = [
@@ -63,7 +63,8 @@ export default function Overview({ loaderData }: Route.ComponentProps) {
     const { order, save, reset } = useRowOrder(DEFAULT_ROW_ORDER);
 
     const liveTiles = stats.tiles;
-    const isLongWindow = window === "7d" || window === "30d" || window === "all";
+    const displayWindow = stats.window;
+    const isLongWindow = displayWindow === "7d" || displayWindow === "30d" || displayWindow === "all";
 
     // Re-fetch on window change + every 30s so chart, heatmap, providers, etc.
     // stay fresh without manual refresh. Skipped when the tab is hidden so
@@ -130,7 +131,7 @@ export default function Overview({ loaderData }: Route.ComponentProps) {
                 totalArticles={stats.totalArticles}
                 totalErrors={stats.totalErrors}
                 totalBytesServed={stats.sessions.totalBytesServed}
-                window={window}
+                window={displayWindow}
             />
         ),
         activity: (
@@ -157,11 +158,11 @@ export default function Overview({ loaderData }: Route.ComponentProps) {
         errorsSessions: (
             <div className={styles.twoCol}>
                 {!isLongWindow && <ErrorDonut errors={stats.errors} />}
-                <SessionsBlock sessions={stats.sessions} window={window} />
+                <SessionsBlock sessions={stats.sessions} window={displayWindow} />
             </div>
         ),
-        providers: <ProviderScoreboard providers={stats.providers} window={window} />,
-        failover: <FailoverSaves failover={stats.failover} window={window} />,
+        providers: <ProviderScoreboard providers={stats.providers} window={displayWindow} />,
+        failover: <FailoverSaves failover={stats.failover} window={displayWindow} />,
         indexers: <IndexerScoreboard indexers={stats.indexers} />,
         indexerApiUsage: <IndexerApiUsage rows={stats.indexerApiUsage} />,
         recordsCatalogue: (
@@ -171,7 +172,7 @@ export default function Overview({ loaderData }: Route.ComponentProps) {
             </div>
         ),
         lifetime: <LifetimeBlock lifetime={stats.lifetime} />,
-    }), [liveTiles, stats, window, isLongWindow]);
+    }), [liveTiles, stats, displayWindow, isLongWindow]);
 
     const sensors = useSensors(
         useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),

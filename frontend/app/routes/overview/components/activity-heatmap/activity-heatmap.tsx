@@ -68,7 +68,7 @@ export function ActivityHeatmap({ maxCell, mode, windowStartMs, windowEndMs, buc
                     <div className={styles.peak}>
                         <span className={styles.peakLabel}>Peak</span>
                         <span className={styles.peakValue}>{peakLabel}</span>
-                        <span className={styles.peakCount}>{formatNumber(peak.count)} articles</span>
+                        <span className={styles.peakCount}>{formatNumber(peak.count)} attempts</span>
                     </div>
                 )}
             </div>
@@ -123,7 +123,7 @@ export function ActivityHeatmap({ maxCell, mode, windowStartMs, windowEndMs, buc
                             {hover ? (
                                 <>
                                     {formatBucket(hover.bucket, bucketSizeMs)} &mdash;{" "}
-                                    {formatNumber(hover.count)} {hover.count === 1 ? "article" : "articles"}
+                                    {formatNumber(hover.count)} {hover.count === 1 ? "attempt" : "attempts"}
                                 </>
                             ) : (
                                 <>Hover a cell for details</>
@@ -295,10 +295,10 @@ function formatBucket(bucketMs: number, bucketSizeMs: number): string {
 
 function subtitleFor(mode: HeatmapMode): string {
     switch (mode) {
-        case "day": return "Articles per hour, last 24 hours";
-        case "week": return "Articles per hour, last 7 days";
-        case "month": return "Articles per hour, last 30 days";
-        case "year": return "Articles per day, last year";
+        case "day": return "Fetch attempts per hour, last 24 hours";
+        case "week": return "Fetch attempts per hour, last 7 days";
+        case "month": return "Fetch attempts per hour, last 30 days";
+        case "year": return "Fetch attempts per day, last year";
     }
 }
 

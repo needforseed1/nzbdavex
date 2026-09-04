@@ -21,7 +21,7 @@ export function LiveTiles({ tiles }: LiveTilesProps) {
                 accent={tiles.activeReads > 0 ? "live" : undefined}
             />
             <Tile
-                label="Articles / s"
+                label="Fetch attempts / s"
                 value={articlesPerSec >= 10 ? articlesPerSec.toFixed(0) : articlesPerSec.toFixed(1)}
                 sub={`${tiles.articlesPerMinute.toLocaleString()} / min`}
             />

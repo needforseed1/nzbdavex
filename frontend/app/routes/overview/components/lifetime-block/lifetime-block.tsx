@@ -18,18 +18,18 @@ export function LifetimeBlock({ lifetime }: LifetimeBlockProps) {
     return (
         <div className={styles.container}>
             <div className={styles.header}>
-                <h3 className={styles.title}>All time</h3>
-                <div className={styles.sub}>{since(lifetime.firstSeenAt)}</div>
+                <h3 className={styles.title}>Retained totals</h3>
+                <div className={styles.sub}>Fetch attempts: up to 365 days · Read totals: up to 90 days</div>
             </div>
 
             {isEmpty ? (
-                <div className={styles.empty}>Lifetime totals appear after your first reads.</div>
+                <div className={styles.empty}>Totals appear after your first activity.</div>
             ) : (
                 <div className={styles.grid}>
-                    <Tile label="Read" value={formatBytes(lifetime.bytesRead)} />
-                    <Tile label="Articles" value={formatNumber(lifetime.articles)} />
+                    <Tile label="Bytes served" value={formatBytes(lifetime.bytesRead)} />
+                    <Tile label="Fetch attempts" value={formatNumber(lifetime.articles)} />
                     <Tile label="Read sessions" value={formatNumber(lifetime.readSessions)} />
-                    <Tile label="Active-reads time" value={formatHours(lifetime.readSeconds)} />
+                    <Tile label="Combined session time" value={formatHours(lifetime.readSeconds)} />
                 </div>
             )}
         </div>
@@ -43,15 +43,6 @@ function Tile({ label, value }: { label: string, value: string }) {
             <div className={styles.value}>{value}</div>
         </div>
     );
-}
-
-function since(firstSeenAt: number | null): string {
-    if (!firstSeenAt) return "Since you started";
-    const days = Math.max(1, Math.floor((Date.now() - firstSeenAt) / 86_400_000));
-    if (days < 30) return `Last ${days} days of activity`;
-    const months = Math.floor(days / 30);
-    if (months < 24) return `Last ${months} months of activity`;
-    return `Last ${Math.floor(months / 12)} years of activity`;
 }
 
 function formatHours(seconds: number): string {

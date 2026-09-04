@@ -17,7 +17,7 @@ export function RecordsBlock({ records }: RecordsBlockProps) {
         <div className={styles.container}>
             <div className={styles.header}>
                 <h3 className={styles.title}>Records</h3>
-                <div className={styles.sub}>Personal bests since you started</div>
+                <div className={styles.sub}>Most bytes fetched · retained history, up to 365 days · UTC buckets</div>
             </div>
 
             {isEmpty ? (
@@ -52,12 +52,12 @@ function Record({ label, value, when }: { label: string, value: string, when: st
 
 function formatDay(ms: number): string {
     const d = new Date(ms);
-    return d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+    return d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
 }
 
 function formatHour(ms: number): string {
     const d = new Date(ms);
-    const day = d.toLocaleDateString(undefined, { day: "numeric", month: "short" });
-    const hh = String(d.getHours()).padStart(2, "0");
-    return `${day} · ${hh}:00`;
+    const day = d.toLocaleDateString(undefined, { day: "numeric", month: "short", timeZone: "UTC" });
+    const hh = String(d.getUTCHours()).padStart(2, "0");
+    return `${day} · ${hh}:00 UTC`;
 }

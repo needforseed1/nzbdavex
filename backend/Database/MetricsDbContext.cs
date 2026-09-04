@@ -13,8 +13,12 @@ namespace NzbWebDAV.Database;
 /// are stored as unix milliseconds (INTEGER) so charts can bucket by minute/hour
 /// without per-row conversion overhead.
 /// </summary>
-public sealed class MetricsDbContext() : DbContext(Options.Value)
+public sealed class MetricsDbContext : DbContext
 {
+    public MetricsDbContext() : base(Options.Value) { }
+
+    internal MetricsDbContext(DbContextOptions<MetricsDbContext> options) : base(options) { }
+
     public static string DatabaseFilePath => Path.Join(DavDatabaseContext.ConfigPath, "metrics.sqlite");
 
     private static readonly Lazy<DbContextOptions<MetricsDbContext>> Options = new(() =>

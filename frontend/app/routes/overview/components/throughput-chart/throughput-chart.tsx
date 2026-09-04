@@ -29,7 +29,8 @@ export function ThroughputChart({ points, totalArticles, totalErrors, totalBytes
                 yPercent: (_: number) => 0,
             };
         }
-        const max = Math.max(1, ...points.map(p => p.articles));
+        const peak = Math.max(0, ...points.map(p => p.articles));
+        const max = Math.max(1, peak);
         const xStep = points.length > 1 ? VB_W / (points.length - 1) : 0;
         const innerH = VB_H - TOP_PAD - BOT_PAD;
         const y = (v: number) => VB_H - BOT_PAD - (v / max) * innerH;
@@ -42,7 +43,7 @@ export function ThroughputChart({ points, totalArticles, totalErrors, totalBytes
         return {
             articlesPath: buildPath("articles"),
             errorsPath: buildPath("errors"),
-            maxArticles: max,
+            maxArticles: peak,
             xPercent: xPct,
             yPercent: yPct,
         };
@@ -77,7 +78,7 @@ export function ThroughputChart({ points, totalArticles, totalErrors, totalBytes
         if (t) onMove(t.clientX, e.currentTarget);
     };
 
-    const hasData = points.length > 0 && maxArticles > 0;
+    const hasData = points.some(p => p.articles > 0 || p.bytesServed > 0);
     const bucketLabel = window === "24h" ? "min" : (window === "all" ? "day" : "hour");
     const hover = hoverIdx !== null ? points[hoverIdx] : null;
 
@@ -86,10 +87,10 @@ export function ThroughputChart({ points, totalArticles, totalErrors, totalBytes
             <div className={styles.header}>
                 <div>
                     <h3 className={styles.title}>Activity</h3>
-                    <div className={styles.sub}>Articles fetched per {bucketLabel}, last {window}</div>
+                    <div className={styles.sub}>Fetch attempts per {bucketLabel}, {window === "all" ? "retained history (up to 365 days)" : `last ${window}`}</div>
                 </div>
                 <div className={styles.totals}>
-                    <Total label="Articles" value={formatNumber(totalArticles)} />
+                    <Total label="Fetch attempts" value={formatNumber(totalArticles)} />
                     <Total label="Errors" value={formatNumber(totalErrors)} accent={totalErrors > 0 ? "danger" : undefined} />
                     <Total label="Served" value={formatBytes(totalBytesServed)} />
                 </div>
@@ -156,13 +157,13 @@ export function ThroughputChart({ points, totalArticles, totalErrors, totalBytes
                     </div>
 
                     <div className={styles.legend}>
-                        <span className={styles.legendItem}><span className={`${styles.swatch} ${styles.swatchArticles}`} /> Articles</span>
+                        <span className={styles.legendItem}><span className={`${styles.swatch} ${styles.swatchArticles}`} /> Fetch attempts</span>
                         {totalErrors > 0 && <span className={styles.legendItem}><span className={`${styles.swatch} ${styles.swatchErrors}`} /> Errors</span>}
                         <span className={styles.legendRight}>
                             {hover && hoverIdx !== null ? (
                                 <>
                                     <strong>{formatBucketTime(hover.bucket, window)}</strong>
-                                    &nbsp;·&nbsp;{formatNumber(hover.articles)} articles
+                                    &nbsp;·&nbsp;{formatNumber(hover.articles)} attempts
                                     {hover.errors > 0 && <> · {formatNumber(hover.errors)} errors</>}
                                     {hover.bytesServed > 0 && <> · {formatBytes(hover.bytesServed)} served</>}
                                 </>
@@ -175,7 +176,7 @@ export function ThroughputChart({ points, totalArticles, totalErrors, totalBytes
             ) : (
                 <div className={styles.empty}>
                     No activity in this window yet.
-                    <div className={styles.emptySub}>Articles you fetch will appear here.</div>
+                    <div className={styles.emptySub}>Fetch attempts will appear here.</div>
                 </div>
             )}
         </div>

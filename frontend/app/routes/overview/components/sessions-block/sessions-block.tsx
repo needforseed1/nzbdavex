@@ -18,7 +18,7 @@ export function SessionsBlock({ sessions, window }: SessionsBlockProps) {
         <div className={styles.container}>
             <div className={styles.header}>
                 <h3 className={styles.title}>Read sessions</h3>
-                <div className={styles.sub}>{window === "all" ? "All time" : `Last ${window}`}</div>
+                <div className={styles.sub}>{window === "all" ? "Completed sessions, retained up to 90 days" : `Completed sessions, last ${window}`}</div>
             </div>
 
             {sessions.count === 0 ? (

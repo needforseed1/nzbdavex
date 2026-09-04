@@ -35,7 +35,7 @@ export function FailoverSaves({ failover, window }: FailoverSavesProps) {
     );
 
     const hasData = articlesRecovered > 0 && rescuedBy.length > 0;
-    const sinceLabel = window === "all" ? "all time" : `last ${window}`;
+    const sinceLabel = window === "all" ? "fetch history up to 365 days; sessions up to 90 days" : `last ${window}`;
     const saveRate = totalArticles > 0 ? articlesRecovered / totalArticles : 0;
     const oneIn = readsSaved > 0 ? Math.max(1, Math.round(readSessions / readsSaved)) : 0;
     const topHero = rescuedBy[0];
@@ -47,7 +47,7 @@ export function FailoverSaves({ failover, window }: FailoverSavesProps) {
         <div className={styles.container}>
             <div className={styles.header}>
                 <h3 className={styles.title}>Backup rescues</h3>
-                <div className={styles.sub}>When your main provider misses a piece mid-session, a backup delivers it before anything fails ({sinceLabel})</div>
+                <div className={styles.sub}>Successful fetches after an earlier provider attempt failed ({sinceLabel})</div>
             </div>
 
             {hasData ? (
@@ -58,7 +58,7 @@ export function FailoverSaves({ failover, window }: FailoverSavesProps) {
                             <div className={styles.heroLabel}>segments your backups rescued</div>
                             <div className={styles.heroSub}>
                                 {totalArticles > 0 ? (
-                                    <>that&rsquo;s <strong>{formatSmallPercent(saveRate)}</strong> of all fetches a backup had to cover</>
+                                    <>that&rsquo;s <strong>{formatSmallPercent(saveRate)}</strong> of all fetch attempts</>
                                 ) : (
                                     <>your stack self-healed every time it mattered</>
                                 )}

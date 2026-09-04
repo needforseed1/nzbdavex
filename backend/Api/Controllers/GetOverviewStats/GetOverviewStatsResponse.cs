@@ -137,8 +137,7 @@ public class GetOverviewStatsResponse
     }
 
     /// <summary>
-    /// All-time totals across every minute the metrics database has retained. Values
-    /// only grow; the dashboard renders them as the big "your forever stats" tiles.
+    /// Retained totals: provider metrics up to 365 days, completed sessions up to 90 days.
     /// </summary>
     public class LifetimeBlock
     {
