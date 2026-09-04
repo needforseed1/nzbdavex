@@ -52,6 +52,10 @@ Treat a release as complete only after the code, GitHub release, and requested d
 - Briefly confirm that the application container starts and becomes healthy. Inspect logs only when startup or health fails.
 - Keep progress updates and the final deployment report terse unless something goes wrong.
 
+## Unraid deployment
+
+When deploying to Unraid, read and follow [docs/unraid-deployment.md](docs/unraid-deployment.md). Read it only for Unraid deployment tasks.
+
 ## Safety
 
 - Do not display or commit Compose `.env` contents, credentials, or `/config` data.
