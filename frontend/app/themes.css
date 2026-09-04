@@ -1,0 +1,81 @@
+/* Catppuccin Mocha: https://github.com/catppuccin/palette */
+[data-theme="catppuccin"] {
+  --bg-base: #1e1e2e;
+  --bg-elevated: #181825;
+  --bg-surface: #313244;
+  --bg-surface-2: #45475a;
+  --text-primary: #cdd6f4;
+  --text-secondary: #bac2de;
+  --text-muted: #a6adc8;
+  --text-faint: #9399b2;
+  --accent: #cba6f7;
+  --accent-muted: #b4befe;
+  --danger: #f38ba8;
+  --danger-muted: #f38ba8;
+  --success: #a6e3a1;
+  --warning: #f9e2af;
+}
+[data-theme="tidal"] {
+  --bg-base: #0b1720;
+  --bg-elevated: #10212c;
+  --bg-surface: #162c39;
+  --bg-surface-2: #203c4b;
+  --text-primary: #e0eff5;
+  --text-secondary: #adc6d2;
+  --text-muted: #87a8b9;
+  --text-faint: #7596a7;
+  --accent: #72d6ce;
+  --accent-muted: #a3e7e2;
+  --danger: #f28b98;
+  --danger-muted: #f4a3ad;
+  --success: #81d8b2;
+  --warning: #edcf8a;
+}
+[data-theme="ember"] {
+  --bg-base: #1b1513;
+  --bg-elevated: #241c18;
+  --bg-surface: #302521;
+  --bg-surface-2: #40312a;
+  --text-primary: #f5e8dc;
+  --text-secondary: #d0b9a9;
+  --text-muted: #b59b89;
+  --text-faint: #a78b78;
+  --accent: #f0b482;
+  --accent-muted: #f5cfaa;
+  --danger: #f08f85;
+  --danger-muted: #f5aaa2;
+  --success: #b8d49a;
+  --warning: #edcf85;
+}
+:root {
+  color-scheme: dark;
+  --bg-hover: color-mix(in srgb, var(--accent) 5%, transparent);
+  --bg-active: color-mix(in srgb, var(--accent) 9%, transparent);
+  --bg-selected: color-mix(in srgb, var(--accent) 10%, transparent);
+  --border-subtle: color-mix(in srgb, var(--text-primary) 8%, transparent);
+  --border-default: color-mix(in srgb, var(--text-primary) 13%, transparent);
+  --border-strong: color-mix(in srgb, var(--text-primary) 22%, transparent);
+}
+[data-bs-theme="dark"] {
+  --bs-primary: var(--accent);
+  --bs-link-color: var(--accent);
+  --bs-link-hover-color: var(--accent-muted);
+  --bs-secondary-color: var(--text-secondary);
+  --bs-tertiary-color: var(--text-muted);
+  --bs-emphasis-color: var(--text-primary);
+}
+::selection { background: color-mix(in srgb, var(--accent) 25%, transparent); }
+.btn-primary, input[type="checkbox"]:checked, input[type="checkbox"]:indeterminate {
+  background-color: var(--accent) !important;
+  border-color: var(--accent) !important;
+}
+.btn-primary:disabled { background-color: var(--bg-surface-2) !important; border-color: transparent !important; }
+.btn-primary:hover:not(:disabled) { background-color: var(--accent-muted) !important; border-color: var(--accent-muted) !important; }
+.nav-tabs .nav-link.active { color: var(--accent) !important; border-bottom-color: var(--accent) !important; }
+.form-control:focus, .form-select:focus { border-color: var(--accent) !important; box-shadow: 0 0 0 3px var(--bg-selected) !important; }
+.alert-danger { color: var(--danger-muted) !important; background-color: color-mix(in srgb, var(--danger) 8%, transparent) !important; border-color: color-mix(in srgb, var(--danger) 25%, transparent) !important; }
+.alert-warning { color: var(--warning) !important; background-color: color-mix(in srgb, var(--warning) 8%, transparent) !important; border-color: color-mix(in srgb, var(--warning) 25%, transparent) !important; }
+.alert-success { background-color: color-mix(in srgb, var(--success) 8%, transparent) !important; border-color: color-mix(in srgb, var(--success) 25%, transparent) !important; }
+.btn-danger { color: var(--danger-muted) !important; border-color: color-mix(in srgb, var(--danger) 40%, transparent) !important; }
+.btn-danger:hover:not(:disabled) { background-color: color-mix(in srgb, var(--danger) 10%, transparent) !important; border-color: var(--danger) !important; }
+.form-switch .form-check-input:checked:hover:not(:disabled), input[type="checkbox"].toggle-switch:checked:hover:not(:disabled) { background-color: color-mix(in srgb, var(--success) 85%, var(--bg-base)) !important; border-color: var(--success) !important; }

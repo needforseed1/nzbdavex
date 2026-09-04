@@ -10,6 +10,9 @@ import {
 
 import 'bootstrap/dist/css/bootstrap.min.css';
 import "./app.css";
+import "./themes.css";
+import { useThemePersistence } from "./components/appearance/use-theme-persistence";
+import { themeInitScript } from "./components/appearance/themes";
 import type { Route } from "./+types/root";
 import { IS_FRONTEND_AUTH_DISABLED } from "~/auth/authentication.server";
 import { TopNavigation } from "./routes/_index/components/top-navigation/top-navigation";
@@ -42,17 +45,19 @@ export async function loader({ request }: Route.LoaderArgs) {
 
 
 export function Layout({ children }: { children: React.ReactNode }) {
+  useThemePersistence();
   return (
-    <html lang="en" data-bs-theme="dark">
+    <html lang="en" data-bs-theme="dark" suppressHydrationWarning>
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <meta name="theme-color" content="#0a0a0a" />
+        <meta name="theme-color" content="#0a0a0a" suppressHydrationWarning />
+        <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
         <title>davex</title>
-        <link rel="icon" type="image/x-icon" href="/favicon.ico?v=6" />
-        <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=6" />
-        <link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png?v=6" />
-        <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=6" />
+        <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+        <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=7" />
+        <link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png?v=7" />
+        <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=7" />
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
         <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" />

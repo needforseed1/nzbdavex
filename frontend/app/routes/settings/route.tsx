@@ -1,3 +1,4 @@
+import { Appearance } from "~/components/appearance/appearance";
 import type { Route } from "./+types/route";
 import styles from "./route.module.css"
 import { Tabs, Tab, Button, Accordion, Alert } from "react-bootstrap"
@@ -183,6 +184,9 @@ function Body(props: BodyProps) {
                 </Tab>
                 <Tab eventKey="preflight" title={preflightTitle}>
                     <PreflightSettings config={newConfig} setNewConfig={setNewConfig} />
+                </Tab>
+                <Tab eventKey="appearance" title="Appearance">
+                    <Appearance />
                 </Tab>
                 <Tab eventKey="advanced" title={advancedTitle}>
                     <div className={styles.advanced}>

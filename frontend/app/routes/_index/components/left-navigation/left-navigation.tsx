@@ -14,7 +14,7 @@ export function LeftNavigation({ isFrontendAuthDisabled, isWatchdogEnabled }: Le
     return (
         <div className={styles.container}>
             <Link to="/" className={styles.brand}>
-                <img className={styles["brand-logo"]} src="/logo.png?v=6" alt="davex" />
+                <img className={styles["brand-logo"]} src="/logo.svg" alt="davex" />
                 <div className={styles["brand-title"]}>davex</div>
             </Link>
             <Item target="/overview">
