@@ -44,7 +44,8 @@ public sealed record PlexReadAttribution
 public sealed class PlexReadAttributionMonitor(
     ConfigManager configManager,
     PlexClient client,
-    PlexPathResolver pathResolver) : BackgroundService
+    PlexPathResolver pathResolver,
+    ActiveReadRegistry? activeReads = null) : BackgroundService
 {
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan SampleRetention = TimeSpan.FromMinutes(30);
@@ -54,6 +55,7 @@ public sealed class PlexReadAttributionMonitor(
 
     private readonly object _gate = new();
     private readonly List<AttributionSample> _samples = [];
+    private readonly Dictionary<Guid, (long StartedAt, long LastSeen)> _retainedReads = [];
     private readonly Dictionary<string, Guid> _pathCache =
         new(StringComparer.Ordinal);
     private PlexMonitorStatus _status = new(false, false, null, null, null, null);
@@ -491,11 +493,49 @@ public sealed class PlexReadAttributionMonitor(
 
     private void AddSamples(IEnumerable<AttributionSample> samples, long now)
     {
+        // Take the registry snapshot outside our lock. Keep a grace period for
+        // reads removed by the broadcaster just before their recorder calls Match.
+        var active = activeReads?.Snapshot() ?? [];
         lock (_gate)
         {
             _samples.AddRange(samples);
             var cutoff = now - (long)SampleRetention.TotalMilliseconds;
+            foreach (var read in active.Where(read => IsRclone(read.ClientUserAgent)))
+                _retainedReads[read.Id] = (read.StartedAt.ToUnixTimeMilliseconds(), now);
+            foreach (var id in _retainedReads.Where(pair => pair.Value.LastSeen < cutoff)
+                         .Select(pair => pair.Key).ToList())
+                _retainedReads.Remove(id);
+            if (_retainedReads.Count > 0)
+                cutoff = Math.Min(cutoff, _retainedReads.Values.Min(read => read.StartedAt) - MatchGraceMs);
             _samples.RemoveAll(sample => sample.At < cutoff);
+        }
+    }
+
+    public void ReleaseRead(Guid id)
+    {
+        lock (_gate) _retainedReads.Remove(id);
+    }
+
+    /// <summary>Only fresh, exact-file Plex observations identify a live mount read.</summary>
+    public PlexReadAttribution? MatchLive(Guid? davItemId, string? userAgent, long now)
+    {
+        if (davItemId is null || !IsRclone(userAgent)) return null;
+        lock (_gate)
+        {
+            var recent = _samples.Where(sample => sample.Source == "session"
+                    && sample.DavItemId == davItemId && sample.At >= now - 5_000
+                    && sample.At <= now)
+                .GroupBy(sample => sample.CorrelationKey)
+                .Select(group => group.OrderByDescending(sample => sample.At).First())
+                .ToList();
+            var match = BuildUniqueAttribution(recent, "exact-path", null);
+            if (match?.Purpose == "playback") return match;
+            // Keep an already-playing stream visible when Plex starts buffering.
+            if (match?.Purpose == "prebuffering" && recent.Count == 1
+                && _samples.Any(sample => sample.CorrelationKey == recent[0].CorrelationKey
+                    && sample.DavItemId == davItemId && sample.Purpose == "playback"
+                    && sample.At < recent[0].At)) return match;
+            return null;
         }
     }
 
@@ -658,7 +698,7 @@ public sealed class PlexReadAttributionMonitor(
         _loggedNotificationFailure = false;
         _consecutiveFailures = 0;
         _nextActivityAttemptAt = 0;
-        if (clearSamples) _samples.Clear();
+        if (clearSamples) { _samples.Clear(); _retainedReads.Clear(); }
     }
 
     private TimeSpan NextPollDelay() => _consecutiveFailures switch

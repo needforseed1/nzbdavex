@@ -1,6 +1,7 @@
 using System.Text.Json;
 using NzbWebDAV.Api.Controllers.GetPlaybackSessions;
 using NzbWebDAV.Config;
+using NzbWebDAV.Services.Plex;
 
 namespace NzbWebDAV.Services;
 
@@ -12,7 +13,8 @@ namespace NzbWebDAV.Services;
 public sealed class ActiveReadsSnapshotBuilder(
     ProviderUsageTracker usageTracker,
     ConfigManager configManager,
-    PlaybackSessionStats playbackSessionStats)
+    PlaybackSessionStats playbackSessionStats,
+    PlexReadAttributionMonitor? plexMonitor = null)
 {
     private static readonly JsonSerializerOptions JsonOptions =
         new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
@@ -57,6 +59,7 @@ public sealed class ActiveReadsSnapshotBuilder(
             .OrderByDescending(provider => provider.Segments)
             .ToList();
 
+        var plex = plexMonitor?.MatchLive(entry.DavItemId, entry.ClientUserAgent, now.ToUnixTimeMilliseconds());
         return new ActiveReadSnapshot(
             entry.Id,
             entry.FileName,
@@ -66,7 +69,7 @@ public sealed class ActiveReadsSnapshotBuilder(
                 entry.ClientUserAgent,
                 entry.BytesRead,
                 (live?.ActiveUpstreamWaits ?? 0) > 0 ||
-                (live?.ZeroFilledSegments ?? 0) > 0),
+                (live?.ZeroFilledSegments ?? 0) > 0) || plex is not null,
             PlaybackHistory.IsRcloneUserAgent(entry.ClientUserAgent),
             entry.StartedAt.ToUnixTimeMilliseconds(),
             entry.LastActivityAt.ToUnixTimeMilliseconds(),

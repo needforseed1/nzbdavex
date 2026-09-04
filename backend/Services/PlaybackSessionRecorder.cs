@@ -51,6 +51,7 @@ public sealed class PlaybackSessionRecorder(
             session.PlexIsTranscode = plex.IsTranscode;
             session.PlexPlaybackImpact = plex.PlaybackImpact;
         }
+        plexAttributionMonitor?.ReleaseRead(entry.Id);
         metricsWriter.RecordSession(session);
     }
 

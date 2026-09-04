@@ -1,6 +1,8 @@
 using System.Text.Json;
 using NzbWebDAV.Api.Controllers.GetPlaybackSessions;
 using NzbWebDAV.Config;
+using NzbWebDAV.Clients.Plex;
+using NzbWebDAV.Services.Plex;
 using NzbWebDAV.Database.Models.Metrics;
 using NzbWebDAV.Services;
 
@@ -8,6 +10,28 @@ namespace NzbWebDAV.Tests.Services;
 
 public class ActiveReadsSnapshotBuilderTests
 {
+    [Fact]
+    public void ExactPlexPlaybackMakesAMountReadVisibleLive()
+    {
+        using var client = new PlexClient();
+        var config = new ConfigManager();
+        var monitor = new PlexReadAttributionMonitor(config, client, new PlexPathResolver(config));
+        var now = DateTimeOffset.UtcNow;
+        var davId = Guid.NewGuid();
+        monitor.RecordSessions([new PlexSessionObservation
+        {
+            SessionKey = "one", State = "playing", MediaPartPath = $"/mount/.ids/{davId}",
+        }], new PlexServerInfo("Plex", "1", "server"), now.ToUnixTimeMilliseconds());
+        var builder = new ActiveReadsSnapshotBuilder(new ProviderUsageTracker(), config,
+            new PlaybackSessionStats(), monitor);
+        var read = Session(Guid.NewGuid(), now, 100) with
+        {
+            ClientUserAgent = "rclone/v1.75", DavItemId = davId,
+        };
+        using var payload = JsonDocument.Parse(builder.BuildPayload([read], now));
+        Assert.True(payload.RootElement.GetProperty("reads")[0].GetProperty("isLikelyPlayback").GetBoolean());
+    }
+
     [Fact]
     public void BuildPayload_PreservesTheLivePlaybackContractAndRates()
     {

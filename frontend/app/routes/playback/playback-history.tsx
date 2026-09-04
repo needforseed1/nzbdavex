@@ -27,6 +27,9 @@ export function PlaybackHistory({
     refreshing,
     clearing,
     error,
+    hasNewerPlayback,
+    onNewerPlayback,
+    onOlderPlayback,
     onFilterChange,
     onToggleAutoRefresh,
     onRefresh,
@@ -43,6 +46,9 @@ export function PlaybackHistory({
     refreshing: boolean,
     clearing: boolean,
     error: string | null,
+    hasNewerPlayback: boolean,
+    onNewerPlayback: () => void,
+    onOlderPlayback: () => void,
     onFilterChange: (filter: FilterKey) => void,
     onToggleAutoRefresh: () => void,
     onRefresh: () => void,
@@ -51,8 +57,9 @@ export function PlaybackHistory({
     const stats = useMemo(() => computeStats(plays), [plays]);
     const retainedPlaybackPlays = retainedPlayback?.plays ?? null;
     const visiblePlays = useMemo(
-        () => playsForFilter(plays, retainedPlaybackPlays, filter),
-        [plays, retainedPlaybackPlays, filter]);
+        () => filter === "playback" && !retainedPlaybackPlays && retainedPlaybackLoading
+            ? [] : playsForFilter(plays, retainedPlaybackPlays, filter),
+        [plays, retainedPlaybackPlays, filter, retainedPlaybackLoading]);
     const playbackCount = retainedPlayback?.plays.length ?? stats.playback;
     const nothingVisible = visiblePlays.length === 0;
     const noActivity = plays.length === 0
@@ -120,7 +127,7 @@ export function PlaybackHistory({
                     active={filter === "playback"}
                     onClick={() => onFilterChange("playback")}
                     count={playbackCount}
-                    title="Substantial direct reads plus exact or uniquely correlated Plex sessions reported playing. Probable time-only matches retain an uncertainty badge.">
+                    title="Playback identified within the current page of reads. Browse older activity for earlier playback. Probable time-only Plex matches retain an uncertainty badge.">
                     Playback
                 </FilterChip>
                 <FilterChip
@@ -181,10 +188,24 @@ export function PlaybackHistory({
                 </div>
             )}
 
-            {filter === "playback" && retainedPlayback?.truncated && (
+            {filter === "playback" && retainedPlayback && (retainedPlayback.truncated || hasNewerPlayback) && (
                 <div className={`${cardStyles.notice} ${cardStyles.noticeBar}`}>
-                    Showing the most recent {formatCount(retainedPlayback.limit)} playbacks
-                    from retained history.
+                    This page covers {formatCount(retainedPlayback.sampledSessions)} reads.
+                    {retainedPlayback.nextCursor && " Older reads are available below."}
+                    {" "}A playback spanning pages may appear in parts.
+                </div>
+            )}
+
+            {filter === "playback" && (hasNewerPlayback || retainedPlayback?.nextCursor) && (
+                <div className={styles.controls} aria-label="Playback history pages">
+                    <button type="button" className={styles.toolbarBtn}
+                        disabled={!hasNewerPlayback || refreshing || clearing} onClick={onNewerPlayback}>
+                        Newer activity
+                    </button>
+                    <button type="button" className={styles.toolbarBtn}
+                        disabled={!retainedPlayback?.nextCursor || refreshing || clearing} onClick={onOlderPlayback}>
+                        Older activity
+                    </button>
                 </div>
             )}
 
@@ -203,7 +224,9 @@ export function PlaybackHistory({
                         : noActivity
                         ? "No file activity recorded yet."
                         : filter === "playback" && retainedPlayback
-                            ? "No reliable playback in retained history."
+                            ? retainedPlayback.nextCursor || hasNewerPlayback
+                                ? "No reliable playback in this page of activity. Browse older or newer activity."
+                                : "No reliable playback in retained history."
                         : filter === "playback" &&
                           stats.probes + stats.mount > 0
                             ? "No reliable playback in this sample. Mount activity and small probes remain available in their filters."

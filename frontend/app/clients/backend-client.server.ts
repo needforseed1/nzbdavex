@@ -330,11 +330,12 @@ class BackendClient {
 
     public async getPlaybackSessions(
         limit: number = 500,
-        options?: { filter?: string, deep?: boolean },
+        options?: { filter?: string, deep?: boolean, cursor?: string },
     ): Promise<PlaybackHistoryPage> {
         const params = new URLSearchParams({ limit: String(limit) });
         if (options?.filter) params.set("filter", options.filter);
         if (options?.deep) params.set("deep", "true");
+        if (options?.cursor) params.set("cursor", options.cursor);
         const url = BACKEND_URL + `/api/get-playback-sessions?${params}`;
         const apiKey = FRONTEND_BACKEND_API_KEY;
         const response = await fetch(url, { method: "GET", headers: { "x-api-key": apiKey } });
@@ -351,6 +352,7 @@ class BackendClient {
             sampledSessions: data?.sampledSessions ?? 0,
             truncated: data?.truncated ?? false,
             limit: data?.limit ?? limit,
+            nextCursor: data?.nextCursor ?? null,
         };
     }
 
@@ -594,6 +596,7 @@ export type WatchdogHealthProvider = {
  * different statement from "3 with issues, ever".
  */
 export type PlaybackHistoryPage = {
+    nextCursor?: string | null,
     plays: PlaybackPlay[],
     plexStatus: PlexStatus,
     sampledSessions: number,

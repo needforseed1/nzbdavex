@@ -12,7 +12,9 @@ export async function loader({ request }: Route.LoaderArgs) {
     const limit = Number(url.searchParams.get("limit") ?? (deep ? "200" : "500"));
     // Returned flat, not wrapped: the page reads plays, sampledSessions and
     // truncated off the top level of this response.
-    return await backendClient.getPlaybackSessions(limit, { filter, deep });
+    return await backendClient.getPlaybackSessions(limit, {
+        filter, deep, cursor: url.searchParams.get("cursor") ?? undefined,
+    });
 }
 
 export async function action({ request }: Route.ActionArgs) {

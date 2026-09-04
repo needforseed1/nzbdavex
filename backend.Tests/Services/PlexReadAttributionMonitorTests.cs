@@ -383,6 +383,30 @@ public class PlexReadAttributionMonitorTests
             "rclone/v1.70"));
     }
 
+    [Fact]
+    public void LiveAttributionRequiresFreshUniqueExactPlaybackAndTracksStateChanges()
+    {
+        using var client = new PlexClient();
+        var monitor = CreateMonitor(client);
+        var id = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var server = new PlexServerInfo("Plex", "1", "server");
+        var session = new PlexSessionObservation
+        {
+            SessionKey = "one", State = "playing", MediaPartPath = $"/mount/.ids/{id}",
+        };
+        monitor.RecordSessions([session], server, now);
+        Assert.NotNull(monitor.MatchLive(id, "rclone/v1.75", now));
+        Assert.Null(monitor.MatchLive(Guid.NewGuid(), "rclone/v1.75", now));
+        Assert.Null(monitor.MatchLive(id, "rclone/v1.75", now + 6_000));
+        monitor.RecordSessions([session with { State = "paused" }], server, now + 1_000);
+        Assert.Null(monitor.MatchLive(id, "rclone/v1.75", now + 1_000));
+        monitor.RecordSessions([session with { State = "buffering" }], server, now + 2_000);
+        Assert.NotNull(monitor.MatchLive(id, "rclone/v1.75", now + 2_000));
+        monitor.RecordSessions([session, session with { SessionKey = "two" }], server, now + 3_000);
+        Assert.Null(monitor.MatchLive(id, "rclone/v1.75", now + 3_000));
+    }
+
     private static PlexReadAttributionMonitor CreateMonitor(PlexClient client)
     {
         var config = new ConfigManager();

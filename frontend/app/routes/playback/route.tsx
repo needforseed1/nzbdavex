@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Route } from "./+types/route";
 import styles from "./playback-layout.module.css";
 import {
@@ -16,6 +16,8 @@ import {
 import { PlaybackHistory } from "./playback-history";
 import { playsEqual, type FilterKey } from "./playback-view";
 
+import { PlaybackRequest, refreshPlaybackData } from "./playback-refresh";
+
 const POLL_INTERVAL_MS = 5000;
 
 export async function loader() {
@@ -25,6 +27,10 @@ export async function loader() {
 }
 
 export default function Playback({ loaderData }: Route.ComponentProps) {
+    const recentRequest = useRef(new PlaybackRequest());
+    const retainedRequest = useRef(new PlaybackRequest());
+    const [cursors, setCursors] = useState<string[]>([""]);
+    const cursor = cursors[cursors.length - 1];
     const [plays, setPlays] = useState<PlaybackPlay[]>(loaderData.page.plays);
     const [filter, setFilter] = useState<FilterKey>("mount");
     const [retainedPlayback, setRetainedPlayback] =
@@ -43,11 +49,13 @@ export default function Playback({ loaderData }: Route.ComponentProps) {
 
     const refresh = useCallback(async (silent: boolean = false) => {
         if (!silent) setRefreshing(true);
+        const request = recentRequest.current.start();
         try {
             const response = await fetch(
-                `${PLAYBACK_DATA_ROUTE}?limit=${PLAYBACK_HISTORY_LIMIT}`);
+                `${PLAYBACK_DATA_ROUTE}?limit=${PLAYBACK_HISTORY_LIMIT}`, { signal: request.signal });
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
+            if (!request.isCurrent()) return;
             // This crosses an untyped fetch boundary, so the shape is checked
             // rather than trusted: a wrong one used to reach useMemo and take
             // the whole page down with "e is not iterable".
@@ -60,37 +68,41 @@ export default function Playback({ loaderData }: Route.ComponentProps) {
             });
             setError(null);
         } catch (e: any) {
-            setError(e?.message ?? String(e));
+            if (request.isCurrent()) setError(e?.message ?? String(e));
         } finally {
-            if (!silent) setRefreshing(false);
+            if (request.isCurrent()) setRefreshing(false);
         }
     }, []);
 
     const refreshRetainedPlayback = useCallback(async () => {
         setRetainedPlaybackRefreshing(true);
+        const request = retainedRequest.current.start();
         try {
             const params = new URLSearchParams({
                 limit: String(DEEP_PLAYBACK_HISTORY_LIMIT),
                 filter: "playback",
                 deep: "true",
             });
-            const response = await fetch(`${PLAYBACK_DATA_ROUTE}?${params}`);
+            if (cursor) params.set("cursor", cursor);
+            const response = await fetch(`${PLAYBACK_DATA_ROUTE}?${params}`, { signal: request.signal });
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
+            if (!request.isCurrent()) return;
             setRetainedPlayback({
                 plays: Array.isArray(data?.plays) ? data.plays : [],
                 plexStatus: data?.plexStatus ?? { enabled: false, connected: false },
                 sampledSessions: data?.sampledSessions ?? 0,
                 truncated: data?.truncated ?? false,
                 limit: data?.limit ?? DEEP_PLAYBACK_HISTORY_LIMIT,
+                nextCursor: data?.nextCursor ?? null,
             });
             setRetainedPlaybackError(null);
         } catch (e: any) {
-            setRetainedPlaybackError(e?.message ?? String(e));
+            if (request.isCurrent()) setRetainedPlaybackError(e?.message ?? String(e));
         } finally {
-            setRetainedPlaybackRefreshing(false);
+            if (request.isCurrent()) setRetainedPlaybackRefreshing(false);
         }
-    }, []);
+    }, [cursor]);
 
     const clearAll = useCallback(async () => {
         const confirmed = window.confirm(
@@ -99,10 +111,16 @@ export default function Playback({ loaderData }: Route.ComponentProps) {
             "so those numbers will reset too. This can't be undone.");
         if (!confirmed) return;
         setClearing(true);
+        recentRequest.current.cancel();
+        retainedRequest.current.cancel();
+        setRefreshing(false);
+        setRetainedPlaybackRefreshing(false);
         try {
             const response = await fetch(PLAYBACK_DATA_ROUTE, { method: "POST" });
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             setPlays([]);
+            setSample({ sampledSessions: 0, truncated: false });
+            setCursors([""]);
             setRetainedPlayback(null);
             setRetainedPlaybackError(null);
             setError(null);
@@ -114,17 +132,18 @@ export default function Playback({ loaderData }: Route.ComponentProps) {
     }, []);
 
     useEffect(() => {
-        if (filter !== "playback") return;
+        if (filter !== "playback" || clearing) return;
         void refreshRetainedPlayback();
-    }, [filter, refreshRetainedPlayback]);
+        return () => retainedRequest.current.cancel();
+    }, [filter, clearing, refreshRetainedPlayback]);
 
     useEffect(() => {
-        if (!autoRefresh) return;
+        if (!autoRefresh || clearing) return;
         let cancelled = false;
         let timer: ReturnType<typeof setTimeout> | null = null;
         const loop = async () => {
             if (cancelled) return;
-            await refresh(true);
+            await refreshPlaybackData(filter === "playback", () => refresh(true), refreshRetainedPlayback);
             if (cancelled) return;
             timer = setTimeout(loop, POLL_INTERVAL_MS);
         };
@@ -133,12 +152,16 @@ export default function Playback({ loaderData }: Route.ComponentProps) {
             cancelled = true;
             if (timer) clearTimeout(timer);
         };
-    }, [autoRefresh, refresh]);
+    }, [autoRefresh, clearing, filter, refresh, refreshRetainedPlayback]);
+
+    useEffect(() => () => {
+        recentRequest.current.cancel();
+        retainedRequest.current.cancel();
+    }, []);
 
     const activeReads = useActiveReads();
     const refreshVisible = useCallback(() => {
-        void refresh();
-        if (filter === "playback") void refreshRetainedPlayback();
+        void refreshPlaybackData(filter === "playback", () => refresh(), refreshRetainedPlayback);
     }, [filter, refresh, refreshRetainedPlayback]);
     const visibleError = filter === "playback" && retainedPlaybackError
         ? retainedPlaybackError
@@ -164,6 +187,18 @@ export default function Playback({ loaderData }: Route.ComponentProps) {
                 }
                 clearing={clearing}
                 error={visibleError}
+                hasNewerPlayback={cursors.length > 1}
+                onNewerPlayback={() => {
+                    retainedRequest.current.cancel();
+                    setRetainedPlayback(null);
+                    setCursors(previous => previous.slice(0, -1));
+                }}
+                onOlderPlayback={() => {
+                    if (!retainedPlayback?.nextCursor) return;
+                    retainedRequest.current.cancel();
+                    setCursors(previous => [...previous, retainedPlayback.nextCursor!]);
+                    setRetainedPlayback(null);
+                }}
                 onFilterChange={setFilter}
                 onToggleAutoRefresh={() => setAutoRefresh(value => !value)}
                 onRefresh={refreshVisible}

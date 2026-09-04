@@ -21,11 +21,14 @@ public class GetPlaybackSessionsResponse : BaseApiResponse
 
     /// <summary>
     /// For the recent activity view, true when the raw sample hit its limit, so
-    /// older reads are not represented. For deep playback history, true when
-    /// the retained history contains more matching grouped plays than requested.
+    /// older reads are not represented. Deep history exposes a cursor to the
+    /// next bounded raw-session window; boundary plays may be fragmented.
     /// </summary>
     [JsonPropertyName("truncated")]
     public required bool Truncated { get; init; }
+
+    [JsonPropertyName("nextCursor")]
+    public string? NextCursor { get; init; }
 
     [JsonPropertyName("limit")]
     public required int Limit { get; init; }

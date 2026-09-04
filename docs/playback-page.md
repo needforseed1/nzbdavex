@@ -349,3 +349,24 @@ Backend 460 passing, frontend 35 passing, typecheck clean.
   Playing an already-prepped NZB is far faster. Candidate refinement: compare the
   session start against `HistoryItem.CreatedAt` and label a first play as a cold
   start instead of flagging it as a source delay.
+
+
+## Reporting corrections (2026-09-05)
+
+- Plex progress evidence clears source-delay risk only for the read fragment it
+  describes. Unknown fragments keep their duration-based risk assessment.
+- Plex observations needed by active rclone reads survive the normal 30-minute
+  retention window. A completed read releases its retention pin after attribution;
+  a grace period protects the prune-to-record handoff and abandoned pins expire.
+- The live view accepts fresh, unambiguous exact-file Plex playback matches for
+  rclone reads, including a playing session that begins buffering. Paused, stale,
+  ambiguous, and timing-only matches do not promote mount reads into Playing now.
+- Automatic refresh updates the visible Playback history page. Superseded fetches
+  are cancelled when paging or clearing history and cannot restore old results.
+- Retained Playback uses bounded raw-session pages rather than materializing all
+  retained history. `deep=true` scans ten reads per requested limit slot (up to
+  5,000); `limit` in the response reports the raw page size. `nextCursor` is an
+  opaque API cursor for older reads. Equal timestamps are ordered by database ID.
+  All classified plays in that window are returned; pages with only probes can
+  still link to older activity. Newer/Older controls preserve access to history,
+  and the page discloses that plays spanning page boundaries may appear in parts.

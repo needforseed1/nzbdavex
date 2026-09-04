@@ -257,12 +257,14 @@ public static class PlaybackHistory
         string endReason,
         IReadOnlyList<ProviderDto> providers,
         long activeMs = 0,
-        string? plexPlaybackImpact = null)
+        string? plexPlaybackImpact = null,
+        CountersDto? sourceRiskCounters = null)
     {
+        var risk = sourceRiskCounters ?? counters;
         var issues = new List<string>();
         var pressure = PlaybackOutcomeClassifier.ClassifySourcePressure(
-            counters.UpstreamStalls,
-            counters.MaxUpstreamStallMs,
+            risk.UpstreamStalls,
+            risk.MaxUpstreamStallMs,
             counters.ConnectionPermitWaits,
             counters.MaxConnectionPermitWaitMs,
             counters.ProviderPoolWaits,
@@ -271,18 +273,18 @@ public static class PlaybackHistory
         // stream being slow, this one is about it being wrong.
         if (counters.ZeroFilledSegments > 0) issues.Add(Issue.Corrupted);
         if (counters.BodyStallRecoveries > 0) issues.Add(Issue.BodyStalled);
-        var legacyWaitWallMs = counters.UpstreamStalls > 0
-            ? Math.Min(Math.Max(0, activeMs), counters.TotalUpstreamStallMs)
+        var legacyWaitWallMs = risk.UpstreamStalls > 0
+            ? Math.Min(Math.Max(0, activeMs), risk.TotalUpstreamStallMs)
             : 0;
-        var waitWallMs = counters.UpstreamWaitWallMs > 0
-            ? counters.UpstreamWaitWallMs
+        var waitWallMs = risk.UpstreamWaitWallMs > 0
+            ? risk.UpstreamWaitWallMs
             : legacyWaitWallMs;
-        var maxWaitWallMs = counters.MaxUpstreamWaitWallMs > 0
-            ? counters.MaxUpstreamWaitWallMs
-            : counters.MaxUpstreamStallMs;
-        var hasNoRecordedWaitDuration = counters.UpstreamStalls > 0
-                                        && counters.TotalUpstreamStallMs <= 0
-                                        && counters.UpstreamWaitWallMs <= 0;
+        var maxWaitWallMs = risk.MaxUpstreamWaitWallMs > 0
+            ? risk.MaxUpstreamWaitWallMs
+            : risk.MaxUpstreamStallMs;
+        var hasNoRecordedWaitDuration = risk.UpstreamStalls > 0
+                                        && risk.TotalUpstreamStallMs <= 0
+                                        && risk.UpstreamWaitWallMs <= 0;
         if (plexPlaybackImpact is "buffering-observed" or "progress-stalled")
             issues.Add(Issue.Buffering);
         else if (plexPlaybackImpact != "progress-continued"
@@ -424,12 +426,20 @@ public static class PlaybackHistory
             .Where(impact => !string.IsNullOrWhiteSpace(impact))
             .OrderBy(PlaybackImpactPriority)
             .FirstOrDefault();
+        // Continued progress only clears risk when every fragment with source
+        // waits has that evidence. Unknown fragments must retain their warning.
+        if (plexPlaybackImpact == "progress-continued" && group.Any(session =>
+                (session.Counters.UpstreamStalls > 0 || session.Counters.UpstreamWaitWallMs > 0)
+                && session.PlexPlaybackImpact != "progress-continued"))
+            plexPlaybackImpact = null;
         var issues = DescribeIssues(
             counters,
             last.EndReason,
             providers,
             watchedMs,
-            plexPlaybackImpact);
+            plexPlaybackImpact,
+            MergeCounters(group.Where(session => session.PlexPlaybackImpact != "progress-continued")
+                .Select(session => session.Counters)));
         var isProbe = IsProbe(bytesServed, last.EndReason, issues);
         var isRcloneActivity = IsRcloneUserAgent(first.ClientUserAgent);
         var isSymlinkResolution = isRcloneActivity && group.All(session =>

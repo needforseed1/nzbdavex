@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using NzbWebDAV.Config;
 using NzbWebDAV.Database;
+using NzbWebDAV.Database.Models.Metrics;
 using NzbWebDAV.Services.Plex;
 
 namespace NzbWebDAV.Api.Controllers.GetPlaybackSessions;
@@ -43,6 +44,9 @@ public class GetPlaybackSessionsController(
         var limit = deepPlayback
             ? Math.Clamp(requestedLimit, 1, MaxDeepPlaybackLimit)
             : Math.Clamp(requestedLimit, MinSampleForGrouping, MaxLimit);
+        var cursorText = query["cursor"].ToString();
+        if (!string.IsNullOrEmpty(cursorText) && (!deepPlayback || !TryParseCursor(cursorText, out _)))
+            return BadRequest("Invalid playback history cursor.");
         var sinceMs = long.TryParse(query["sinceUnix"].ToString(), out var sinceUnix)
             ? sinceUnix * 1000
             : (long?)null;
@@ -54,15 +58,18 @@ public class GetPlaybackSessionsController(
                 StringComparer.OrdinalIgnoreCase);
 
         await using var metrics = new MetricsDbContext();
-        var rowQuery = metrics.ReadSessions.AsNoTracking();
+        var rowQuery = ApplyCursor(metrics.ReadSessions, cursorText).AsNoTracking();
         if (sinceMs is { } cutoff)
             rowQuery = rowQuery.Where(row => row.EndedAt >= cutoff);
         var orderedRows = rowQuery
             .OrderByDescending(row => row.StartedAt)
-            .ThenByDescending(row => row.EndedAt);
-        var rows = await ApplyRawSessionLimit(orderedRows, deepPlayback, limit)
-            .ToListAsync(ct)
-            .ConfigureAwait(false);
+            .ThenByDescending(row => row.Id);
+        var sampleLimit = RawSessionLimit(deepPlayback, limit);
+        var rows = await ApplyRawSessionLimit(orderedRows, deepPlayback, limit, includeLookahead: true)
+            .ToListAsync(ct).ConfigureAwait(false);
+        var hasOlder = rows.Count > sampleLimit;
+        if (hasOlder) rows.RemoveAt(rows.Count - 1);
+        var nextCursor = deepPlayback && hasOlder ? CursorFor(rows[^1]) : null;
 
         var sessions = rows
             .Select(row => PlaybackHistory.BuildSession(row, providersById))
@@ -72,9 +79,7 @@ public class GetPlaybackSessionsController(
             .GroupIntoPlays(sessions, session => LookupContent(session, content))
             .Where(play => PlaybackHistory.MatchesFilter(play, filter))
             .ToList();
-        var plays = deepPlayback
-            ? matchingPlays.Take(limit).ToList()
-            : matchingPlays;
+        var plays = matchingPlays;
         var plexStatus = plexMonitor.GetStatus();
 
         return Ok(new GetPlaybackSessionsResponse
@@ -95,10 +100,9 @@ public class GetPlaybackSessionsController(
                 ActivitiesError = plexStatus.ActivitiesError,
             },
             SampledSessions = rows.Count,
-            Truncated = deepPlayback
-                ? matchingPlays.Count > limit
-                : rows.Count >= limit,
-            Limit = limit,
+            Truncated = hasOlder,
+            Limit = sampleLimit,
+            NextCursor = nextCursor,
         });
     }
 
@@ -111,8 +115,35 @@ public class GetPlaybackSessionsController(
     internal static IQueryable<T> ApplyRawSessionLimit<T>(
         IQueryable<T> orderedRows,
         bool deepPlayback,
-        int limit) =>
-        deepPlayback ? orderedRows : orderedRows.Take(limit);
+        int limit,
+        bool includeLookahead = false) =>
+        orderedRows.Take(RawSessionLimit(deepPlayback, limit) + (includeLookahead ? 1 : 0));
+
+    // Every request has bounded materialization and grouping, including pages
+    // containing only probes. A cursor keeps older history reachable.
+    internal static int RawSessionLimit(bool deepPlayback, int limit) =>
+        deepPlayback ? Math.Clamp(limit, 1, MaxDeepPlaybackLimit) * 10 : limit;
+
+    internal static string CursorFor(ReadSession row) => $"{row.StartedAt}:{row.Id:D}";
+
+    internal static bool TryParseCursor(string text, out (long StartedAt, Guid Id) cursor)
+    {
+        cursor = default;
+        var parts = text.Split(':');
+        if (parts.Length != 2 || !long.TryParse(parts[0], out var startedAt)
+            || startedAt < 0 || !Guid.TryParseExact(parts[1], "D", out var id)) return false;
+        cursor = (startedAt, id);
+        return true;
+    }
+
+    internal static IQueryable<ReadSession> ApplyCursor(DbSet<ReadSession> rows, string? cursorText)
+    {
+        if (string.IsNullOrEmpty(cursorText)) return rows;
+        if (!TryParseCursor(cursorText, out var cursor)) throw new ArgumentException("Invalid cursor.");
+        // SQLite stores Guid keys as TEXT. Use its database ordering for both
+        // sides of the keyset boundary, including reads with identical timestamps.
+        return rows.FromSqlInterpolated($"SELECT * FROM ReadSessions WHERE StartedAt < {cursor.StartedAt} OR (StartedAt = {cursor.StartedAt} AND Id < {cursor.Id})");
+    }
 
     private static PlaybackContentInfo? LookupContent(
         GetPlaybackSessionsResponse.SessionDto session,
