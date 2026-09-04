@@ -257,17 +257,19 @@ public class QueueItemProcessor(
 
         // step 0 -- perform article existence pre-check against cache
         // https://github.com/nzbdav-dev/nzbdav/issues/101
-        var articlesToPrecheck = nzbFiles.SelectMany(x => x.Segments).Select(x => x.MessageId);
+        var articlesToPrecheck = FetchFirstSegmentsStep.SelectFilesForPrep(
+                nzbFiles, configManager.GetBlocklistedFiles())
+            .SelectMany(x => x.Segments).Select(x => x.MessageId);
         HealthCheckService.CheckCachedMissingSegmentIds(articlesToPrecheck);
         IReadOnlyList<string> healthAdmissionSegmentIds = shouldCheckHealth &&
                                                             configManager.IsHealthPipeliningEnabled() &&
                                                             configManager.IsHealthProviderQualificationEnabled()
-            ? SelectHealthPrimeSegmentIds(nzbFiles, HealthAdmissionSegmentCount)
+            ? SelectHealthPrimeSegmentIds(nzbFiles, HealthAdmissionSegmentCount, configManager.GetBlocklistedFiles())
             : [];
         IReadOnlyList<string> healthPrimeSegmentIds = healthAdmissionSegmentIds.Count > 0
             ? healthAdmissionSegmentIds.Take(HealthPrimeSegmentCount).ToArray()
             : shouldCheckHealth && configManager.IsHealthPipeliningEnabled()
-                ? SelectHealthPrimeSegmentIds(nzbFiles, HealthPrimeSegmentCount)
+                ? SelectHealthPrimeSegmentIds(nzbFiles, HealthPrimeSegmentCount, configManager.GetBlocklistedFiles())
                 : [];
         var healthPrimeDepth = Math.Min(
             HealthPrimeSegmentCount, configManager.GetHealthPipeliningDepth());
@@ -383,16 +385,16 @@ public class QueueItemProcessor(
                 configManager.IsHealthPipeliningEnabled() ? healthPipelineDepth : 1,
                 configManager.IsHealthPipeliningEnabled() ? healthPipelineLanes : healthCheckConcurrency);
             healthTimer = Stopwatch.StartNew();
-            if (overlap == "none" && connectionWarmer is not null)
+            if (connectionWarmer is not null)
             {
-                // Deferred start: the prep-time warm bursts above the persistent
-                // floor decay after one minute of idleness, so a long processor
-                // backlog leaves the pools at floor level. Re-burst both pools on
-                // the still-live warmup CTS; foreground health starts after the
-                // scheduling mode's bounded handoff grace.
+                // Preparation is finished. Warm and prime primary sockets only
+                // now, so STAT priming cannot compete with archive BODY reads.
+                // Keep any dedicated warmup already in flight instead of duplicating it.
                 healthConnectionWarmupTask = Task.WhenAll(
-                    PrewarmHealthConnectionsDuringPrepAsync(
-                        connectionWarmer, healthConnectionDemand, queueItem, healthConnectionWarmupCts.Token),
+                    healthConnectionWarmupTask.IsCompleted
+                        ? PrewarmHealthConnectionsDuringPrepAsync(
+                            connectionWarmer, healthConnectionDemand, queueItem, healthConnectionWarmupCts.Token)
+                        : healthConnectionWarmupTask,
                     PrewarmPrimaryHealthConnectionsAfterPrepAsync(
                         connectionWarmer, healthConnectionDemand, healthPrimeSegmentIds,
                         healthPrimeDepth,
@@ -478,16 +480,6 @@ public class QueueItemProcessor(
                 firstSegmentsCompleted();
             }
         }
-        if (connectionWarmer is not null && healthCheckTask is null)
-            healthConnectionWarmupTask = Task.WhenAll(
-                healthConnectionWarmupTask,
-                PrewarmPrimaryHealthConnectionsAfterPrepAsync(
-                    connectionWarmer,
-                    healthConnectionDemand,
-                    healthPrimeSegmentIds,
-                    healthPrimeDepth,
-                    queueItem,
-                    healthConnectionWarmupCts.Token));
         var msFirstSeg = stepTimer.ElapsedMilliseconds;
         var usageAfterFirstSegments = providerUsageTracker.Snapshot(queueItem.Id);
         var bytesAfterFirstSegments = providerUsageTracker.SnapshotBytes(queueItem.Id);
@@ -584,6 +576,8 @@ public class QueueItemProcessor(
         if (shouldCheckHealth && healthCheckTask is null)
             articlesToCheck = fileInfos
                 .Where(x => x.IsRar || FilenameUtil.IsImportantFileType(x.FileName))
+                .Where(x => !BlocklistedFilePostProcessor.MatchesAnyPattern(
+                    x.FileName, configManager.GetBlocklistedFiles()))
                 .SelectMany(x => x.NzbFile.GetSegmentIds())
                 .ToList();
 
@@ -933,17 +927,17 @@ public class QueueItemProcessor(
 
     internal static IReadOnlyList<string> SelectHealthPrimeSegmentIds(
         IReadOnlyList<NzbFile> files,
-        int targetCount)
+        int targetCount,
+        HashSet<string>? blocklistedFiles = null)
     {
-        // Sample from the population the full health check will actually cover
-        // (RAR + important files) so coverage probes judge providers on relevant
-        // articles. Subject filenames are an approximation — exact
-        // classification is not available this early — and obfuscated subjects
-        // fall back to sampling every file.
-        var relevantFiles = files
+        // Only identifiable retained media can safely reject a job before prep.
+        // Unknown/obfuscated files are qualified by the full check after prep
+        // resolves their names; known junk and recovery files never gate admission.
+        files = files
             .Where(file => FilenameUtil.IsImportantFileType(file.GetSubjectFileName()))
+            .Where(file => blocklistedFiles is null ||
+                !BlocklistedFilePostProcessor.MatchesAnyPattern(file.GetSubjectFileName(), blocklistedFiles))
             .ToList();
-        if (relevantFiles.Count > 0) files = relevantFiles;
 
         var total = files.Sum(file => (long)file.Segments.Count);
         var selectedCount = (int)Math.Min(Math.Max(0, targetCount), total);

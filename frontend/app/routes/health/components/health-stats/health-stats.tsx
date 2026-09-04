@@ -8,6 +8,7 @@ export type HealthStatsProps = {
 enum HealthResult {
     Healthy = 0,
     Unhealthy = 1,
+    Unverified = 2,
 }
 
 enum RepairAction {
@@ -23,6 +24,9 @@ export function HealthStats({ stats }: HealthStatsProps) {
         .reduce((sum, stat) => sum + stat.count, 0);
     const healthy = stats
         .filter(stat => stat.result === HealthResult.Healthy)
+        .reduce((sum, stat) => sum + stat.count, 0);
+    const unverified = stats
+        .filter(stat => stat.result === HealthResult.Unverified)
         .reduce((sum, stat) => sum + stat.count, 0);
     const repaired = stats
         .filter(stat => stat.repairStatus === RepairAction.Repaired)
@@ -47,7 +51,7 @@ export function HealthStats({ stats }: HealthStatsProps) {
             <div className={styles.statsGrid}>
                 <div className={styles.statCard}>
                     <div className={styles.statNumber}>{totalChecked}</div>
-                    <div className={styles.statLabel}>Total Checked</div>
+                    <div className={styles.statLabel}>Check attempts</div>
                 </div>
 
                 <div className={styles.statCard}>
@@ -56,6 +60,11 @@ export function HealthStats({ stats }: HealthStatsProps) {
                         <span className={`${styles.dot} ${styles.dotHealthy}`} />
                         Healthy ({getPercentage(healthy)}%)
                     </div>
+                </div>
+
+                <div className={styles.statCard}>
+                    <div className={styles.statNumber}>{unverified}</div>
+                    <div className={styles.statLabel}>Unverified ({getPercentage(unverified)}%)</div>
                 </div>
 
                 <div className={styles.statCard}>

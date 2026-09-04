@@ -2258,6 +2258,17 @@ public class MultiProviderNntpClient(
                 "successfulProbes={SuccessfulProbes}",
                 sample.Length, bestCoverage, aggregateCoverage, successful.Count);
             plan.LogSummary();
+            var unavailable = candidates
+                .Where(provider => !probes.Any(probe => probe.Provider == provider && probe.Success))
+                .Select(provider => provider.Host)
+                .Distinct()
+                .ToArray();
+            if (unavailable.Length > 0)
+            {
+                var unresolved = sample.Where((_, index) =>
+                    !successful.Any(probe => probe.Exists[index])).ToArray();
+                throw new UsenetArticleUnverifiableException(unresolved, unavailable);
+            }
             throw new UsenetHealthQualificationException(sample.Length, aggregateCoverage);
         }
 

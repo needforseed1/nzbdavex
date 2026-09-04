@@ -281,7 +281,7 @@ public class HealthStatVerdictTests
         ]);
         var segments = Enumerable.Range(0, 300).Select(i => $"s{i}").ToArray();
 
-        await Assert.ThrowsAsync<UsenetHealthQualificationException>(() =>
+        await Assert.ThrowsAsync<UsenetArticleUnverifiableException>(() =>
             client.CheckAllSegmentsPipelinedAsync(
                     segments, depth: 16, fallbackConcurrency: 8, null, CancellationToken.None)
                 .WaitAsync(TestTimeout));
@@ -355,9 +355,8 @@ public class HealthStatVerdictTests
     [Fact]
     public async Task TwoZeroCoverageProbesFastFailDespiteAnotherProbeTimingOut()
     {
-        // The captured-run pathology: independent responsive providers probe
-        // 0/128 while another provider's probe times out. This is enough evidence
-        // to fail before the full-release sweep and recovery pass.
+        // Missing responses from two providers cannot establish absence while
+        // a third provider is unavailable. Stop the sweep, but allow queue retry.
         var firstResponsive = new VerdictStatClient((_, _) => StatAnswer.Missing);
         var secondResponsive = new VerdictStatClient((_, _) => StatAnswer.Missing);
         var unresponsive = new VerdictStatClient((_, _) => StatAnswer.Stall);
@@ -368,11 +367,13 @@ public class HealthStatVerdictTests
         ]);
         var segments = Enumerable.Range(0, 300).Select(i => $"s{i}").ToArray();
 
-        await Assert.ThrowsAsync<UsenetHealthQualificationException>(() =>
+        var exception = await Assert.ThrowsAsync<UsenetArticleUnverifiableException>(() =>
             client.CheckAllSegmentsPipelinedAsync(
                     segments, depth: 16, fallbackConcurrency: 8, null, CancellationToken.None)
                 .WaitAsync(TestTimeout));
 
+        Assert.Equal(["unresponsive"], exception.UnavailableProviders);
+        Assert.NotEmpty(exception.SegmentIds);
         Assert.Equal(1, unresponsive.Calls);
     }
 

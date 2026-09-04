@@ -14,6 +14,7 @@ public class HealthCheckResult
     {
         Healthy = 0,
         Unhealthy = 1,
+        Unverified = 2,
     }
 
     public enum RepairAction

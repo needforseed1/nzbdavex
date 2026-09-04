@@ -886,6 +886,7 @@ export type HealthCheckResult = {
 export enum HealthResult {
     Healthy = 0,
     Unhealthy = 1,
+    Unverified = 2,
 }
 
 export enum RepairAction {

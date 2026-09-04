@@ -218,7 +218,7 @@ public class HealthCheckService : BackgroundService
                 DavItemId = davItem.Id,
                 Path = davItem.Path,
                 CreatedAt = utcNow,
-                Result = HealthCheckResult.HealthResult.Unhealthy,
+                Result = HealthCheckResult.HealthResult.Unverified,
                 RepairStatus = HealthCheckResult.RepairAction.None,
                 Message = string.Join(" ", [
                     "Temporarily unverified: no availability result was received from",
@@ -247,7 +247,7 @@ public class HealthCheckService : BackgroundService
                 DavItemId = davItem.Id,
                 Path = davItem.Path,
                 CreatedAt = utcNow,
-                Result = HealthCheckResult.HealthResult.Unhealthy,
+                Result = HealthCheckResult.HealthResult.Unverified,
                 RepairStatus = HealthCheckResult.RepairAction.None,
                 Message = string.Join(" ", [
                     $"The health check could not be completed: {e.Message}",

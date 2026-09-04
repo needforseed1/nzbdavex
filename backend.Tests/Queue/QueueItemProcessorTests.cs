@@ -67,8 +67,8 @@ public class QueueItemProcessorTests
     {
         var files = new[]
         {
-            NzbFile("first", 0, 5),
-            NzbFile("second", 5, 5),
+            NzbFile("\"first.mkv\"", 0, 5),
+            NzbFile("\"second.mkv\"", 5, 5),
         };
 
         var selected = QueueItemProcessor.SelectHealthPrimeSegmentIds(files, 4);
@@ -94,7 +94,7 @@ public class QueueItemProcessorTests
     }
 
     [Fact]
-    public void HealthPrimerFallsBackToAllFilesWhenSubjectsAreObfuscated()
+    public void HealthAdmissionDefersUnknownFilesUntilPreparation()
     {
         var files = new[]
         {
@@ -104,7 +104,19 @@ public class QueueItemProcessorTests
 
         var selected = QueueItemProcessor.SelectHealthPrimeSegmentIds(files, 4);
 
-        Assert.Equal(["segment-0", "segment-3", "segment-6", "segment-9"], selected);
+        Assert.Empty(selected);
+    }
+
+    [Fact]
+    public void HealthAdmissionExcludesBlocklistedMediaAndKnownJunk()
+    {
+        var files = new[]
+        {
+            NzbFile("\"sample.mkv\"", 0, 5),
+            NzbFile("\"release.vol000-001.par2\"", 5, 5),
+            NzbFile("obfuscated", 10, 5),
+        };
+        Assert.Empty(QueueItemProcessor.SelectHealthPrimeSegmentIds(files, 4, ["sample.*"]));
     }
 
     [Fact]
