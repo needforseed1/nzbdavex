@@ -3,8 +3,19 @@ using NzbWebDAV.Config;
 
 namespace NzbWebDAV.Services;
 
-public class NzbFetchCoalescer(ConfigManager configManager)
+public class NzbFetchCoalescer
 {
+    private readonly ConfigManager _configManager;
+    private readonly TimeProvider _timeProvider;
+
+    public NzbFetchCoalescer(ConfigManager configManager) : this(configManager, TimeProvider.System) { }
+
+    internal NzbFetchCoalescer(ConfigManager configManager, TimeProvider timeProvider)
+    {
+        _configManager = configManager;
+        _timeProvider = timeProvider;
+    }
+
     // Individual fetchers apply the configured per-indexer timeout (up to one
     // hour). Keep only a slightly wider last-resort cap here so coalescing does
     // not silently truncate an otherwise valid timeout setting.
@@ -13,7 +24,7 @@ public class NzbFetchCoalescer(ConfigManager configManager)
 
     private readonly ConcurrentDictionary<string, Lazy<Task<byte[]?>>> _inFlight = new();
     private readonly ConcurrentDictionary<string, Entry> _cache = new();
-    private DateTimeOffset _lastSweep = DateTimeOffset.UtcNow;
+    private readonly CacheSweepGate _sweep = new(SweepInterval);
 
     public async Task<byte[]?> GetOrFetchAsync(
         string url,
@@ -48,12 +59,15 @@ public class NzbFetchCoalescer(ConfigManager configManager)
     {
         try
         {
+            // Another fetch may have filled the cache between the caller's
+            // initial lookup and acquisition of this in-flight entry.
+            if (TryGetCached(url, out var cached)) return cached;
             using var cts = new CancellationTokenSource(HardFetchCap);
             var bytes = await fetch(cts.Token).ConfigureAwait(false);
             if (bytes is not null)
             {
-                var ttl = TimeSpan.FromSeconds(configManager.GetPreflightTtlSeconds());
-                _cache[url] = new Entry(bytes, DateTimeOffset.UtcNow + ttl);
+                var ttl = TimeSpan.FromSeconds(_configManager.GetPreflightTtlSeconds());
+                _cache[url] = new Entry(bytes, _timeProvider.GetUtcNow() + ttl);
                 SweepIfDue();
             }
             return bytes;
@@ -68,9 +82,9 @@ public class NzbFetchCoalescer(ConfigManager configManager)
     {
         bytes = null;
         if (!_cache.TryGetValue(url, out var e)) return false;
-        if (DateTimeOffset.UtcNow > e.ExpiresAt)
+        if (_timeProvider.GetUtcNow() >= e.ExpiresAt)
         {
-            _cache.TryRemove(url, out _);
+            _cache.TryRemove(new KeyValuePair<string, Entry>(url, e));
             return false;
         }
         bytes = e.Bytes;
@@ -79,11 +93,10 @@ public class NzbFetchCoalescer(ConfigManager configManager)
 
     private void SweepIfDue()
     {
-        var now = DateTimeOffset.UtcNow;
-        if (now - _lastSweep < SweepInterval) return;
-        _lastSweep = now;
+        var now = _timeProvider.GetUtcNow();
+        if (!_sweep.TryEnter(now)) return;
         foreach (var kv in _cache)
-            if (now > kv.Value.ExpiresAt) _cache.TryRemove(kv.Key, out _);
+            if (now >= kv.Value.ExpiresAt) _cache.TryRemove(kv);
     }
 
     private readonly record struct Entry(byte[] Bytes, DateTimeOffset ExpiresAt);

@@ -8,7 +8,8 @@ namespace NzbWebDAV.Queue.FileAggregators;
 public class SevenZipAggregator(
     DavDatabaseClient dbClient,
     DavItem mountDirectory,
-    bool checkedFullHealth
+    bool checkedFullHealth,
+    int healthRecheckIntervalDays = 7
 ) : BaseAggregator
 {
     protected override DavDatabaseClient DBClient => dbClient;
@@ -56,7 +57,8 @@ public class SevenZipAggregator(
                 lastHealthCheck: checkedFullHealth ? DateTimeOffset.UtcNow : null,
                 historyItemId: MountDirectory.HistoryItemId,
                 fileBlobId: davMultipartFile.Id,
-                nzbBlobId: MountDirectory.HistoryItemId
+                nzbBlobId: MountDirectory.HistoryItemId,
+                healthRecheckIntervalDays: healthRecheckIntervalDays
             );
 
             dbClient.Ctx.Items.Add(davItem);

@@ -62,6 +62,7 @@ public class QueueItemProcessor(
     private int? _healthQualificationDurationMs;
     private int? _healthDurationMs;
     private int? _healthWaitDurationMs;
+    private bool _fullHealthVerified;
     private bool _preparationCompleted;
 
     private static TimeSpan GetProviderRetryBackoff(int attempt)
@@ -223,7 +224,8 @@ public class QueueItemProcessor(
         }
 
         var healthCheckCategories = configManager.GetEnsureArticleExistenceCategories();
-        var shouldCheckHealth = healthCheckCategories.Contains(queueItem.Category.ToLower());
+        var shouldCheckHealth = healthCheckCategories.Contains(queueItem.Category.ToLower())
+            || HealthRecoveryService.TryGetRunId(queueItem.SubmissionSource, out _);
         if (shouldCheckHealth)
             Log.Information(
                 "queue-stage nzo={NzoId} job={JobName} stage=health-scheduling mode={Mode} graceMs={GraceMs}",
@@ -647,6 +649,7 @@ public class QueueItemProcessor(
             {
                 await healthCheckTask.ConfigureAwait(false);
                 checkedFullHealth = true;
+                _fullHealthVerified = true;
             }
             catch
             {
@@ -690,10 +693,11 @@ public class QueueItemProcessor(
             var categoryFolder = await GetOrCreateCategoryFolder().ConfigureAwait(false);
             var mountFolder = await CreateMountFolder(categoryFolder, existingMountFolder, duplicateNzbBehavior)
                 .ConfigureAwait(false);
-            new RarAggregator(dbClient, mountFolder, checkedFullHealth).UpdateDatabase(fileProcessingResults);
-            new FileAggregator(dbClient, mountFolder, checkedFullHealth).UpdateDatabase(fileProcessingResults);
-            new SevenZipAggregator(dbClient, mountFolder, checkedFullHealth).UpdateDatabase(fileProcessingResults);
-            new MultipartMkvAggregator(dbClient, mountFolder, checkedFullHealth).UpdateDatabase(fileProcessingResults);
+            var recheckDays = HealthCheckOptions.Read(configManager).RecheckIntervalDays;
+            new RarAggregator(dbClient, mountFolder, checkedFullHealth, recheckDays).UpdateDatabase(fileProcessingResults);
+            new FileAggregator(dbClient, mountFolder, checkedFullHealth, recheckDays).UpdateDatabase(fileProcessingResults);
+            new SevenZipAggregator(dbClient, mountFolder, checkedFullHealth, recheckDays).UpdateDatabase(fileProcessingResults);
+            new MultipartMkvAggregator(dbClient, mountFolder, checkedFullHealth, recheckDays).UpdateDatabase(fileProcessingResults);
 
             // post-processing
             new RenameDuplicatesPostProcessor(dbClient).RenameDuplicates();
@@ -1186,6 +1190,13 @@ public class QueueItemProcessor(
             .ToDictionary(g => g.Key, g => g.First().Nickname, StringComparer.OrdinalIgnoreCase);
         var historySlot = GetHistoryResponse.HistorySlot.FromHistoryItem(
             historyItem, mountFolder, configManager, providerUsage, nicknamesByHost);
+        if (error is null && _fullHealthVerified
+            && HealthRecoveryService.TryGetRunId(queueItem.SubmissionSource, out var recoveryRunId))
+        {
+            // Persist verification before SAB completion can trigger Arr import.
+            await HealthRecoveryService.RecordVerificationAsync(dbClient.Ctx, recoveryRunId, queueItem.Id, ct)
+                .ConfigureAwait(false);
+        }
         dbClient.Ctx.QueueItems.Remove(queueItem);
         dbClient.Ctx.HistoryItems.Add(historyItem);
         await dbClient.Ctx.SaveChangesAsync(ct).ConfigureAwait(false);

@@ -220,8 +220,8 @@ function Body(props: BodyProps) {
                             </AdvancedItem>
                             <AdvancedItem
                                 eventKey="repairs"
-                                title="Repairs"
-                                description="Automatic repair of failed downloads and broken media library entries."
+                                title="Health checks"
+                                description="File availability checks, connection limits, and allowed checking hours."
                                 isUpdated={isRepairsUpdated}>
                                 <RepairsSettings config={newConfig} setNewConfig={setNewConfig} />
                             </AdvancedItem>

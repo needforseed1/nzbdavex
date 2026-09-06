@@ -2,7 +2,10 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using NzbWebDAV.Clients.Usenet;
 using NzbWebDAV.Clients.Usenet.Models;
+using NzbWebDAV.Database.Models;
 using NzbWebDAV.Exceptions;
+using NzbWebDAV.Models;
+using NzbWebDAV.Models.Nzb;
 using NzbWebDAV.Services;
 using NzbWebDAV.Streams;
 using UsenetSharp.Models;
@@ -12,6 +15,183 @@ namespace NzbWebDAV.Tests.Streams;
 
 public class NzbFileStreamTests
 {
+    [Fact]
+    public async Task DavMultipartReadsAndSeeksRespectVolumeSlicesWithBothReadOverloads()
+    {
+        var client = new RecoveringSeekClient(256, stallFastBody: false);
+        var file = new DavMultipartFile
+        {
+            Metadata = new()
+            {
+                FileParts =
+                [
+                    new() { SegmentIds = ["first"], SegmentIdByteRange = new(0, 256), FilePartByteRange = new(0, 128) },
+                    new() { SegmentIds = ["second"], SegmentIdByteRange = new(0, 256), FilePartByteRange = new(0, 128) },
+                ],
+            },
+        };
+        await using var stream = new DavMultipartFileStream(file, client, 0, null);
+        var buffer = new byte[512];
+        Assert.Equal(0, await stream.ReadAsync(Memory<byte>.Empty));
+        Assert.Equal(0, client.FastBodyCalls);
+        Assert.Equal(128, await stream.ReadAsync(buffer, 1, 256, CancellationToken.None));
+        Assert.Equal(0, buffer[0]);
+        Assert.All(buffer[1..129], value => Assert.Equal((byte)'A', value));
+        Assert.Equal(128, await stream.ReadAsync(buffer.AsMemory()));
+        Assert.Equal(0, await stream.ReadAsync(buffer.AsMemory()));
+        Assert.Equal(256, stream.Position);
+        Assert.Equal(2, client.FastBodyCalls);
+
+        stream.Position = 64;
+        Assert.Equal(64, await stream.ReadAsync(buffer.AsMemory()));
+        Assert.Equal(128, stream.Position);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedUnbufferedFetchCanBeRetriedWithoutSkippingTheArticle(bool cancelled)
+    {
+        var client = new RecoveringSeekClient(256, stallFastBody: false)
+        {
+            NextBodyFailure = cancelled ? new OperationCanceledException() : new IOException("fetch failed"),
+        };
+        await using var stream = new UnbufferedMultiSegmentStream(new[] { "segment-1" }, client, 256);
+
+        var failure = await Record.ExceptionAsync(() => stream.ReadAsync(new byte[1]).AsTask());
+        Assert.IsType(cancelled ? typeof(OperationCanceledException) : typeof(IOException), failure);
+        Assert.Equal(1, await stream.ReadAsync(new byte[1]));
+        Assert.Equal(2, client.FastBodyCalls);
+    }
+
+    [Fact]
+    public async Task MissingArticleDoesNotCompleteAnotherDownloadsAccounting()
+    {
+        var client = new RecoveringSeekClient(256) { NextBodyFailure = new UsenetArticleNotFoundException("missing") };
+        var diagnostics = new PlaybackRequestDiagnostics(Guid.NewGuid(), "/test", "test", null);
+        using var context = PlaybackDiagnosticContext.Begin(diagnostics);
+        diagnostics.UpstreamOperationStarted(); // A different concurrent download.
+        await using var stream = new UnbufferedMultiSegmentStream(new[] { "missing" }, client, 256);
+
+        Assert.Equal(256, await stream.ReadAsync(new byte[256]));
+        Assert.Equal(1, diagnostics.CaptureBufferState().InFlightSegments);
+        Assert.Equal(0, await stream.ReadAsync(new byte[1]));
+        Assert.Equal(1, diagnostics.CaptureBufferState().InFlightSegments);
+        await stream.DisposeAsync();
+        Assert.Equal(1, diagnostics.CaptureBufferState().InFlightSegments);
+    }
+
+    [Fact]
+    public async Task TruncatedMultipartFileFailsWithoutReopeningTheSamePart()
+    {
+        var client = new RecoveringSeekClient(256, stallFastBody: false);
+        var file = new MultipartFile
+        {
+            FileParts = [new() { NzbFile = new() { Subject = "empty" }, ByteRange = new(0, 256) }],
+        };
+        await using var stream = new MultipartFileStream(file, client);
+
+        await Assert.ThrowsAsync<EndOfStreamException>(() => stream.ReadAsync(new byte[1]).AsTask());
+        Assert.Equal(1, client.FileOpenCalls);
+    }
+
+    [Fact]
+    public async Task MultipartReadsRespectPartBoundariesEvenWhenTheArticleIsLonger()
+    {
+        var client = new RecoveringSeekClient(256, stallFastBody: false);
+        var nzb = new NzbFile { Subject = "part" };
+        nzb.Segments.Add(new NzbSegment { MessageId = "segment", Bytes = 256 });
+        var file = new MultipartFile
+        {
+            FileParts =
+            [
+                new() { NzbFile = nzb, ByteRange = new(0, 128) },
+                new() { NzbFile = nzb, ByteRange = new(128, 256) },
+            ],
+        };
+        await using var stream = new MultipartFileStream(file, client);
+
+        Assert.Equal(128, await stream.ReadAsync(new byte[512]));
+        Assert.Equal(128, await stream.ReadAsync(new byte[512]));
+        Assert.Equal(0, await stream.ReadAsync(new byte[512]));
+        Assert.Equal(2, client.FileOpenCalls);
+        Assert.Equal(256, stream.Position);
+    }
+
+    [Fact]
+    public async Task FailedSeekDisposesItsTemporaryReadAheadStream()
+    {
+        var client = new RecoveringSeekClient(256)
+        {
+            PipelineFailure = new IOException("seek download failed"),
+        };
+        await using var stream = new NzbFileStream(["segment-1"], 256, client, 256);
+        stream.Position = 64;
+
+        await Assert.ThrowsAsync<IOException>(() => stream.ReadAsync(new byte[1]).AsTask());
+
+        Assert.Equal(1, client.PipelineCalls);
+        Assert.True(client.LastPipelineToken.IsCancellationRequested);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task EmptySegmentReadPreservesUnreadData(int bufferedArticles)
+    {
+        var client = new RecoveringSeekClient(256, stallFastBody: false);
+        await using var stream = MultiSegmentStream.Create(
+            new[] { "segment-1", "segment-2" }.AsMemory(), client, bufferedArticles,
+            512, 256, true, CancellationToken.None);
+
+        Assert.Equal(0, await stream.ReadAsync(Memory<byte>.Empty));
+        var buffer = new byte[512];
+        await stream.ReadExactlyAsync(buffer);
+        Assert.All(buffer, value => Assert.Equal((byte)'A', value));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task CancelledSegmentReadThrowsWithoutConsumingData(int bufferedArticles)
+    {
+        var client = new RecoveringSeekClient(256, stallFastBody: false);
+        await using var stream = MultiSegmentStream.Create(
+            new[] { "segment-1" }.AsMemory(), client, bufferedArticles,
+            256, 256, true, CancellationToken.None);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => stream.ReadAsync(new byte[1], cts.Token).AsTask());
+        Assert.Equal(1, await stream.ReadAsync(new byte[1]));
+    }
+
+    [Fact]
+    public async Task DisposedFileCannotRestartDownloads()
+    {
+        var client = new RecoveringSeekClient(256);
+        var stream = new NzbFileStream(["segment-1"], 256, client, 256);
+        await stream.DisposeAsync();
+
+        Assert.Throws<ObjectDisposedException>(() => stream.Seek(64, SeekOrigin.Begin));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => stream.ReadAsync(new byte[1]).AsTask());
+        Assert.Equal(0, client.PipelineCalls);
+        Assert.Equal(0, client.FastBodyCalls);
+    }
+
+    [Fact]
+    public async Task EmptyFileReadDoesNotStartDownloads()
+    {
+        var client = new RecoveringSeekClient(256);
+        await using var stream = new NzbFileStream(["segment-1"], 256, client, 256);
+        stream.Position = 64;
+
+        Assert.Equal(0, await stream.ReadAsync(Memory<byte>.Empty));
+        Assert.Equal(0, client.FastBodyCalls);
+        Assert.Equal(0, client.PipelineCalls);
+    }
+
     [Fact]
     public async Task FastSeekBodyFailureFallsBackToTheNormalRetryingStream()
     {
@@ -61,7 +241,7 @@ public class NzbFileStreamTests
             NzbFileStream.CalculateBufferedArticleCapacity(targetBytes, expectedSegmentSize));
     }
 
-    private sealed class RecoveringSeekClient(int segmentSize) : NntpClient
+    private sealed class RecoveringSeekClient(int segmentSize, bool stallFastBody = true) : NntpClient
     {
         private readonly UsenetYencHeader _header = new()
         {
@@ -77,6 +257,10 @@ public class NzbFileStreamTests
         public int FastBodyCalls { get; private set; }
         public int HeaderCalls { get; private set; }
         public int PipelineCalls { get; private set; }
+        public int FileOpenCalls { get; private set; }
+        public Exception? NextBodyFailure { get; set; }
+        public Exception? PipelineFailure { get; init; }
+        public CancellationToken LastPipelineToken { get; private set; }
         public override int PipeliningDepth => 1;
 
         public override Task<UsenetDecodedBodyResponse> DecodedBodyAsync(
@@ -84,13 +268,25 @@ public class NzbFileStreamTests
             CancellationToken cancellationToken)
         {
             FastBodyCalls++;
+            if (NextBodyFailure is { } failure)
+            {
+                NextBodyFailure = null;
+                return Task.FromException<UsenetDecodedBodyResponse>(failure);
+            }
             return Task.FromResult(new UsenetDecodedBodyResponse
             {
                 SegmentId = segmentId,
                 ResponseCode = (int)UsenetResponseType.ArticleRetrievedBodyFollows,
                 ResponseMessage = "222 body follows",
-                Stream = new StallingBody(_header),
+                Stream = stallFastBody ? new StallingBody(_header) : CompleteBody(segmentSize),
             });
+        }
+
+        public override NzbFileStream GetFileStream(NzbFile file, long fileSize, long readAheadBytes)
+        {
+            // Bound a regression in which a short part gets reopened forever.
+            if (++FileOpenCalls > 2) throw new InvalidOperationException("Part reopened repeatedly");
+            return base.GetFileStream(file, fileSize, readAheadBytes);
         }
 
         public override Task<UsenetDecodedBodyResponse> DecodedBodyAsync(
@@ -113,6 +309,8 @@ public class NzbFileStreamTests
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             PipelineCalls++;
+            LastPipelineToken = cancellationToken;
+            if (PipelineFailure is not null) throw PipelineFailure;
             foreach (var segmentId in segmentIds)
             {
                 cancellationToken.ThrowIfCancellationRequested();

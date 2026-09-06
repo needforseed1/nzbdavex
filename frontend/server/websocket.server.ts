@@ -5,48 +5,54 @@ import { BACKEND_URL, FRONTEND_BACKEND_API_KEY } from "~/utils/runtime-config.se
 
 function initializeWebsocketServer(wss: WebSocketServer) {
     // keep track of socket subscriptions
-    const websockets = new Map<WebSocket, any>();
     const subscriptions = new Map<string, Set<WebSocket>>();
     const lastMessage = new Map<string, string>();
     initializeWebsocketClient(subscriptions, lastMessage);
 
     // authenticate new websocket sessions
     wss.on("connection", async (ws: WebSocket, request: IncomingMessage) => {
+        let topics: string[] = [];
+        const unsubscribe = () => {
+            for (const topic of topics) {
+                const subscribers = subscriptions.get(topic);
+                subscribers?.delete(ws);
+                if (subscribers?.size === 0) subscriptions.delete(topic);
+            }
+            topics = [];
+        };
+        // Protocol errors can arrive before authentication completes. Every
+        // accepted socket needs an error listener to prevent a process crash.
+        ws.on('error', () => ws.terminate());
+        ws.on('close', unsubscribe);
         try {
             // ensure user is logged in
             if (!await isAuthenticated(request)) {
                 ws.close(1008, "Unauthorized");
                 return;
             }
+            if (ws.readyState !== WebSocket.OPEN) return;
 
             // handle topic subscription
             ws.onmessage = (event: WebSocket.MessageEvent) => {
                 try {
-                    var topics = JSON.parse(event.data.toString());
-                    websockets.set(ws, topics);
-                    for (const topic in topics) {
+                    const requested: unknown = JSON.parse(event.data.toString());
+                    if (requested === null || typeof requested !== 'object' || Array.isArray(requested)
+                        || Object.values(requested).some(value => value !== 'state' && value !== 'event')) {
+                        throw new Error('Invalid topic subscriptions');
+                    }
+                    unsubscribe();
+                    topics = Object.keys(requested);
+                    for (const [topic, mode] of Object.entries(requested)) {
                         var topicSubscriptions = subscriptions.get(topic);
                         if (topicSubscriptions) topicSubscriptions.add(ws);
                         else subscriptions.set(topic, new Set<WebSocket>([ws]));
-                        if (topics[topic] === 'state') {
+                        if (mode === 'state') {
                             var messageToSend = lastMessage.get(topic);
                             if (messageToSend) ws.send(messageToSend);
                         }
                     }
                 } catch {
                     ws.close(1003, "Could not process topic subscription. If recently updated, try refreshing the page.");
-                }
-            };
-
-            // unsubscribe from topics
-            ws.onclose = () => {
-                var topics = websockets.get(ws);
-                if (topics) {
-                    websockets.delete(ws);
-                    for (const topic in topics) {
-                        var topicSubscriptions = subscriptions.get(topic);
-                        if (topicSubscriptions) topicSubscriptions.delete(ws);
-                    }
                 }
             };
         } catch (error) {
@@ -80,10 +86,18 @@ export function initializeWebsocketClient(subscriptions: Map<string, Set<WebSock
         };
 
         socket.onmessage = (event: WebSocket.MessageEvent) => {
-            var rawMessage = event.data.toString();
-            var topicMessage = JSON.parse(rawMessage);
-            var [topic, message] = [topicMessage.Topic, topicMessage.Message];
-            if (!topic || !message) return;
+            const rawMessage = event.data.toString();
+            let topicMessage: unknown;
+            try {
+                topicMessage = JSON.parse(rawMessage);
+            } catch {
+                return;
+            }
+            if (!topicMessage || typeof topicMessage !== 'object'
+                || !('Topic' in topicMessage) || typeof topicMessage.Topic !== 'string'
+                || !('Message' in topicMessage) || typeof topicMessage.Message !== 'string') return;
+            const topic = topicMessage.Topic;
+            if (!topic) return;
             lastMessage.set(topic, rawMessage);
             var subscribed = subscriptions.get(topic) || [];
             subscribed.forEach(client => {

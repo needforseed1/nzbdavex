@@ -3,18 +3,29 @@ using NzbWebDAV.Config;
 
 namespace NzbWebDAV.Services;
 
-public class PreflightCache(ConfigManager configManager)
+public class PreflightCache
 {
+    private readonly ConfigManager _configManager;
+    private readonly TimeProvider _timeProvider;
+
+    public PreflightCache(ConfigManager configManager) : this(configManager, TimeProvider.System) { }
+
+    internal PreflightCache(ConfigManager configManager, TimeProvider timeProvider)
+    {
+        _configManager = configManager;
+        _timeProvider = timeProvider;
+    }
+
     private readonly ConcurrentDictionary<string, Entry> _entries = new();
-    private DateTimeOffset _lastSweep = DateTimeOffset.UtcNow;
     private static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(1);
+    private readonly CacheSweepGate _sweep = new(SweepInterval);
 
     public Entry? Get(string nzbUrl)
     {
         if (!_entries.TryGetValue(nzbUrl, out var entry)) return null;
-        if (DateTimeOffset.UtcNow > entry.ExpiresAt)
+        if (_timeProvider.GetUtcNow() >= entry.ExpiresAt)
         {
-            _entries.TryRemove(nzbUrl, out _);
+            _entries.TryRemove(new KeyValuePair<string, Entry>(nzbUrl, entry));
             return null;
         }
         return entry;
@@ -22,14 +33,15 @@ public class PreflightCache(ConfigManager configManager)
 
     public void SetVerified(string nzbUrl, byte[]? nzbBytes, PlaybackFastVerifier.Verdict verdict, string? responderHost)
     {
-        var ttl = TimeSpan.FromSeconds(configManager.GetPreflightTtlSeconds());
+        var ttl = TimeSpan.FromSeconds(_configManager.GetPreflightTtlSeconds());
+        var now = _timeProvider.GetUtcNow();
         _entries[nzbUrl] = new Entry
         {
             NzbBytes = nzbBytes,
             Verdict = verdict,
             ResponderHost = responderHost,
-            PreparedAt = DateTimeOffset.UtcNow,
-            ExpiresAt = DateTimeOffset.UtcNow + ttl,
+            PreparedAt = now,
+            ExpiresAt = now + ttl,
         };
         SweepIfDue();
     }
@@ -38,12 +50,11 @@ public class PreflightCache(ConfigManager configManager)
 
     private void SweepIfDue()
     {
-        var now = DateTimeOffset.UtcNow;
-        if (now - _lastSweep < SweepInterval) return;
-        _lastSweep = now;
+        var now = _timeProvider.GetUtcNow();
+        if (!_sweep.TryEnter(now)) return;
         foreach (var kv in _entries)
         {
-            if (now > kv.Value.ExpiresAt) _entries.TryRemove(kv.Key, out _);
+            if (now >= kv.Value.ExpiresAt) _entries.TryRemove(kv);
         }
     }
 

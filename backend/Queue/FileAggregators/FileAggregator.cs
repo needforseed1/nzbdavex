@@ -5,7 +5,8 @@ using NzbWebDAV.Queue.FileProcessors;
 
 namespace NzbWebDAV.Queue.FileAggregators;
 
-public class FileAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, bool checkedFullHealth) : BaseAggregator
+public class FileAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, bool checkedFullHealth,
+    int healthRecheckIntervalDays = 7) : BaseAggregator
 {
     protected override DavDatabaseClient DBClient => dbClient;
     protected override DavItem MountDirectory => mountDirectory;
@@ -36,7 +37,8 @@ public class FileAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, 
                 lastHealthCheck: checkedFullHealth ? DateTimeOffset.UtcNow : null,
                 historyItemId: MountDirectory.HistoryItemId,
                 fileBlobId: davNzbFile.Id,
-                nzbBlobId: MountDirectory.HistoryItemId
+                nzbBlobId: MountDirectory.HistoryItemId,
+                healthRecheckIntervalDays: healthRecheckIntervalDays
             );
 
             dbClient.Ctx.Items.Add(davItem);

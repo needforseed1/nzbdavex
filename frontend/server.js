@@ -15,7 +15,15 @@ const app = express();
 app.use(compression({
     // Don't compress proxied WebDAV/media/API responses; keep Content-Length intact for seek
     filter: (req, res) => {
-        const path = decodeURIComponent(req.path || "");
+        let path;
+        try {
+            path = decodeURIComponent(req.path || "");
+        }
+        catch {
+            // Error responses also pass through this header hook. Throwing here
+            // escapes Express's error handler and terminates the Node process.
+            return false;
+        }
         if (path.startsWith("/view") ||
             path.startsWith("/.ids") ||
             path.startsWith("/nzbs") ||

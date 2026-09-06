@@ -44,7 +44,7 @@
 
 .statsGrid {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     background-color: var(--border-subtle);
     gap: 1px;
     border-radius: var(--radius-md);
@@ -105,7 +105,7 @@
     box-shadow: 0 0 6px rgba(248, 113, 113, 0.4);
 }
 
-@media (max-width: 600px) {
+@media (max-width: 800px) {
     .statsGrid {
         grid-template-columns: repeat(2, 1fr);
     }

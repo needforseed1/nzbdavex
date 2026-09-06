@@ -516,10 +516,54 @@ public class MultiProviderNntpClient(
     public override Task<UsenetStatResponse> StatAsync(SegmentId segmentId, CancellationToken cancellationToken)
     {
         return RunFromPoolWithBackup(
-            (x, attemptToken) => x.StatAsync(segmentId, attemptToken),
+            (x, attemptToken) => BackgroundHealthDiagnosticsCapture.IsActive &&
+                x is MultiConnectionNntpClient provider
+                    ? CaptureBackgroundStatAsync(provider, segmentId, attemptToken, cancellationToken)
+                    : x.StatAsync(segmentId, attemptToken),
             cancellationToken,
             statOperation: true,
             playbackSegmentId: (string)segmentId);
+    }
+
+    private static async Task<UsenetStatResponse> CaptureBackgroundStatAsync(
+        MultiConnectionNntpClient provider, SegmentId segmentId,
+        CancellationToken attemptToken, CancellationToken callerToken)
+    {
+        var timer = Stopwatch.StartNew();
+        var received = 0;
+        var found = 0;
+        var missing = 0;
+        var failures = 0;
+        try
+        {
+            var response = await provider.StatAsync(segmentId, attemptToken).ConfigureAwait(false);
+            if (response.ResponseType == UsenetResponseType.ArticleExists)
+                received = found = 1;
+            else if (response.ResponseType == UsenetResponseType.NoArticleWithThatMessageId)
+                received = missing = 1;
+            else
+                failures = 1;
+            return response;
+        }
+        catch (UsenetArticleNotFoundException)
+        {
+            received = missing = 1;
+            throw;
+        }
+        catch (OperationCanceledException) when (callerToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            failures = 1;
+            throw;
+        }
+        finally
+        {
+            BackgroundHealthDiagnosticsCapture.Record(provider.Id, provider.Host,
+                1, received, found, missing, failures, timer.ElapsedMilliseconds);
+        }
     }
 
     public override Task<UsenetHeadResponse> HeadAsync(SegmentId segmentId, CancellationToken cancellationToken)
@@ -3150,8 +3194,13 @@ public class MultiProviderNntpClient(
                 recoveryLease?.Dispose();
                 providerReservation.Dispose();
                 if (!gateSkipped)
+                {
                     plan?.RecordAttempt(provider, attempted.Count, received, found, missing,
                         stopwatch.ElapsedMilliseconds, lastAttemptFailed, providerFaulted);
+                    BackgroundHealthDiagnosticsCapture.Record(provider.Id, provider.Host,
+                        attempted.Count, received, found, missing, lastAttemptFailed ? 1 : 0,
+                        stopwatch.ElapsedMilliseconds);
+                }
             }
 
             pending = stillPending;

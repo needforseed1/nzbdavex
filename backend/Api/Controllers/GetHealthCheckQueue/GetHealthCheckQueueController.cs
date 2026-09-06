@@ -11,9 +11,14 @@ public class GetHealthCheckQueueController(DavDatabaseClient dbClient) : BaseApi
 {
     private async Task<GetHealthCheckQueueResponse> GetHealthCheckQueue(GetHealthCheckQueueRequest request)
     {
-        var davItems = await HealthCheckService.GetHealthCheckQueueItems(dbClient)
+        var query = HealthCheckQueries.VisibleFiles(HealthCheckService.GetHealthCheckQueueItemsQuery(dbClient),
+            dbClient.Ctx.HealthCheckResults, request.IncludeSuccessful);
+        if (request.Search.Length > 0) query = query.Where(x => x.Path.Contains(request.Search));
+        var total = await query.CountAsync(request.CancellationToken).ConfigureAwait(false);
+        var davItems = await query.OrderBy(x => x.NextHealthCheck).ThenByDescending(x => x.ReleaseDate).ThenBy(x => x.Id)
+            .Skip(request.Offset)
             .Take(request.PageSize)
-            .ToListAsync().ConfigureAwait(false);
+            .ToListAsync(request.CancellationToken).ConfigureAwait(false);
 
         var uncheckedCount = await HealthCheckService.GetHealthCheckQueueItemsQuery(dbClient)
             .Where(x => x.NextHealthCheck == null)
@@ -22,6 +27,7 @@ public class GetHealthCheckQueueController(DavDatabaseClient dbClient) : BaseApi
         return new GetHealthCheckQueueResponse()
         {
             UncheckedCount = uncheckedCount,
+            TotalCount = total,
             Items = davItems.Select(x => new GetHealthCheckQueueResponse.HealthCheckQueueItem()
             {
                 Id = x.Id.ToString(),

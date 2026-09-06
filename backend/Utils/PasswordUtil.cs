@@ -26,7 +26,7 @@ public static class PasswordUtil
         {
             cacheEntry.Size = 1;
             return Hasher.VerifyHashedPassword(null!, hash, password + salt);
-        }) == PasswordVerificationResult.Success;
+        }) is PasswordVerificationResult.Success or PasswordVerificationResult.SuccessRehashNeeded;
     }
 
     private record CacheKey(string Hash, string Password, string Salt);

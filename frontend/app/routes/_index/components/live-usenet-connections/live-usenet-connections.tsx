@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import styles from "./live-usenet-connections.module.css";
-import { receiveMessage } from "~/utils/websocket-util";
+import { connectWebsocket, receiveMessage } from "~/utils/websocket-util";
 import { useNavigate } from "react-router";
 
 const usenetConnectionsTopic = {'cxs': 'state'};
@@ -16,22 +16,15 @@ export function LiveUsenetConnections() {
     const warmPercent = 100 * (warm / max);
 
     useEffect(() => {
-        let ws: WebSocket;
-        let disposed = false;
-        function connect() {
-            ws = new WebSocket(window.location.origin.replace(/^http/, 'ws'));
-            ws.onmessage = receiveMessage((_, message) => setConnections(message));
-            ws.onopen = () => ws.send(JSON.stringify(usenetConnectionsTopic));
-            ws.onerror = () => { ws.close() };
-            ws.onclose = onClose;
-            return () => { disposed = true; ws.close(); }
-        }
         function onClose(e: CloseEvent) {
             if (e.code == 1008) navigate('/login');
-            !disposed && setTimeout(() => connect(), 1000);
             setConnections(null);
         }
-        return connect();
+        return connectWebsocket((ws) => {
+            ws.onmessage = receiveMessage((_, message) => setConnections(message));
+            ws.onopen = () => ws.send(JSON.stringify(usenetConnectionsTopic));
+            ws.onclose = onClose;
+        });
     }, [setConnections]);
 
     return (

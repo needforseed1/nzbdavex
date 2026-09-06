@@ -23,6 +23,10 @@ public class NzbFileStream(
     private long _position;
     private bool _disposed;
     private Stream? _innerStream;
+    // The exposed length can be a historical payload limit. Segment headers
+    // describe the complete underlying volume, including archive trailers.
+    private long? _verifiedSegmentSize;
+    private long SegmentSearchSize => _verifiedSegmentSize ?? fileSize;
 
     // Average yEnc-decoded size per segment in this file. Used to (a) zero-fill
     // missing segments mid-stream so the demuxer can resync instead of the
@@ -31,7 +35,7 @@ public class NzbFileStream(
     // segments within a single NzbFile are produced uniformly except for the
     // tail, so the average is within a few percent of any real segment.
     private long ExpectedSegmentSize =>
-        fileSegmentIds.Length > 0 ? Math.Max(1, fileSize / fileSegmentIds.Length) : 0;
+        fileSegmentIds.Length > 0 ? Math.Max(1, SegmentSearchSize / fileSegmentIds.Length) : 0;
 
     public override bool CanSeek => true;
     public override long Length => fileSize;
@@ -49,18 +53,23 @@ public class NzbFileStream(
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        if (_position >= fileSize) return 0;
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_position >= fileSize || buffer.IsEmpty) return 0;
         _innerStream ??= await GetFileStream(_position, cancellationToken).ConfigureAwait(false);
-        var read = await _innerStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        var bytesToRead = (int)Math.Min(buffer.Length, fileSize - _position);
+        var read = await _innerStream.ReadAsync(buffer[..bytesToRead], cancellationToken).ConfigureAwait(false);
         _position += read;
         return read;
     }
 
     public override long Seek(long offset, SeekOrigin origin)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         var absoluteOffset = origin == SeekOrigin.Begin ? offset
-            : origin == SeekOrigin.Current ? _position + offset
+            : origin == SeekOrigin.Current ? checked(_position + offset)
             : throw new InvalidOperationException("SeekOrigin must be Begin or Current.");
+        ArgumentOutOfRangeException.ThrowIfNegative(absoluteOffset);
         if (_position == absoluteOffset) return _position;
         _position = absoluteOffset;
         _innerStream?.Dispose();
@@ -68,21 +77,27 @@ public class NzbFileStream(
         return _position;
     }
 
-    private async Task<InterpolationSearch.Result> SeekSegment(long byteOffset, CancellationToken ct)
+    private async Task<InterpolationSearch.Result> SeekSegment(long byteOffset, CancellationToken ct,
+        long? authoritativeSize = null)
     {
-        var avg = ExpectedSegmentSize;
+        var searchSize = authoritativeSize ?? SegmentSearchSize;
+        var avg = fileSegmentIds.Length > 0 ? Math.Max(1, searchSize / fileSegmentIds.Length) : 0;
         return await InterpolationSearch.Find(
             byteOffset,
             new LongRange(0, fileSegmentIds.Length),
-            new LongRange(0, fileSize),
+            new LongRange(0, searchSize),
             async (guess) =>
             {
                 try
                 {
                     var header = await usenetClient.GetYencHeadersAsync(fileSegmentIds[guess], ct).ConfigureAwait(false);
+                    if (authoritativeSize.HasValue &&
+                        (header.FileSize != searchSize || header.PartOffset < 0 || header.PartSize <= 0 ||
+                         header.PartOffset > searchSize || header.PartSize > searchSize - header.PartOffset))
+                        throw new SeekPositionNotFoundException("Inconsistent segment bounds during seek recovery.");
                     return new LongRange(header.PartOffset, header.PartOffset + header.PartSize);
                 }
-                catch (UsenetArticleNotFoundException e)
+                catch (UsenetArticleNotFoundException e) when (!authoritativeSize.HasValue)
                 {
                     // The probe segment itself is missing — fall back to a
                     // synthetic uniform-size range so interpolation can still
@@ -93,15 +108,15 @@ public class NzbFileStream(
                         "Seek probe hit missing article {SegmentId} (segment index {Index}). Using estimated range.",
                         e.SegmentId, guess);
                     var start = guess * avg;
-                    var end = Math.Min(fileSize, start + avg);
+                    var end = Math.Min(searchSize, start + avg);
                     return new LongRange(start, end);
                 }
-                catch (Exception e) when (readAheadBytes > 0 && !ct.IsCancellationRequested)
+                catch (Exception e) when (!authoritativeSize.HasValue && readAheadBytes > 0 && !ct.IsCancellationRequested)
                 {
                     Log.Warning(e,
                         "Seek probe transient failure on segment index {Index}. Using estimated range.", guess);
                     var start = guess * avg;
-                    var end = Math.Min(fileSize, start + avg);
+                    var end = Math.Min(searchSize, start + avg);
                     return new LongRange(start, end);
                 }
             },
@@ -115,11 +130,40 @@ public class NzbFileStream(
         var fast = await TryGetSeekStreamFast(rangeStart, cancellationToken).ConfigureAwait(false);
         if (fast != null) return fast;
 
-        var foundSegment = await SeekSegment(rangeStart, cancellationToken).ConfigureAwait(false);
+        InterpolationSearch.Result foundSegment;
+        try
+        {
+            foundSegment = await SeekSegment(rangeStart, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SeekPositionNotFoundException) when (fileSegmentIds.Length > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var last = await usenetClient.GetYencHeadersAsync(fileSegmentIds[^1], cancellationToken)
+                .ConfigureAwait(false);
+            // Only a self-consistent final segment can establish a new search
+            // bound. Never turn unavailable articles into estimated recovery.
+            if (last.FileSize <= 0 || last.PartOffset < 0 || last.PartOffset >= last.FileSize ||
+                last.PartSize != last.FileSize - last.PartOffset ||
+                last.FileSize == SegmentSearchSize || rangeStart >= last.FileSize)
+                throw;
+
+            foundSegment = await SeekSegment(rangeStart, cancellationToken, last.FileSize).ConfigureAwait(false);
+            Log.Warning("Recovered seek at {Offset} using segment volume size {ActualSize}; stored size was {StoredSize}.",
+                rangeStart, last.FileSize, SegmentSearchSize);
+            _verifiedSegmentSize = last.FileSize;
+        }
         var stream = GetMultiSegmentStream(foundSegment.FoundIndex, failFastOnFirstSegment: false, cancellationToken);
-        await stream.DiscardBytesAsync(rangeStart - foundSegment.FoundByteRange.StartInclusive, cancellationToken)
-            .ConfigureAwait(false);
-        return stream;
+        try
+        {
+            await stream.DiscardBytesAsync(rangeStart - foundSegment.FoundByteRange.StartInclusive, cancellationToken)
+                .ConfigureAwait(false);
+            return stream;
+        }
+        catch
+        {
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     private const int MaxSeekGuessCorrection = 3;

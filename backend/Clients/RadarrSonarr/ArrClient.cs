@@ -6,13 +6,14 @@ using NzbWebDAV.Config;
 
 namespace NzbWebDAV.Clients.RadarrSonarr;
 
-public class ArrClient(string host, string apiKey)
+public class ArrClient(string host, string apiKey, HttpClient? transport = null)
 {
     protected static readonly HttpClient HttpClient = new()
     {
         Timeout = TimeSpan.FromSeconds(30),
     };
 
+    protected HttpClient TransportClient { get; } = transport ?? HttpClient;
     public string Host { get; } = host.Trim().TrimEnd('/');
     private string ApiKey { get; } = apiKey;
     private const string BasePath = "/api/v3";
@@ -58,22 +59,22 @@ public class ArrClient(string host, string apiKey)
 
     protected async Task<T> GetRoot<T>(string rootPath, CancellationToken ct = default)
     {
-        var request = new HttpRequestMessage(HttpMethod.Get, $"{Host}{rootPath}");
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"{Host}{rootPath}");
         using var response = await SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
         await using var stream = await response.Content.ReadAsStreamAsync(ct);
         return await JsonSerializer.DeserializeAsync<T>(stream, cancellationToken: ct) ?? throw new NullReferenceException();
     }
 
-    protected async Task<T> Post<T>(string path, object body)
+    protected async Task<T> Post<T>(string path, object body, CancellationToken ct = default)
     {
-        var request = new HttpRequestMessage(HttpMethod.Post, GetRequestUri(path));
+        using var request = new HttpRequestMessage(HttpMethod.Post, GetRequestUri(path));
         var jsonBody = JsonSerializer.Serialize(body);
         request.Content = new StringContent(jsonBody, new MediaTypeHeaderValue("application/json"));
-        using var response = await SendAsync(request);
+        using var response = await SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
-        await using var stream = await response.Content.ReadAsStreamAsync();
-        return await JsonSerializer.DeserializeAsync<T>(stream) ?? throw new NullReferenceException();
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        return await JsonSerializer.DeserializeAsync<T>(stream, cancellationToken: ct) ?? throw new NullReferenceException();
     }
 
     protected async Task<HttpStatusCode> Delete(
@@ -81,7 +82,7 @@ public class ArrClient(string host, string apiKey)
         Dictionary<string, string>? queryParams = null,
         CancellationToken ct = default)
     {
-        var request = new HttpRequestMessage(HttpMethod.Delete, GetRequestUri(path, queryParams));
+        using var request = new HttpRequestMessage(HttpMethod.Delete, GetRequestUri(path, queryParams));
         using var response = await SendAsync(request, ct);
         return response.StatusCode;
     }
@@ -99,6 +100,6 @@ public class ArrClient(string host, string apiKey)
     private Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct = default)
     {
         request.Headers.Add("X-Api-Key", ApiKey);
-        return HttpClient.SendAsync(request, ct);
+        return TransportClient.SendAsync(request, ct);
     }
 }

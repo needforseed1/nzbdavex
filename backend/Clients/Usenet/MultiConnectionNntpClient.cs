@@ -55,7 +55,7 @@ public class MultiConnectionNntpClient(
     // this provider should be skipped when it has exhausted its block.
     public long? ByteLimit { get; } = byteLimit;
     public long BytesUsedOffset { get; } = bytesUsedOffset;
-    public bool IsTripped => circuitBreaker.IsTripped || connectionPool.CapacityUnavailable;
+    public bool IsTripped => circuitBreaker.IsTripped;
     public int LiveConnections => connectionPool.LiveConnections;
     public int WarmConnections => connectionPool.WarmConnections;
     public int IdleConnections => connectionPool.IdleConnections;

@@ -1,5 +1,4 @@
-﻿using System.Buffers;
-using UsenetSharp.Streams;
+﻿using UsenetSharp.Streams;
 
 namespace NzbWebDAV.Streams;
 
@@ -23,47 +22,31 @@ public class CancellableStream(Stream innerStream, CancellationToken token) : Fa
         _innerStream.Flush();
     }
 
-    public override Task FlushAsync(CancellationToken cancellationToken)
+    public override async Task FlushAsync(CancellationToken cancellationToken)
     {
         CheckDisposed();
-        return _innerStream.FlushAsync(GetEffectiveToken(cancellationToken));
+        using var linked = LinkTokensIfNeeded(cancellationToken);
+        await _innerStream.FlushAsync(linked?.Token ?? GetEffectiveToken(cancellationToken)).ConfigureAwait(false);
     }
 
-    public override int Read(byte[] buffer, int offset, int count)
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         CheckDisposed();
-        return ReadAsync(buffer, offset, count, token)
-            .GetAwaiter()
-            .GetResult();
+        using var linked = LinkTokensIfNeeded(cancellationToken);
+        return await _innerStream.ReadAsync(buffer, linked?.Token ?? GetEffectiveToken(cancellationToken))
+            .ConfigureAwait(false);
     }
 
-    public override int Read(Span<byte> buffer)
-    {
-        CheckDisposed();
-        var array = ArrayPool<byte>.Shared.Rent(buffer.Length);
-        try
-        {
-            var buffer1 = new Memory<byte>(array, 0, buffer.Length);
-            var result = this.ReadAsync(buffer1, token).AsTask().GetAwaiter().GetResult();
-            buffer1.Span[..result].CopyTo(buffer);
-            return result;
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(array);
-        }
-    }
-
-    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-    {
-        CheckDisposed();
-        return _innerStream.ReadAsync(buffer, GetEffectiveToken(cancellationToken));
-    }
+    private CancellationTokenSource? LinkTokensIfNeeded(CancellationToken cancellationToken) =>
+        token.CanBeCanceled && cancellationToken.CanBeCanceled && token != cancellationToken
+            ? CancellationTokenSource.CreateLinkedTokenSource(token, cancellationToken)
+            : null;
 
     // Some third-party async readers call Stream.ReadAsync with
     // CancellationToken.None even when their outer iterator was given a
     // token. This wrapper is explicitly bound to `token`, so preserve that
-    // cancellation boundary whenever the stored token can be cancelled.
+    // cancellation boundary, linking distinct caller tokens for operations
+    // that also have their own deadline.
     private CancellationToken GetEffectiveToken(CancellationToken cancellationToken) =>
         token.CanBeCanceled ? token : cancellationToken;
 

@@ -42,67 +42,76 @@ public class GetWebdavItemController(
 
         // get the file stream and set the file-size in header
         var stream = await item.GetReadableStreamAsync(HttpContext.RequestAborted).ConfigureAwait(false);
+        try
+        {
+            var fileSize = stream.Length;
+
+            var idFile = item as DatabaseStoreIdFile;
+
+            if (idFile?.HistoryItemId is { } hid)
+                HttpContext.Items["historyItemId"] = hid;
+
+            // Now that the real filename + size are known, update the active-read
+            // entry so the UI shows the human-readable name instead of the .ids GUID.
+            var displayName = idFile?.FriendlyName ?? item.Name;
+            HttpContext.Items["playbackFileName"] = displayName;
+            if (HttpContext.Items["readSessionId"] is Guid sid)
+            {
+                activeReadRegistry.UpdateInfo(sid, displayName, fileSize);
+                activeReadRegistry.UpdateContentIds(sid, idFile?.DavItemId, idFile?.HistoryItemId);
+            }
+
+            // set the content-type and content-disposition headers
+            Response.Headers["Content-Type"] = GetContentType(item.Name);
+            Response.Headers["Content-Disposition"] = GetContentDisposition(item.Name, request.ShouldDownload);
+
+            // disable compression to keep Content-Length intact for clients that need seeking
+            Response.Headers["Content-Encoding"] = "identity";
+            Response.Headers["Accept-Ranges"] = "bytes";
+
+            return ApplyRange(request, stream, HttpContext);
+        }
+        catch
+        {
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    internal static Stream ApplyRange(GetWebdavItemRequest request, Stream stream, HttpContext context)
+    {
         var fileSize = stream.Length;
-
-        var idFile = item as DatabaseStoreIdFile;
-
-        if (idFile?.HistoryItemId is { } hid)
-            HttpContext.Items["historyItemId"] = hid;
-
-        // Now that the real filename + size are known, update the active-read
-        // entry so the UI shows the human-readable name instead of the .ids GUID.
-        var displayName = idFile?.FriendlyName ?? item.Name;
-        HttpContext.Items["playbackFileName"] = displayName;
-        if (HttpContext.Items["readSessionId"] is Guid sid)
+        var response = context.Response;
+        context.Items["effectiveRangeStart"] = 0L;
+        if (request.RangeStart is null && request.SuffixLength is null)
         {
-            activeReadRegistry.UpdateInfo(sid, displayName, fileSize);
-            activeReadRegistry.UpdateContentIds(sid, idFile?.DavItemId, idFile?.HistoryItemId);
+            response.ContentLength = fileSize;
+            return stream;
         }
 
-        // set the content-type and content-disposition headers
-        Response.Headers["Content-Type"] = GetContentType(item.Name);
-        Response.Headers["Content-Disposition"] = GetContentDisposition(item.Name, request.ShouldDownload);
-
-        // disable compression to keep Content-Length intact for clients that need seeking
-        Response.Headers["Content-Encoding"] = "identity";
-        Response.Headers["Accept-Ranges"] = "bytes";
-
-        // Resolve the suffix form ("bytes=-N", last N bytes) now that fileSize
-        // is known. Clamp at zero so an oversized suffix means "the whole file"
-        // rather than seeking before byte 0.
-        long? rangeStart = request.RangeStart;
-        long? rangeEnd = request.RangeEnd;
-        if (request.SuffixLength is { } suffixLen)
+        var range = new HttpByteRange(request.RangeStart, request.RangeEnd, request.SuffixLength);
+        if (!range.TryResolve(fileSize, out var start, out var end))
         {
-            rangeStart = Math.Max(0, fileSize - suffixLen);
-            rangeEnd = fileSize - 1;
+            response.StatusCode = StatusCodes.Status416RangeNotSatisfiable;
+            response.Headers.ContentRange = $"bytes */{fileSize}";
+            response.ContentLength = 0;
+            return stream.LimitLength(0);
         }
 
-        // Stash the effective start so HandleRequest can report playback
-        // position from the real offset (not from 0) for suffix-range reads.
-        HttpContext.Items["effectiveRangeStart"] = rangeStart ?? 0L;
-
-        if (rangeStart is not null)
+        // Empty representations have no bytes to describe with Content-Range.
+        if (fileSize == 0)
         {
-            // compute
-            var end = rangeEnd ?? (fileSize - 1);
-            var chunkSize = 1 + end - rangeStart.Value;
-
-            // seek
-            stream.Seek(rangeStart.Value, SeekOrigin.Begin);
-            if (rangeEnd is not null) stream = stream.LimitLength(chunkSize);
-
-            // set response headers
-            Response.Headers["Content-Range"] = $"bytes {rangeStart}-{end}/{fileSize}";
-            Response.Headers["Content-Length"] = chunkSize.ToString();
-            Response.StatusCode = 206;
-        }
-        else
-        {
-            Response.Headers["Content-Length"] = fileSize.ToString();
+            response.ContentLength = 0;
+            return stream;
         }
 
-        return stream;
+        context.Items["effectiveRangeStart"] = start;
+        var chunkSize = end - start + 1;
+        stream.Seek(start, SeekOrigin.Begin);
+        response.Headers.ContentRange = $"bytes {start}-{end}/{fileSize}";
+        response.ContentLength = chunkSize;
+        response.StatusCode = StatusCodes.Status206PartialContent;
+        return stream.LimitLength(chunkSize);
     }
 
     [HttpGet]

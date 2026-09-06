@@ -377,12 +377,13 @@ class BackendClient {
         return data.deleted ?? 0;
     }
 
-    public async getHealthCheckHistory(pageSize?: number): Promise<HealthCheckHistoryResponse> {
+    public async getHealthCheckHistory(pageSize?: number, repairedOnly = false): Promise<HealthCheckHistoryResponse> {
         let url = BACKEND_URL + "/api/get-health-check-history";
 
         if (pageSize !== undefined) {
             url += `?pageSize=${pageSize}`;
         }
+        if (repairedOnly) url += `${url.includes("?") ? "&" : "?"}repairedOnly=true`;
 
         const apiKey = FRONTEND_BACKEND_API_KEY;
         const response = await fetch(url, {
@@ -851,6 +852,7 @@ export type TestUsenetConnectionRequest = {
 }
 
 export type HealthCheckQueueResponse = {
+    totalCount: number,
     uncheckedCount: number,
     items: HealthCheckQueueItem[]
 }
@@ -866,6 +868,7 @@ export type HealthCheckQueueItem = {
 }
 
 export type HealthCheckHistoryResponse = {
+    totalCount: number,
     stats: HealthCheckStats[],
     items: HealthCheckResult[]
 }
@@ -883,7 +886,41 @@ export type HealthCheckResult = {
     path: string,
     result: HealthResult,
     repairStatus: RepairAction,
-    message: string | null
+    message: string | null,
+    details: HealthCheckDetails | null,
+    nzbBlobId: string | null,
+    nzbName: string | null,
+    issueGroup?: {
+        confirmedMissingArticles: number,
+        fileIds: string[],
+        recordedFailedChecks: number,
+        files: { davItemId: string, path: string, message: string | null, missingArticleIds: string[], recordedFailedChecks: number }[],
+    } | null,
+}
+
+export type HealthCheckDetails = {
+    durationMs: number,
+    checkedSegments: number,
+    totalSegments: number,
+    connectionLimit: number,
+    manual: boolean,
+    resumedFrom: number,
+    missingArticleId: string | null,
+    missingArticleIds?: string[],
+    scanComplete?: boolean,
+    errorType: string | null,
+    providers: HealthCheckProviderDetails[],
+}
+
+export type HealthCheckProviderDetails = {
+    providerId: string,
+    host: string,
+    attempted: number,
+    received: number,
+    found: number,
+    missing: number,
+    failures: number,
+    workMs: number,
 }
 
 export enum HealthResult {
@@ -897,6 +934,7 @@ export enum RepairAction {
     Repaired = 1,
     Deleted = 2,
     ActionNeeded = 3,
+    Replaced = 4,
 }
 
 export type OverviewWindow = "24h" | "7d" | "30d" | "all";

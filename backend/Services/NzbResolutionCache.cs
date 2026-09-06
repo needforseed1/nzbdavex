@@ -6,7 +6,14 @@ namespace NzbWebDAV.Services;
 public class NzbResolutionCache
 {
     private static readonly TimeSpan Ttl = TimeSpan.FromHours(24);
+    private static readonly TimeSpan CleanupInterval = TimeSpan.FromMinutes(1);
     private readonly ConcurrentDictionary<string, Entry> _entries = new();
+    private readonly TimeProvider _timeProvider;
+    private readonly CacheSweepGate _sweep = new(CleanupInterval);
+
+    public NzbResolutionCache() : this(TimeProvider.System) { }
+
+    internal NzbResolutionCache(TimeProvider timeProvider) => _timeProvider = timeProvider;
 
     /// <summary>
     /// Register a candidate group and return one token per candidate. Each token's entry
@@ -15,7 +22,8 @@ public class NzbResolutionCache
     /// </summary>
     public string[] AddGroup(IReadOnlyList<Candidate> candidates, string type, string profileToken, string id)
     {
-        Cleanup();
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        Cleanup(now);
         var tokens = new string[candidates.Count];
         for (var i = 0; i < candidates.Count; i++)
         {
@@ -27,21 +35,31 @@ public class NzbResolutionCache
                 Type = type,
                 ProfileToken = profileToken,
                 Id = id,
-                CreatedAt = DateTime.UtcNow,
+                CreatedAt = now,
             };
             tokens[i] = token;
         }
         return tokens;
     }
 
-    public Entry? Get(string token) => _entries.TryGetValue(token, out var e) ? e : null;
-
-    private void Cleanup()
+    public Entry? Get(string token)
     {
-        var cutoff = DateTime.UtcNow - Ttl;
+        if (!_entries.TryGetValue(token, out var entry)) return null;
+        if (_timeProvider.GetUtcNow().UtcDateTime - entry.CreatedAt < Ttl) return entry;
+        _entries.TryRemove(new KeyValuePair<string, Entry>(token, entry));
+        return null;
+    }
+
+    private void Cleanup(DateTime now)
+    {
+        // Search adds one entry per candidate. Scanning all retained groups for
+        // every search makes insertion progressively slower over the 24h TTL.
+        if (!_sweep.TryEnter(now)) return;
+
+        var cutoff = now - Ttl;
         foreach (var kv in _entries)
-            if (kv.Value.CreatedAt < cutoff)
-                _entries.TryRemove(kv.Key, out _);
+            if (kv.Value.CreatedAt <= cutoff)
+                _entries.TryRemove(kv);
     }
 
     private static string GenerateToken()

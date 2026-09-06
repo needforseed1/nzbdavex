@@ -1,17 +1,16 @@
-using System.Collections.Concurrent;
+using System.Linq.Expressions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models.Metrics;
-using NzbWebDAV.Utils;
 using Serilog;
 
 namespace NzbWebDAV.Services.Metrics;
 
 /// <summary>
 /// Buffered, asynchronous writer for the metrics database. Producers call the
-/// non-blocking Record* methods from any thread; rows accumulate in lock-free
-/// queues and a background loop flushes them in batches.
+/// Record* methods from any thread; short queue locks bound memory usage while
+/// database writes run outside those locks in a background loop.
 ///
 /// Flush triggers: every 5 s OR when any queue exceeds 1000 entries. All
 /// inserts for one tick happen inside a single transaction so we pay one fsync
@@ -23,19 +22,21 @@ namespace NzbWebDAV.Services.Metrics;
 /// </summary>
 public class MetricsWriter : BackgroundService
 {
+    private readonly Func<MetricsDbContext> _createContext;
+
+    public MetricsWriter() : this(() => new MetricsDbContext()) { }
+
+    internal MetricsWriter(Func<MetricsDbContext> createContext) => _createContext = createContext;
+
     private const int FlushThreshold = 1000;
     private const int MaxQueueLength = 10_000;
     private static readonly TimeSpan FlushInterval = TimeSpan.FromSeconds(5);
 
-    private readonly ConcurrentQueue<SegmentFetch> _fetches = new();
-    private readonly ConcurrentQueue<MetricEvent> _events = new();
-    private readonly ConcurrentQueue<ReadSession> _sessions = new();
-    private readonly ConcurrentQueue<FailoverMiss> _failoverMisses = new();
-
-    private long _droppedFetches;
-    private long _droppedEvents;
-    private long _droppedSessions;
-    private long _droppedFailoverMisses;
+    private readonly MetricQueue<SegmentFetch> _fetches = new();
+    private readonly MetricQueue<MetricEvent> _events = new();
+    private readonly MetricQueue<ReadSession> _sessions = new();
+    private readonly MetricQueue<FailoverMiss> _failoverMisses = new();
+    private Batch? _pending;
     private long _lastFlushLagMs;
 
     public MetricsStats Stats => new(
@@ -43,52 +44,17 @@ public class MetricsWriter : BackgroundService
         QueuedEvents: _events.Count,
         QueuedSessions: _sessions.Count,
         QueuedFailoverMisses: _failoverMisses.Count,
-        DroppedFetches: Interlocked.Read(ref _droppedFetches),
-        DroppedEvents: Interlocked.Read(ref _droppedEvents),
-        DroppedSessions: Interlocked.Read(ref _droppedSessions),
-        DroppedFailoverMisses: Interlocked.Read(ref _droppedFailoverMisses),
+        DroppedFetches: _fetches.Dropped,
+        DroppedEvents: _events.Dropped,
+        DroppedSessions: _sessions.Dropped,
+        DroppedFailoverMisses: _failoverMisses.Dropped,
         LastFlushLagMs: Interlocked.Read(ref _lastFlushLagMs)
     );
 
-    public void RecordFetch(SegmentFetch f)
-    {
-        if (_fetches.Count >= MaxQueueLength)
-        {
-            Interlocked.Increment(ref _droppedFetches);
-            return;
-        }
-        _fetches.Enqueue(f);
-    }
-
-    public void RecordEvent(MetricEvent e)
-    {
-        if (_events.Count >= MaxQueueLength)
-        {
-            Interlocked.Increment(ref _droppedEvents);
-            return;
-        }
-        _events.Enqueue(e);
-    }
-
-    public void RecordSession(ReadSession s)
-    {
-        if (_sessions.Count >= MaxQueueLength)
-        {
-            Interlocked.Increment(ref _droppedSessions);
-            return;
-        }
-        _sessions.Enqueue(s);
-    }
-
-    public void RecordFailoverMiss(FailoverMiss m)
-    {
-        if (_failoverMisses.Count >= MaxQueueLength)
-        {
-            Interlocked.Increment(ref _droppedFailoverMisses);
-            return;
-        }
-        _failoverMisses.Enqueue(m);
-    }
+    public void RecordFetch(SegmentFetch f) => _fetches.Enqueue(f);
+    public void RecordEvent(MetricEvent e) => _events.Enqueue(e);
+    public void RecordSession(ReadSession s) => _sessions.Enqueue(s);
+    public void RecordFailoverMiss(FailoverMiss m) => _failoverMisses.Enqueue(m);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -99,18 +65,26 @@ public class MetricsWriter : BackgroundService
                 await WaitForFlushAsync(stoppingToken).ConfigureAwait(false);
                 await FlushAsync().ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (SigtermUtil.IsSigtermTriggered())
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 break;
             }
             catch (Exception ex)
             {
                 Log.Warning(ex, "MetricsWriter flush failed");
+                // A retained batch over the threshold must not cause a tight
+                // retry loop while SQLite is unavailable.
+                try { await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             }
         }
 
         // Best-effort drain on shutdown so we don't lose the trailing batch.
-        try { await FlushAsync().ConfigureAwait(false); }
+        try
+        {
+            while (_fetches.Count + _events.Count + _sessions.Count + _failoverMisses.Count > 0)
+                await FlushAsync().ConfigureAwait(false);
+        }
         catch (Exception ex) { Log.Debug(ex, "MetricsWriter final flush failed"); }
     }
 
@@ -128,34 +102,102 @@ public class MetricsWriter : BackgroundService
         }
     }
 
-    private async Task FlushAsync()
+    internal async Task FlushAsync()
     {
-        var fetches = Drain(_fetches);
-        var events = Drain(_events);
-        var sessions = Drain(_sessions);
-        var failoverMisses = Drain(_failoverMisses);
-        if (fetches.Count == 0 && events.Count == 0 && sessions.Count == 0 && failoverMisses.Count == 0) return;
+        var batch = _pending ??= new Batch(_fetches.Snapshot(), _events.Snapshot(),
+            _sessions.Snapshot(), _failoverMisses.Snapshot());
+        if (batch.Fetches.Count + batch.Events.Count + batch.Sessions.Count + batch.FailoverMisses.Count == 0)
+        {
+            _pending = null;
+            return;
+        }
 
-        var started = DateTime.UtcNow;
-        await using var db = new MetricsDbContext();
-        await using var tx = await db.Database.BeginTransactionAsync().ConfigureAwait(false);
+        try
+        {
+            var started = DateTime.UtcNow;
+            await using var db = _createContext();
+            await using var tx = await db.Database.BeginTransactionAsync().ConfigureAwait(false);
 
-        if (fetches.Count > 0) db.SegmentFetches.AddRange(fetches);
-        if (events.Count > 0) db.MetricEvents.AddRange(events);
-        if (sessions.Count > 0) db.ReadSessions.AddRange(sessions);
-        if (failoverMisses.Count > 0) db.FailoverMisses.AddRange(failoverMisses);
+            if (batch.Retrying)
+            {
+                // Commit may have succeeded before an error was reported. The
+                // retained entities keep their generated IDs, making retry
+                // safe for both rolled-back and already-committed batches.
+                await AddMissingAsync(db.SegmentFetches, batch.Fetches, row => row.Id).ConfigureAwait(false);
+                await AddMissingAsync(db.MetricEvents, batch.Events, row => row.Id).ConfigureAwait(false);
+                await AddMissingAsync(db.ReadSessions, batch.Sessions, row => row.Id).ConfigureAwait(false);
+                await AddMissingAsync(db.FailoverMisses, batch.FailoverMisses, row => row.Id).ConfigureAwait(false);
+            }
+            else
+            {
+                db.SegmentFetches.AddRange(batch.Fetches);
+                db.MetricEvents.AddRange(batch.Events);
+                db.ReadSessions.AddRange(batch.Sessions);
+                db.FailoverMisses.AddRange(batch.FailoverMisses);
+            }
 
-        await db.SaveChangesAsync().ConfigureAwait(false);
-        await tx.CommitAsync().ConfigureAwait(false);
+            await db.SaveChangesAsync().ConfigureAwait(false);
+            await tx.CommitAsync().ConfigureAwait(false);
 
-        Interlocked.Exchange(ref _lastFlushLagMs, (long)(DateTime.UtcNow - started).TotalMilliseconds);
+            _fetches.Acknowledge(batch.Fetches.Count);
+            _events.Acknowledge(batch.Events.Count);
+            _sessions.Acknowledge(batch.Sessions.Count);
+            _failoverMisses.Acknowledge(batch.FailoverMisses.Count);
+            _pending = null;
+            Interlocked.Exchange(ref _lastFlushLagMs, (long)(DateTime.UtcNow - started).TotalMilliseconds);
+        }
+        catch
+        {
+            batch.Retrying = true;
+            throw;
+        }
     }
 
-    private static List<T> Drain<T>(ConcurrentQueue<T> q)
+    private static async Task AddMissingAsync<T, TKey>(DbSet<T> set, List<T> rows,
+        Expression<Func<T, TKey>> keySelector) where T : class where TKey : notnull
     {
-        var list = new List<T>(Math.Min(q.Count, FlushThreshold * 2));
-        while (q.TryDequeue(out var item)) list.Add(item);
-        return list;
+        if (rows.Count == 0) return;
+        var getKey = keySelector.Compile();
+        var keys = rows.Select(getKey).ToArray();
+        var existing = (await set.Select(keySelector).Where(key => keys.Contains(key))
+            .ToArrayAsync().ConfigureAwait(false)).ToHashSet();
+        set.AddRange(rows.Where(row => !existing.Contains(getKey(row))));
+    }
+
+    private sealed record Batch(List<SegmentFetch> Fetches, List<MetricEvent> Events,
+        List<ReadSession> Sessions, List<FailoverMiss> FailoverMisses)
+    {
+        public bool Retrying { get; set; }
+    }
+
+    private sealed class MetricQueue<T>
+    {
+        private readonly Queue<T> _items = new();
+        private long _dropped;
+        public int Count { get { lock (_items) return _items.Count; } }
+        public long Dropped => Interlocked.Read(ref _dropped);
+
+        public void Enqueue(T item)
+        {
+            lock (_items)
+            {
+                if (_items.Count >= MaxQueueLength) Interlocked.Increment(ref _dropped);
+                else _items.Enqueue(item);
+            }
+        }
+
+        public List<T> Snapshot()
+        {
+            // Rows remain in the bounded queue until the transaction commits.
+            // New records can be appended while this snapshot is being saved.
+            lock (_items) return _items.Take(FlushThreshold * 2).ToList();
+        }
+
+        public void Acknowledge(int count)
+        {
+            lock (_items)
+                for (var i = 0; i < count; i++) _items.Dequeue();
+        }
     }
 
     public record MetricsStats(

@@ -1,0 +1,22 @@
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using NzbWebDAV.Config;
+using NzbWebDAV.Database;
+using NzbWebDAV.Extensions;
+
+namespace NzbWebDAV.Api.SabControllers.HealthRecoveryTarget;
+
+/// <summary>Authenticated nonce probe: the selected Arr downloader must reach this recovery database.</summary>
+public sealed class HealthRecoveryTargetController(HttpContext context, DavDatabaseClient db, ConfigManager config)
+    : SabApiController.BaseController(context, config)
+{
+    protected override async Task<IActionResult> Handle()
+    {
+        if (!Guid.TryParse(context.GetQueryParam("runId"), out var runId))
+            throw new BadHttpRequestException("A recovery run ID is required.");
+        var exists = await db.Ctx.HealthRecoveries.AnyAsync(x => x.RunId == runId
+            && (x.State == "Queued" || x.State == "Searching"), context.RequestAborted);
+        return Ok(new { Status = exists, RunId = exists ? runId.ToString() : null });
+    }
+}

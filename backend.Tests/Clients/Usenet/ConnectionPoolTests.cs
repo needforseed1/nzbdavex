@@ -1226,6 +1226,45 @@ public class ConnectionPoolTests
     }
 
     [Fact]
+    public async Task CancelledIdleWinnerReturnsConcurrentlyAcquiredCreationSlot()
+    {
+        using var gate = new SemaphoreSlim(1, 1);
+        using var creationCts = new CancellationTokenSource();
+        using var idleCts = new CancellationTokenSource();
+        // The idle wait wins with cancellation, then creation acquires a slot
+        // before the race continuation runs. Neither task can be ignored.
+        idleCts.Cancel();
+        var idleTask = Task.FromCanceled(idleCts.Token);
+        var creationTask = gate.WaitAsync(creationCts.Token);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            ConnectionPool<TrackedConnection>.CompleteCreationSlotRaceAsync(
+                gate, creationCts, idleCts, creationTask, idleTask, idleTask));
+
+        Assert.Equal(1, gate.CurrentCount);
+        Assert.True(await gate.WaitAsync(TimeSpan.FromSeconds(1)));
+        gate.Release();
+    }
+
+    [Fact]
+    public async Task CancelledCreationWinnerCancelsAndObservesIdleWait()
+    {
+        using var gate = new SemaphoreSlim(1, 1);
+        using var creationCts = new CancellationTokenSource();
+        using var idleCts = new CancellationTokenSource();
+        creationCts.Cancel();
+        var creationTask = Task.FromCanceled(creationCts.Token);
+        var idleTask = Task.Delay(Timeout.InfiniteTimeSpan, idleCts.Token);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            ConnectionPool<TrackedConnection>.CompleteCreationSlotRaceAsync(
+                gate, creationCts, idleCts, creationTask, idleTask, creationTask));
+
+        Assert.True(idleTask.IsCanceled);
+        Assert.Equal(1, gate.CurrentCount);
+    }
+
+    [Fact]
     public async Task CancelledHandshakeWaiterDoesNotLeakProviderCapacity()
     {
         var releaseFactories = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1271,7 +1310,6 @@ public class ConnectionPoolTests
         var allFactoriesStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseAcceptedFactory = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var attempts = 0;
-        var reducedTo = 0;
         await using var pool = new ConnectionPool<TrackedConnection>(
             8,
             async _ =>
@@ -1283,8 +1321,7 @@ public class ConnectionPoolTests
                 await releaseAcceptedFactory.Task;
                 return new TrackedConnection(attempt, () => { });
             },
-            connectionCapacityRejected: e => e is TestConnectionLimitException,
-            onConnectionCapacityReduced: (capacity, _) => reducedTo = capacity);
+            connectionCapacityRejected: e => e is TestConnectionLimitException);
 
         var acquisitions = Enumerable.Range(0, 8)
             .Select(_ => pool.GetConnectionLockAsync(SemaphorePriority.Low))
@@ -1299,8 +1336,7 @@ public class ConnectionPoolTests
         await Task.WhenAll(rejected.Select(async acquisition =>
             await Assert.ThrowsAsync<TestConnectionLimitException>(() => acquisition)));
 
-        Assert.False(pool.CapacityUnavailable);
-        Assert.Equal(1, reducedTo);
+        Assert.Equal(1, pool.EffectiveMaxConnections);
 
         var acceptedAcquisition = acquisitions.Single(x => !x.IsCompleted);
         releaseAcceptedFactory.TrySetResult();
@@ -1382,7 +1418,6 @@ public class ConnectionPoolTests
         // state: a transient connection-limit rejection is not a permanent
         // outage. Capacity is floored at 1 so the pool stays alive and can
         // recover on its own once the provider accepts connections again.
-        Assert.False(pool.CapacityUnavailable);
         Assert.True(pool.AvailableConnections >= 1);
 
         accept = true;

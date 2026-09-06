@@ -27,9 +27,12 @@ public class MultipartFileStream(MultipartFile multipartFile, INntpClient usenet
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(_isDisposed, this);
+        cancellationToken.ThrowIfCancellationRequested();
         if (buffer.Length == 0) return 0;
-        while (_position < Length && !cancellationToken.IsCancellationRequested)
+        while (_position < Length)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             // If we haven't read the first stream, read it.
             _currentStream ??= GetCurrentStream();
 
@@ -37,6 +40,8 @@ public class MultipartFileStream(MultipartFile multipartFile, INntpClient usenet
             var readCount = await _currentStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
             _position += readCount;
             if (readCount > 0) return readCount;
+            if (_currentStream.Position < _currentStream.Length)
+                throw new EndOfStreamException("Multipart file part ended before its declared length.");
 
             // If we couldn't read anything from our current stream,
             // it's time to advance to the next stream.
@@ -64,9 +69,11 @@ public class MultipartFileStream(MultipartFile multipartFile, INntpClient usenet
 
     public override long Seek(long offset, SeekOrigin origin)
     {
+        ObjectDisposedException.ThrowIf(_isDisposed, this);
         var absoluteOffset = origin == SeekOrigin.Begin ? offset
-            : origin == SeekOrigin.Current ? _position + offset
+            : origin == SeekOrigin.Current ? checked(_position + offset)
             : throw new InvalidOperationException("SeekOrigin must be Begin or Current.");
+        ArgumentOutOfRangeException.ThrowIfNegative(absoluteOffset);
         if (_position == absoluteOffset) return _position;
         _position = absoluteOffset;
         _currentStream?.Dispose();

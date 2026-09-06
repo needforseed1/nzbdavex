@@ -13,6 +13,9 @@ public class ArrQueueRecord
     [JsonPropertyName("protocol")]
     public string? Protocol { get; set; }
 
+    [JsonPropertyName("downloadId")]
+    public string? DownloadId { get; set; }
+
     [JsonPropertyName("downloadClient")]
     public string? DownloadClient { get; set; }
 

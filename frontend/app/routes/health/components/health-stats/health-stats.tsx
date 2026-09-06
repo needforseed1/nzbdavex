@@ -3,6 +3,7 @@ import type { HealthCheckStats } from "~/clients/backend-client.server";
 
 export type HealthStatsProps = {
     stats: HealthCheckStats[];
+    resolvedCount?: number | null;
 }
 
 enum HealthResult {
@@ -18,7 +19,7 @@ enum RepairAction {
     ActionNeeded = 3,
 }
 
-export function HealthStats({ stats }: HealthStatsProps) {
+export function HealthStats({ stats, resolvedCount = null }: HealthStatsProps) {
     // Calculate totals from HealthCheckStats array
     const totalChecked = stats
         .reduce((sum, stat) => sum + stat.count, 0);
@@ -28,11 +29,7 @@ export function HealthStats({ stats }: HealthStatsProps) {
     const unverified = stats
         .filter(stat => stat.result === HealthResult.Unverified)
         .reduce((sum, stat) => sum + stat.count, 0);
-    const repaired = stats
-        .filter(stat => stat.repairStatus === RepairAction.Repaired)
-        .reduce((sum, stat) => sum + stat.count, 0);
-    const deleted = stats
-        .filter(stat => stat.repairStatus === RepairAction.Deleted)
+    const attention = stats.filter(stat => stat.repairStatus === RepairAction.ActionNeeded)
         .reduce((sum, stat) => sum + stat.count, 0);
 
     const getPercentage = (count: number) => {
@@ -51,36 +48,30 @@ export function HealthStats({ stats }: HealthStatsProps) {
             <div className={styles.statsGrid}>
                 <div className={styles.statCard}>
                     <div className={styles.statNumber}>{totalChecked}</div>
-                    <div className={styles.statLabel}>Check attempts</div>
+                    <div className={styles.statLabel}>File checks</div>
                 </div>
 
                 <div className={styles.statCard}>
                     <div className={styles.statNumber}>{healthy}</div>
                     <div className={styles.statLabel}>
                         <span className={`${styles.dot} ${styles.dotHealthy}`} />
-                        Healthy ({getPercentage(healthy)}%)
+                        Available ({getPercentage(healthy)}%)
                     </div>
                 </div>
 
                 <div className={styles.statCard}>
                     <div className={styles.statNumber}>{unverified}</div>
-                    <div className={styles.statLabel}>Unverified ({getPercentage(unverified)}%)</div>
+                    <div className={styles.statLabel}>Incomplete ({getPercentage(unverified)}%)</div>
+                </div>
+                <div className={styles.statCard}>
+                    <div className={styles.statNumber}>{attention}</div>
+                    <div className={styles.statLabel}>Needs attention</div>
                 </div>
 
-                <div className={styles.statCard}>
-                    <div className={styles.statNumber}>{repaired}</div>
-                    <div className={styles.statLabel}>
-                        <span className={`${styles.dot} ${styles.dotRepaired}`} />
-                        Repaired ({getPercentage(repaired)}%)
-                    </div>
-                </div>
-
-                <div className={styles.statCard}>
-                    <div className={styles.statNumber}>{deleted}</div>
-                    <div className={styles.statLabel}>
-                        <span className={`${styles.dot} ${styles.dotDeleted}`} />
-                        Deleted ({getPercentage(deleted)}%)
-                    </div>
+                <div className={styles.statCard} title="NZBs confirmed fixed">
+                    {/* Supplied by future fix tracking; legacy searches are not confirmed fixes. */}
+                    <div className={styles.statNumber}>{resolvedCount ?? "—"}</div>
+                    <div className={styles.statLabel}>Resolved</div>
                 </div>
             </div>
         </div>

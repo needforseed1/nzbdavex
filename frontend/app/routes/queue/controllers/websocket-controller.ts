@@ -1,6 +1,6 @@
 import { useCallback, useEffect } from "react";
 import type { HistoryEvents, QueueEvents } from "./events-controller";
-import { receiveMessage } from "~/utils/websocket-util";
+import { connectWebsocket, receiveMessage } from "~/utils/websocket-util";
 
 const topicNames = {
     queueItemStatus: 'qs',
@@ -63,17 +63,9 @@ export function initializeQueueHistoryWebsocket(
     ]);
 
     useEffect(() => {
-        let ws: WebSocket;
-        let disposed = false;
-        function connect() {
-            ws = new WebSocket(window.location.origin.replace(/^http/, 'ws'));
+        return connectWebsocket((ws) => {
             ws.onmessage = receiveMessage(onWebsocketMessage);
             ws.onopen = () => { ws.send(JSON.stringify(topicSubscriptions)); }
-            ws.onclose = () => { !disposed && setTimeout(() => connect(), 1000); };
-            ws.onerror = () => { ws.close() };
-            return () => { disposed = true; ws.close(); }
-        }
-
-        return connect();
+        });
     }, [onWebsocketMessage]);
 }

@@ -11,8 +11,11 @@ using NzbWebDAV.WebDav;
 
 namespace NzbWebDAV.Database;
 
-public sealed class DavDatabaseContext() : DbContext(Options.Value)
+public sealed class DavDatabaseContext : DbContext
 {
+    public DavDatabaseContext() : base(Options.Value) { }
+    internal DavDatabaseContext(DbContextOptions<DavDatabaseContext> options) : base(options) { }
+
     public static string ConfigPath => EnvironmentUtil.GetEnvironmentVariable("CONFIG_PATH") ?? "/config";
     public static string DatabaseFilePath => Path.Join(ConfigPath, "db.sqlite");
 
@@ -34,6 +37,8 @@ public sealed class DavDatabaseContext() : DbContext(Options.Value)
     public DbSet<HistoryItem> HistoryItems => Set<HistoryItem>();
     public DbSet<QueueNzbContents> QueueNzbContents => Set<QueueNzbContents>();
     public DbSet<HealthCheckResult> HealthCheckResults => Set<HealthCheckResult>();
+    public DbSet<HealthCheckJob> HealthCheckJobs => Set<HealthCheckJob>();
+    public DbSet<HealthRecovery> HealthRecoveries => Set<HealthRecovery>();
     public DbSet<HealthCheckStat> HealthCheckStats => Set<HealthCheckStat>();
     public DbSet<ConfigItem> ConfigItems => Set<ConfigItem>();
     public DbSet<BlobCleanupItem> BlobCleanupItems => Set<BlobCleanupItem>();
@@ -52,6 +57,8 @@ public sealed class DavDatabaseContext() : DbContext(Options.Value)
     // tables
     protected override void OnModelCreating(ModelBuilder b)
     {
+        HealthCheckJob.Configure(b);
+        HealthRecovery.Configure(b);
         // Account
         b.Entity<Account>(e =>
         {
@@ -447,6 +454,8 @@ public sealed class DavDatabaseContext() : DbContext(Options.Value)
             e.HasIndex(h => h.DavItemId)
                 .HasFilter("\"RepairStatus\" = 3")
                 .IsUnique(false);
+
+            e.HasIndex(h => new { h.DavItemId, h.CreatedAt });
         });
 
         // HealthCheckStats

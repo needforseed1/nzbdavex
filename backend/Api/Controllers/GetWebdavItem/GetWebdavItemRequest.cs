@@ -20,7 +20,7 @@ public class GetWebdavItemRequest
     public GetWebdavItemRequest(HttpContext context)
     {
         // normalize path
-        var path = context.Request.Path.Value;
+        var path = context.Request.Path.Value ?? "";
         if (path.StartsWith("/")) path = path[1..];
         if (path.StartsWith("view")) path = path[4..];
         if (path.StartsWith("/")) path = path[1..];
@@ -35,28 +35,12 @@ public class GetWebdavItemRequest
         if (!VerifyDownloadKey(downloadKey, Item, configManager))
             throw new UnauthorizedAccessException("Invalid download key");
 
-        // parse range header — three RFC 7233 forms:
-        //   bytes=N-     → from byte N to EOF
-        //   bytes=N-M    → bytes N..M inclusive
-        //   bytes=-N     → last N bytes (a "suffix" range; resolved against fileSize)
-        // The old `Split("-", RemoveEmptyEntries)` silently dropped the leading
-        // empty token of the suffix form, mis-parsing "bytes=-65536" as
-        // RangeStart=65536, which served mid-file data to players asking for the
-        // MP4 MOOV / MKV SeekHead at the end of the file.
-        var rangeHeader = context.Request.Headers["Range"].FirstOrDefault() ?? "";
-        if (!rangeHeader.StartsWith("bytes=")) return;
-        var spec = rangeHeader[6..];
-        if (spec.StartsWith("-"))
-        {
-            SuffixLength = long.Parse(spec[1..]);
-        }
-        else
-        {
-            var parts = spec.Split("-");
-            RangeStart = long.Parse(parts[0]);
-            if (parts.Length > 1 && parts[1].Length > 0)
-                RangeEnd = long.Parse(parts[1]);
-        }
+        // Only GET defines Range semantics. Ignore malformed or unsupported
+        // multi-range requests and serve the complete representation instead.
+        var range = HttpByteRange.Parse(context.Request);
+        RangeStart = range?.Start;
+        RangeEnd = range?.End;
+        SuffixLength = range?.SuffixLength;
     }
 
     private static bool VerifyDownloadKey(string? downloadKey, string path, ConfigManager configManager)

@@ -46,7 +46,8 @@ public static class SymlinkAndStrmUtil
             UseShellExecute = false,
             CreateNoWindow = true
         };
-        foreach (var argument in new[] { directoryPath, "(", "-type", "l", "-o", "-name", "*.strm", ")", "-print0" })
+        var mountInfo = await File.ReadAllTextAsync("/proc/self/mountinfo", cancellationToken).ConfigureAwait(false);
+        foreach (var argument in LibraryTraversalArguments(directoryPath, mountInfo))
             startInfo.ArgumentList.Add(argument);
 
         using var process = Process.Start(startInfo)
@@ -90,6 +91,39 @@ public static class SymlinkAndStrmUtil
         }
 
         return items;
+    }
+
+    internal static IReadOnlyList<string> LibraryTraversalArguments(string directoryPath, string mountInfo)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directoryPath));
+        var mounts = mountInfo.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Split(" - ", 2))
+            .Where(parts => parts.Length == 2 && parts[1].StartsWith("fuse.rclone ", StringComparison.Ordinal))
+            .Select(parts => parts[0].Split(' ')[4])
+            .Select(path => System.Text.RegularExpressions.Regex.Replace(path, @"\\([0-7]{3})",
+                match => ((char)Convert.ToInt32(match.Groups[1].Value, 8)).ToString()))
+            .Distinct(StringComparer.Ordinal).ToArray();
+        if (mounts.Any(mount => root == mount || root.StartsWith(mount.TrimEnd('/') + "/", StringComparison.Ordinal)))
+            throw new InvalidOperationException("The library directory must not be inside an rclone download mount.");
+
+        var arguments = new List<string> { root };
+        // The library's common parent may also contain aliases of the rclone
+        // download mount. Never traverse those as if they were imported media.
+        // Do not use -xdev: Unraid's actual library bind mounts use fuse.shfs.
+        var nested = mounts.Where(mount => mount.StartsWith(root.TrimEnd('/') + "/", StringComparison.Ordinal)).ToArray();
+        if (nested.Length > 0)
+        {
+            arguments.Add("(");
+            foreach (var mount in nested)
+            {
+                if (arguments[^1] != "(") arguments.Add("-o");
+                arguments.Add("-path");
+                arguments.Add(mount.Replace("\\", "\\\\").Replace("*", "\\*").Replace("?", "\\?").Replace("[", "\\["));
+            }
+            arguments.AddRange([")", "-prune", "-o"]);
+        }
+        arguments.AddRange(["(", "-type", "l", "-o", "-name", "*.strm", ")", "-print0"]);
+        return arguments;
     }
 
     private static IEnumerable<ISymlinkOrStrmInfo> GetAllSymlinksAndStrmsWindows(string directoryPath)

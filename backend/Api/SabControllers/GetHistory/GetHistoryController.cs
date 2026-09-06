@@ -88,6 +88,14 @@ public class GetHistoryController(
             })
             .ToList();
 
+        if (request.IncludeFileManifest && historyItems.Length == 1)
+        {
+            var item = historyItems[0];
+            slots[0].FileManifest = await CompletedFileManifest.BuildAsync(
+                item, item.DownloadDirId is { } id ? davItemsDict.GetValueOrDefault(id) : null,
+                dbClient.Ctx.Items, request.CancellationToken).ConfigureAwait(false);
+        }
+
         // return response
         return new GetHistoryResponse()
         {

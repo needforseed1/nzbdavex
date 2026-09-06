@@ -62,6 +62,9 @@ public static class GetFileInfosStep
             FileName = filename,
             First16KB = file.First16KB,
             ReleaseDate = file.ReleaseDate,
+            // The descriptor has matched the decoded prefix and NZB size.
+            // A plausible first yEnc total alone is not verification: some
+            // posts declare different (and much smaller) totals per article.
             FileSize = (long?)fileDesc?.FileLength,
             IsRar = isRar,
             RarFormat = rarFormat,

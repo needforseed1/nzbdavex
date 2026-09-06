@@ -134,6 +134,10 @@ public class LazyRarProcessor(
             fileHeader.GetAdditionalDataSize()
         );
 
+        firstFileSize = await RarVolumeBounds.EnsureContainsPayloadAsync(
+            firstInfo.NzbFile.GetSegmentIds(), firstFileSize, firstPartByteRange.EndExclusive,
+            usenetClient, ct).ConfigureAwait(false);
+
         var firstPart = new DavMultipartFile.FilePart
         {
             SegmentIds = firstInfo.NzbFile.GetSegmentIds(),

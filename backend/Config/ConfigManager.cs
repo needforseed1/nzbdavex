@@ -39,7 +39,7 @@ public class ConfigManager
         }
     }
 
-    private string? GetConfigValue(string configName)
+    internal string? GetConfigValue(string configName)
     {
         lock (_config)
         {
@@ -582,13 +582,6 @@ public class ConfigManager
     public bool IsIgnoreSabHistoryLimitEnabled()
     {
         return GetBoolean("api.ignore-history-limit", true);
-    }
-
-    public bool IsRepairJobEnabled()
-    {
-        return GetBoolean("repair.enable", false)
-               && GetLibraryDir() != null
-               && GetArrConfig().GetInstanceCount() > 0;
     }
 
     public ArrConfig GetArrConfig()

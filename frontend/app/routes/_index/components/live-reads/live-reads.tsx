@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import styles from "./live-reads.module.css";
-import { receiveMessage } from "~/utils/websocket-util";
+import { connectWebsocket, receiveMessage } from "~/utils/websocket-util";
 import { useNavigate } from "react-router";
 
 const activeReadsTopic = { ar: 'state' };
@@ -64,25 +64,18 @@ export function LiveReads() {
     const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
 
     useEffect(() => {
-        let ws: WebSocket;
-        let disposed = false;
-        function connect() {
-            ws = new WebSocket(window.location.origin.replace(/^http/, 'ws'));
+        function onClose(e: CloseEvent) {
+            if (e.code == 1008) navigate('/login');
+            setSnapshot(null);
+        }
+        return connectWebsocket((ws) => {
             ws.onmessage = receiveMessage((_, message) => {
                 try { setSnapshot(JSON.parse(message)); }
                 catch { /* ignore malformed frames */ }
             });
             ws.onopen = () => ws.send(JSON.stringify(activeReadsTopic));
-            ws.onerror = () => { ws.close() };
             ws.onclose = onClose;
-            return () => { disposed = true; ws.close(); }
-        }
-        function onClose(e: CloseEvent) {
-            if (e.code == 1008) navigate('/login');
-            !disposed && setTimeout(() => connect(), 1000);
-            setSnapshot(null);
-        }
-        return connect();
+        });
     }, []);
 
     const reads = snapshot?.reads ?? [];

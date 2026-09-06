@@ -44,6 +44,17 @@ internal static class ConfigUpdateValidator
 
     private static void ValidateScalar(string key, string value)
     {
+        if (key is "repair.window.start" or "repair.window.end")
+        {
+            try { _ = HealthCheckOptions.ParseTime(value); }
+            catch (FormatException) { Invalid($"{key} must use HH:mm (24-hour time)."); }
+        }
+        if (key == "repair.window.timezone")
+        {
+            try { _ = TimeZoneInfo.FindSystemTimeZoneById(value); }
+            catch (Exception e) when (e is TimeZoneNotFoundException or InvalidTimeZoneException or ArgumentException)
+            { Invalid("Choose a valid health-check timezone, for example Europe/Oslo or UTC."); }
+        }
         if (!SettingsRegistry.TryGetValidationDefault(key, out var defaultValue))
             Invalid($"Unknown setting: {key}.");
         if (defaultValue is "true" or "false" && !bool.TryParse(value, out _))

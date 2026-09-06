@@ -1,3 +1,4 @@
+import { connectWebsocket } from "~/utils/websocket-util";
 import { useEffect, useRef, useState } from "react";
 import styles from "./live-reads-panel.module.css";
 import type { ActiveRead, ActiveReadsMessage } from "~/clients/backend-client.server";
@@ -16,10 +17,7 @@ export function LiveReadsPanel() {
     const prevRef = useRef<Map<string, { bytes: number, at: number, rate: number }>>(new Map());
 
     useEffect(() => {
-        let ws: WebSocket;
-        let disposed = false;
-        function connect() {
-            ws = new WebSocket(globalThis.location.origin.replace(/^http/, "ws"));
+        return connectWebsocket((ws) => {
             ws.onmessage = (event) => {
                 try {
                     const parsed = JSON.parse(event.data);
@@ -46,11 +44,7 @@ export function LiveReadsPanel() {
                 } catch { /* ignore */ }
             };
             ws.onopen = () => { ws.send(JSON.stringify(SUBSCRIPTION)); };
-            ws.onclose = () => { if (!disposed) setTimeout(connect, 1000); };
-            ws.onerror = () => { ws.close(); };
-        }
-        connect();
-        return () => { disposed = true; ws?.close(); };
+        });
     }, []);
 
     if (reads.length === 0) return null;

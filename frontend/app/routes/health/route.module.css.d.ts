@@ -4,5 +4,11 @@ declare const styles: {
   readonly "alert": string;
   readonly "list": string;
   readonly "listItem": string;
+  readonly "reasonSummary": string;
+  readonly "resultDetails": string;
+  readonly "failureReason": string;
+  readonly "statsGrid": string;
+  readonly "fileDetails": string;
+  readonly "iconButton": string;
 };
 export = styles;

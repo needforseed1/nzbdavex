@@ -12,12 +12,15 @@ public class LimitedLengthStream(Stream stream, long length) : FastReadOnlyNonSe
 
     public override long Position
     {
-        get => stream.Position;
+        get => _position;
         set => throw new NotSupportedException();
     }
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (buffer.IsEmpty) return 0;
         // If we've already read the specified length, return 0 (end of stream)
         if (_position >= length)
             return 0;

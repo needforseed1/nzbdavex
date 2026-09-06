@@ -65,9 +65,6 @@ public class GetAndHeadHandlerPatch : IRequestHandler
         // Determine if we are invoked as HEAD
         var isHeadRequest = request.Method == HttpMethods.Head;
 
-        // Determine the requested range
-        var range = request.GetRange();
-
         // Obtain the WebDAV collection
         var entry = await _store.GetItemAsync(request.GetUri(), httpContext.RequestAborted).ConfigureAwait(false);
         if (entry == null)
@@ -105,6 +102,7 @@ public class GetAndHeadHandlerPatch : IRequestHandler
                 response.Headers.ContentLanguage = contentLanguage;
         }
 
+        var range = HttpByteRange.Parse(request, etag, response.Headers.LastModified.ToString());
         var playbackPath = request.GetUri().AbsolutePath;
         var playbackIdFile = entry as NzbWebDAV.WebDav.DatabaseStoreIdFile;
         var playbackFileName = playbackIdFile is not null
@@ -135,7 +133,7 @@ public class GetAndHeadHandlerPatch : IRequestHandler
                 sessionId.Value,
                 playbackPath,
                 playbackFileName,
-                FormatRange(range?.Start, range?.End),
+                request.Headers.Range.FirstOrDefault(),
                 range?.Start ?? 0,
                 sessionStats: _playbackSessionStats);
         }
@@ -167,10 +165,6 @@ public class GetAndHeadHandlerPatch : IRequestHandler
                 if (stream != Stream.Null)
                 {
                     var streamLength = TryGetLength(stream);
-                    diagnostics?.MarkStreamOpened(
-                        playbackFileName,
-                        streamLength,
-                        range?.Start ?? 0);
                     if (sessionId.HasValue)
                         _activeReadRegistry.UpdateInfo(
                             sessionId.Value,
@@ -179,6 +173,14 @@ public class GetAndHeadHandlerPatch : IRequestHandler
 
                     response.SetStatus(DavStatusCode.Ok);
 
+                    if (etag != null && request.Headers.IfNoneMatch == etag)
+                    {
+                        response.SetStatus(DavStatusCode.NotModified);
+                        return true;
+                    }
+
+                    var effectiveRangeStart = 0L;
+                    long? effectiveRangeEnd = null;
                     try
                     {
                         if (stream.CanSeek)
@@ -186,21 +188,24 @@ public class GetAndHeadHandlerPatch : IRequestHandler
                             response.Headers.AcceptRanges = "bytes";
                             var length = stream.Length;
 
-                            if (range != null)
+                            if (range is { } requestedRange)
                             {
-                                var start = range.Start ?? 0;
-                                var end = Math.Min(range.End ?? long.MaxValue, length - 1);
-                                if (start > end)
+                                if (!requestedRange.TryResolve(length, out var start, out var end))
                                 {
                                     response.Headers.ContentRange = $"bytes */{stream.Length}";
+                                    response.ContentLength = 0;
                                     response.SetStatus((DavStatusCode)416);
                                     return true;
                                 }
 
-                                length = end - start + 1;
-                                response.Headers.ContentRange = $"bytes {start}-{end}/{stream.Length}";
-                                if (length < stream.Length)
+                                if (length > 0)
+                                {
+                                    effectiveRangeStart = start;
+                                    effectiveRangeEnd = end;
+                                    length = end - start + 1;
+                                    response.Headers.ContentRange = $"bytes {start}-{end}/{stream.Length}";
                                     response.SetStatus(DavStatusCode.PartialContent);
+                                }
                             }
 
                             response.ContentLength = length;
@@ -211,21 +216,15 @@ public class GetAndHeadHandlerPatch : IRequestHandler
                         // If the content length is not supported, skip it.
                     }
 
-                    if (etag != null && request.Headers.IfNoneMatch == etag)
-                    {
-                        response.ContentLength = 0;
-                        response.SetStatus(DavStatusCode.NotModified);
-                        return true;
-                    }
-
+                    diagnostics?.MarkStreamOpened(playbackFileName, streamLength, effectiveRangeStart);
                     if (!isHeadRequest && diagnostics is not null && sessionId.HasValue)
                     {
                         await PlaybackTransferPump.CopyAsync(
                                 stream,
                                 response.Body,
                                 diagnostics,
-                                range?.Start ?? 0,
-                                range?.End,
+                                effectiveRangeStart,
+                                effectiveRangeEnd,
                                 seekSource: true,
                                 onBytesServed: (bytes, position) =>
                                     _activeReadRegistry.Touch(sessionId.Value, bytes, position),
@@ -312,11 +311,6 @@ public class GetAndHeadHandlerPatch : IRequestHandler
             _providerUsageTracker.GetFailoverSaves(diagnostics.SessionId),
             terminalException);
     }
-
-    private static string? FormatRange(long? start, long? end) =>
-        start is null && end is null
-            ? null
-            : $"bytes={start?.ToString() ?? ""}-{end?.ToString() ?? ""}";
 
     private static bool ContainsTimeout(Exception exception)
     {

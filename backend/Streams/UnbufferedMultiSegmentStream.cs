@@ -15,6 +15,7 @@ public class UnbufferedMultiSegmentStream : FastReadOnlyNonSeekableStream
     private Stream? _stream;
     private int _currentIndex;
     private bool _disposed;
+    private bool _upstreamOperationActive;
 
 
     public UnbufferedMultiSegmentStream(Memory<string> segmentIds, INntpClient usenetClient, long expectedSegmentSize)
@@ -28,15 +29,19 @@ public class UnbufferedMultiSegmentStream : FastReadOnlyNonSeekableStream
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (buffer.IsEmpty) return 0;
 
-        while (!cancellationToken.IsCancellationRequested)
+        while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             // if the stream is null, get the next stream.
             if (_stream == null)
             {
                 if (_currentIndex >= _segmentIds.Length) return 0;
-                var segmentId = _segmentIds.Span[_currentIndex++];
+                var segmentId = _segmentIds.Span[_currentIndex];
                 _playbackDiagnostics?.UpstreamOperationStarted();
+                _upstreamOperationActive = true;
                 try
                 {
                     var body = await _usenetClient.DecodedBodyAsync(segmentId, cancellationToken);
@@ -44,6 +49,7 @@ public class UnbufferedMultiSegmentStream : FastReadOnlyNonSeekableStream
                 }
                 catch (UsenetArticleNotFoundException e)
                 {
+                    CompleteUpstreamOperation();
                     var fill = _expectedSegmentSize > 0 ? _expectedSegmentSize : 1;
                     if (_playbackDiagnostics is not null)
                         _playbackDiagnostics.RecordZeroFill(e.SegmentId, fill, e);
@@ -52,13 +58,13 @@ public class UnbufferedMultiSegmentStream : FastReadOnlyNonSeekableStream
                             "Article {SegmentId} missing on all providers. Zero-filling {Bytes} bytes to keep playback alive.",
                             e.SegmentId, fill);
                     _stream = new MemoryStream(new byte[fill], writable: false);
-                    _playbackDiagnostics?.UpstreamOperationCompleted();
                 }
                 catch
                 {
-                    _playbackDiagnostics?.UpstreamOperationCompleted();
+                    CompleteUpstreamOperation();
                     throw;
                 }
+                _currentIndex++;
             }
 
             // read from the stream
@@ -68,10 +74,15 @@ public class UnbufferedMultiSegmentStream : FastReadOnlyNonSeekableStream
             // if the stream ended, continue to the next stream.
             await _stream.DisposeAsync();
             _stream = null;
-            _playbackDiagnostics?.UpstreamOperationCompleted();
+            CompleteUpstreamOperation();
         }
+    }
 
-        return 0;
+    private void CompleteUpstreamOperation()
+    {
+        if (!_upstreamOperationActive) return;
+        _upstreamOperationActive = false;
+        _playbackDiagnostics?.UpstreamOperationCompleted();
     }
 
     private void ThrowIfDisposed()
@@ -84,8 +95,7 @@ public class UnbufferedMultiSegmentStream : FastReadOnlyNonSeekableStream
         if (_disposed) return;
         if (!disposing) return;
         _disposed = true;
-        if (_stream != null)
-            _playbackDiagnostics?.UpstreamOperationCompleted();
+        CompleteUpstreamOperation();
         _stream?.Dispose();
         base.Dispose();
     }

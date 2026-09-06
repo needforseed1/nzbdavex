@@ -1,10 +1,13 @@
 # Unraid deployment
 
+Delegate authorized rebuild/deploy runs through the project [deploy-unraid skill](../.pi/skills/deploy-unraid/SKILL.md), using the `unraid-deployer` agent on Terra with medium thinking. The parent supplies validation results; the child executes this workflow and returns a brief health report.
+
 - Deploy to Unraid only when the user explicitly requests it. This does not authorize staging, committing, pushing source, changing versions, or publishing a release.
 - SSH alias: `unraid` (`root@10.10.0.11`; remote hostname currently `nas01`). The local development/deployment host is `core01`.
 - Compose file: `/mnt/appdatapool/compose/nzbdavex/docker-compose.yml`
 - Application image and service: `nzbdavex:main-local` and `nzbdavex`
 - Application config bind mount: `/mnt/appdatapool/appdata/nzbdavex:/config`. Preserve existing mounts, environment, and Compose settings; do not copy core01's application data to Unraid.
+- Library binds are `/mnt/user/media/tv:/user/media/tv:ro,rslave` and `/mnt/user/media/movie:/user/media/movie:ro,rslave`. The library scan root is `/user/media`, matching Sonarr/Radarr's container paths. Do not substitute `/library/...` aliases: manual recovery matches Arr file paths exactly. The scanner prunes nested `fuse.rclone` mounts (including `/user/media/remote/mount`) while retaining the `fuse.shfs` library binds; it does not follow media symlinks.
 - A request to transfer the built image means reuse the existing local image. Rebuild only when requested or needed to include subsequent source changes.
 - Inspect the existing application state before replacing it:
 

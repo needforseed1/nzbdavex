@@ -77,7 +77,7 @@ Each profile can expose:
 | **Verification** | Coverage probing, pipelined `STAT` health checks, collective provider coverage, bounded fallback, and confirmed-missing versus temporarily-unverifiable verdicts |
 | **Playback** | MiB-based read-ahead, optional NNTP body pipelining, decoded segment cache, incomplete-body detection, connection replacement, and provider failover |
 | **Search** | Multiple Newznab-compatible indexers, strict title matching, filtering, quotas, fallback queries, deduplication, and token-scoped Search Profiles |
-| **Automation** | Radarr/Sonarr monitoring, configurable queue actions, symlink or STRM workflows, background repair, and Plex attribution |
+| **Automation** | Radarr/Sonarr monitoring, configurable queue actions, symlink or STRM workflows, scheduled health rechecks, and Plex attribution |
 | **Observability** | Live throughput and connections, queue progress, Watchdog attempt history, Activity playback history, provider shares, health history, and in-app logs |
 | **Proactive verification** | Preflight candidate verification and short-lived cache reuse ahead of playback |
 
@@ -99,7 +99,7 @@ When the evidence is insufficient, davex distinguishes a confirmed missing artic
 - **Watchdog** — candidate-by-candidate resolution history, including failure reasons, provider coverage, and time to success or failure.
 - **Activity** — active and completed plays, source delays, bytes served, provider contribution, recovery behavior, and Plex context.
 - **Files** — browse the WebDAV-backed virtual filesystem.
-- **Health** — background verification and repair state.
+- **Health** — resumable, check-only verification with manual requests, connection limits, checking hours, and results. See [health rechecks](docs/health-checks.md).
 - **Search** — query configured indexers from the UI.
 
 ## Quick start

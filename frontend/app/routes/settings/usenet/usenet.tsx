@@ -1,7 +1,7 @@
 import styles from "./usenet.module.css"
 import { type Dispatch, type SetStateAction, type ReactNode, type CSSProperties, useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { Button } from "react-bootstrap";
-import { receiveMessage } from "~/utils/websocket-util";
+import { connectWebsocket, receiveMessage } from "~/utils/websocket-util";
 import { randomUuid } from "~/utils/random";
 import {
     DndContext,
@@ -446,21 +446,14 @@ export function UsenetSettings({ config, setNewConfig }: UsenetSettingsProps) {
 
     // effects
     useEffect(() => {
-        let ws: WebSocket;
-        let disposed = false;
-        function connect() {
-            ws = new WebSocket(window.location.origin.replace(/^http/, 'ws'));
-            ws.onmessage = receiveMessage((_, message) => handleConnectionsMessage(message));
-            ws.onopen = () => ws.send(JSON.stringify(usenetConnectionsTopic));
-            ws.onerror = () => { ws.close() };
-            ws.onclose = onClose;
-            return () => { disposed = true; ws.close(); }
-        }
         function onClose(e: CloseEvent) {
-            !disposed && setTimeout(() => connect(), 1000);
             setConnections({});
         }
-        return connect();
+        return connectWebsocket((ws) => {
+            ws.onmessage = receiveMessage((_, message) => handleConnectionsMessage(message));
+            ws.onopen = () => ws.send(JSON.stringify(usenetConnectionsTopic));
+            ws.onclose = onClose;
+        });
     }, [setConnections, handleConnectionsMessage]);
 
     // Poll provider usage. Backend computes "bytes since reset + offset" from

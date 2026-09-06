@@ -82,7 +82,8 @@ public class AddFileController(
                 PauseUntil = request.PauseUntil,
                 IndexerName = request.IndexerName,
                 ContentGroupKey = request.ContentGroupKey,
-                SubmissionSource = request.SubmissionSource,
+                SubmissionSource = await HealthRecoveryService.MatchSubmissionAsync(dbClient.Ctx,
+                    request.FileName, request.SubmissionSource, request.CancellationToken),
             };
 
             // record the original NZB filename so it can be served at download time

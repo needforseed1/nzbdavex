@@ -1,0 +1,27 @@
+using Microsoft.EntityFrameworkCore;
+
+namespace NzbWebDAV.Services;
+
+internal static class HealthCheckSchedule
+{
+    // Run on startup and interval changes. Preserve pending/cancelled jobs and
+    // failure retry dates; only successful/import checks use the chosen interval.
+    internal static Task<int> RecalculateAsync(DbContext db, int intervalDays, CancellationToken ct)
+    {
+        var seconds = checked(intervalDays * 86400);
+        return db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE DavItems SET NextHealthCheck = LastHealthCheck + {seconds}
+            WHERE Type = 2 AND HistoryItemId IS NULL AND LastHealthCheck IS NOT NULL
+              AND NextHealthCheck IS NOT LastHealthCheck + {seconds}
+              AND NOT EXISTS (
+                  SELECT 1 FROM HealthRecoveries recovery
+                  WHERE recovery.SourceNzbId = DavItems.NzbBlobId AND recovery.State = 'Replaced')
+              AND NOT EXISTS (
+                  SELECT 1 FROM HealthCheckJobs j WHERE j.DavItemId = DavItems.Id
+                    AND j.State IN ('Pending', 'Cancelled'))
+              AND COALESCE((
+                  SELECT r.Result FROM HealthCheckResults r WHERE r.DavItemId = DavItems.Id
+                  ORDER BY r.CreatedAt DESC, r.rowid DESC LIMIT 1), 0) = 0
+            """, ct);
+    }
+}

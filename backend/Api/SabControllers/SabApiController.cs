@@ -105,6 +105,8 @@ public class SabApiController(
             case "get_config":
                 return new GetConfigController(
                     HttpContext, configManager);
+            case "health_recovery_target":
+                return new HealthRecoveryTarget.HealthRecoveryTargetController(HttpContext, dbClient, configManager);
             case "fullstatus":
                 return new GetFullStatusController(
                     HttpContext, configManager);

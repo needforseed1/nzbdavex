@@ -4,6 +4,31 @@ namespace NzbWebDAV.Api.Controllers.GetHealthCheckHistory;
 
 public class GetHealthCheckHistoryResponse : BaseApiResponse
 {
+    public int TotalCount { get; init; }
     public required List<HealthCheckStat> Stats { get; init; }
-    public required List<HealthCheckResult> Items { get; init; }
+    public required List<HealthCheckHistoryItem> Items { get; init; }
 }
+
+public sealed record HealthCheckHistoryItem(
+    Guid Id,
+    DateTimeOffset CreatedAt,
+    Guid DavItemId,
+    string Path,
+    HealthCheckResult.HealthResult Result,
+    HealthCheckResult.RepairAction RepairStatus,
+    string? Message,
+    HealthCheckDetails? Details,
+    Guid? NzbBlobId,
+    string? NzbName)
+{
+    public HealthIssueGroup? IssueGroup { get; init; }
+}
+
+public sealed record HealthIssueGroup(int ConfirmedMissingArticles, int RecordedFailedChecks,
+    List<HealthIssueFile> Files)
+{
+    public Guid[] FileIds { get; init; } = [];
+}
+
+public sealed record HealthIssueFile(Guid DavItemId, string Path, string? Message,
+    List<string> MissingArticleIds, int RecordedFailedChecks);

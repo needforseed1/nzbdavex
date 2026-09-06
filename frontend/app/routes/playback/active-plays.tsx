@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router";
-import { receiveMessage } from "~/utils/websocket-util";
+import { connectWebsocket, receiveMessage } from "~/utils/websocket-util";
 import cardStyles from "./playback-card.module.css";
 import layoutStyles from "./playback-layout.module.css";
 import { PlaybackStat } from "./playback-stat";
@@ -46,25 +46,18 @@ export function useActiveReads(): ActiveRead[] {
     const [reads, setReads] = useState<ActiveRead[]>([]);
 
     useEffect(() => {
-        let ws: WebSocket;
-        let disposed = false;
-        function connect() {
-            ws = new WebSocket(window.location.origin.replace(/^http/, "ws"));
+        function onClose(e: CloseEvent) {
+            if (e.code == 1008) navigate("/login");
+            setReads([]);
+        }
+        return connectWebsocket((ws) => {
             ws.onmessage = receiveMessage((_, message) => {
                 try { setReads(JSON.parse(message).reads ?? []); }
                 catch { /* ignore malformed frames */ }
             });
             ws.onopen = () => ws.send(JSON.stringify(activeReadsTopic));
-            ws.onerror = () => { ws.close(); };
             ws.onclose = onClose;
-            return () => { disposed = true; ws.close(); };
-        }
-        function onClose(e: CloseEvent) {
-            if (e.code == 1008) navigate("/login");
-            !disposed && setTimeout(() => connect(), 1000);
-            setReads([]);
-        }
-        return connect();
+        });
     }, []);
 
     return reads;

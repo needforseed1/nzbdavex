@@ -1,7 +1,7 @@
 import { Form } from "react-bootstrap";
 import styles from "./migrate-database-files-to-blobstore.module.css";
 import { useEffect, useState } from "react";
-import { receiveMessage } from "~/utils/websocket-util";
+import { connectWebsocket, receiveMessage } from "~/utils/websocket-util";
 
 const TaskTopic = { 'uftbmp': 'state' };
 
@@ -15,20 +15,14 @@ export function MigrateDatabaseFilesToBlobstore({ onComplete }: MigrateDatabaseF
 
     // effects
     useEffect(() => {
-        let ws: WebSocket;
-        let disposed = false;
-        function connect() {
-            ws = new WebSocket(window.location.origin.replace(/^http/, 'ws'));
+        return connectWebsocket((ws) => {
             ws.onmessage = receiveMessage((_, message) => {
                 setProgress(message);
                 if (message.startsWith("Done!")) onComplete();
             });
             ws.onopen = () => { ws.send(JSON.stringify(TaskTopic)); }
-            ws.onclose = () => { !disposed && setTimeout(() => connect(), 1000); setProgress(null) };
-            ws.onerror = () => { ws.close() };
-            return () => { disposed = true; ws.close(); }
-        }
-        return connect();
+            ws.onclose = () => { setProgress(null) };
+        });
     }, [setProgress, onComplete]);
 
     return (

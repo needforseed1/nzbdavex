@@ -7,7 +7,10 @@ import { WebSocketServer } from "ws";
 // Short-circuit the type-checking of the built output.
 const BUILD_PATH = "../build/server/index.js";
 const DEVELOPMENT = process.env.NODE_ENV === "development";
-const PORT = Number.parseInt(process.env.PORT || "3000");
+const PORT = Number(process.env.PORT || "3000");
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+  throw new Error(`PORT must be an integer between 1 and 65535; got ${process.env.PORT}`);
+}
 
 // Initialize the express app
 const app = express();
@@ -15,7 +18,14 @@ app.use(
   compression({
     // Don't compress proxied WebDAV/media/API responses; keep Content-Length intact for seek
     filter: (req, res) => {
-      const path = decodeURIComponent(req.path || "");
+      let path: string;
+      try {
+        path = decodeURIComponent(req.path || "");
+      } catch {
+        // Error responses also pass through this header hook. Throwing here
+        // escapes Express's error handler and terminates the Node process.
+        return false;
+      }
       if (
         path.startsWith("/view") ||
         path.startsWith("/.ids") ||

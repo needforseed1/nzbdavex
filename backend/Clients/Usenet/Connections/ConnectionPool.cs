@@ -45,7 +45,6 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
     public int GetAvailableConnections(SemaphorePriority priority) =>
         _gate.GetAvailableCount(priority);
     public int PendingAcquisitions => Volatile.Read(ref _pendingAcquisitions);
-    public bool CapacityUnavailable => Volatile.Read(ref _capacityUnavailable) == 1;
 
     public event EventHandler<ConnectionPoolStats.ConnectionPoolChangedEventArgs>? OnConnectionPoolChanged;
 
@@ -72,7 +71,6 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
     private readonly SemaphoreSlim _creationGate;
     private readonly SemaphoreSlim _maintenanceGate = new(1, 1);
     private readonly CancellationTokenSource _sweepCts = new();
-    private readonly CancellationTokenSource _capacityCts = new();
     private MaintenanceWorkGeneration _maintenanceWork = new();
     private readonly Task _sweeperTask; // keeps timer alive
     private TaskCompletionSource _operationsDrained = CompletedTaskSource();
@@ -84,8 +82,6 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
     private int _inFlightCreations;
     private int _pendingAcquisitions;
     private int _effectiveMaxConnections;
-    private Exception? _capacityUnavailableException;
-    private int _capacityUnavailable;
     private int _disposed; // 0 == false, 1 == true
     private int _activeOperations;
     private int _lastReportedWarmConnections;
@@ -171,9 +167,24 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         CancellationToken cancellationToken = default
     )
     {
-        return await GetConnectionLockAsync(
-            priority, cancellationToken, false, false, false,
-            trackPendingAcquisition: true).ConfigureAwait(false);
+        var permit = BackgroundHealthBudget.Current is { } budget
+            ? await budget.AcquireAsync(cancellationToken).ConfigureAwait(false)
+            : null;
+        try
+        {
+            var connection = await GetConnectionLockAsync(
+                priority, cancellationToken, false, false, false,
+                trackPendingAcquisition: true).ConfigureAwait(false);
+            if (permit is null) return connection;
+            return new ConnectionLock<T>(connection.Connection,
+                _ => { try { connection.Dispose(); } finally { permit.Dispose(); } },
+                _ => { try { connection.Replace(); connection.Dispose(); } finally { permit.Dispose(); } });
+        }
+        catch
+        {
+            permit?.Dispose();
+            throw;
+        }
     }
 
     internal void UpdatePriorityOdds(SemaphorePriorityOdds priorityOdds) =>
@@ -191,7 +202,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
     {
         // Make caller cancellation also cancel the wait on the gate.
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken, _sweepCts.Token, _capacityCts.Token);
+            cancellationToken, _sweepCts.Token);
 
         await _gate.WaitAsync(priority, linked.Token).ConfigureAwait(false);
         var returnGateOnFailure = true;
@@ -344,13 +355,6 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
                 ThrowDisposed();
             }
 
-            if (CapacityUnavailable)
-            {
-                DisposeConnection(conn);
-                Interlocked.Decrement(ref _live);
-                ThrowCapacityUnavailable();
-            }
-
             RaiseEffectiveCapacityToLive();
             TriggerConnectionPoolChangedEvent();
             returnGateOnFailure = false;
@@ -494,9 +498,6 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
                 // state: floor capacity at 1 so the pool stays alive and
                 // RaiseEffectiveCapacityToLive() can walk it back up to
                 // _maxConnections as soon as a handshake succeeds again.
-                // The old behaviour latched capacity to 0 here, disposing the
-                // gate and cancelling _capacityCts -- which has no runtime
-                // reset and wedged the provider until a process restart.
                 reducedTo = 1;
             }
             _effectiveMaxConnections = reducedTo;
@@ -511,7 +512,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
     {
         lock (_idleLock)
         {
-            if (Volatile.Read(ref _disposed) == 1 || CapacityUnavailable) return false;
+            if (Volatile.Read(ref _disposed) == 1) return false;
             if (_live + _inFlightCreations >= _effectiveMaxConnections) return false;
             _inFlightCreations++;
             return true;
@@ -638,7 +639,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         // caller so an in-flight handshake can be detached below and finish as
         // published idle capacity. The caller still cancels it while attached.
         var creationGovernor = CancellationTokenSource.CreateLinkedTokenSource(
-            _sweepCts.Token, _capacityCts.Token);
+            _sweepCts.Token);
         var callerRegistration = cancellationToken.Register(
             static state => ((CancellationTokenSource)state!).Cancel(), creationGovernor);
         var governorTransferred = false;
@@ -770,13 +771,6 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         }
     }
 
-    private void ThrowCapacityUnavailable()
-    {
-        throw new InvalidOperationException(
-            "The provider rejected all connection attempts for this pool.",
-            _capacityUnavailableException);
-    }
-
     private bool TryTakeIdle(bool oldestFirst, out Pooled item)
     {
         lock (_idleLock)
@@ -813,29 +807,58 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         var idleTask = WaitForIdleAsync(idleCts.Token);
         var completed = await Task.WhenAny(creationTask, idleTask).ConfigureAwait(false);
 
+        return await CompleteCreationSlotRaceAsync(
+            _creationGate, creationCts, idleCts, creationTask, idleTask, completed).ConfigureAwait(false);
+    }
+
+    internal static async Task<bool> CompleteCreationSlotRaceAsync(
+        SemaphoreSlim creationGate, CancellationTokenSource creationCts,
+        CancellationTokenSource idleCts, Task creationTask, Task idleTask, Task completed)
+    {
         if (completed == idleTask)
         {
-            await idleTask.ConfigureAwait(false);
-            creationCts.Cancel();
             try
             {
-                await creationTask.ConfigureAwait(false);
-                _creationGate.Release();
+                await idleTask.ConfigureAwait(false);
+                return false;
             }
-            catch (OperationCanceledException) when (creationCts.IsCancellationRequested)
+            finally
             {
+                // Cancellation can win just as the other wait acquires a slot.
+                // Observe that wait even when the winning task throws.
+                creationCts.Cancel();
+                try
+                {
+                    await creationTask.ConfigureAwait(false);
+                    creationGate.Release();
+                }
+                catch (OperationCanceledException) when (creationCts.IsCancellationRequested)
+                {
+                }
             }
-            return false;
         }
 
-        await creationTask.ConfigureAwait(false);
-        idleCts.Cancel();
+        var ownsSlot = false;
         try
         {
-            await idleTask.ConfigureAwait(false);
+            await creationTask.ConfigureAwait(false);
+            ownsSlot = true;
         }
-        catch (OperationCanceledException) when (idleCts.IsCancellationRequested)
+        finally
         {
+            idleCts.Cancel();
+            try
+            {
+                await idleTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (idleCts.IsCancellationRequested)
+            {
+            }
+            catch
+            {
+                if (ownsSlot) creationGate.Release();
+                throw;
+            }
         }
         return true;
     }
@@ -910,7 +933,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
     {
         lock (_idleLock)
         {
-            if (Volatile.Read(ref _disposed) == 0 && !CapacityUnavailable)
+            if (Volatile.Read(ref _disposed) == 0)
                 _gate.Release();
         }
     }
@@ -1049,7 +1072,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         try
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellationToken, _sweepCts.Token, _capacityCts.Token, maintenanceToken);
+                cancellationToken, _sweepCts.Token, maintenanceToken);
             await _maintenanceGate.WaitAsync(linked.Token).ConfigureAwait(false);
             try
             {
@@ -1167,7 +1190,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         try
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellationToken, _sweepCts.Token, _capacityCts.Token, maintenanceToken);
+                cancellationToken, _sweepCts.Token, maintenanceToken);
             await _maintenanceGate.WaitAsync(linked.Token).ConfigureAwait(false);
             try
             {
@@ -1265,7 +1288,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         CancellationToken cancellationToken)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken, _sweepCts.Token, _capacityCts.Token);
+            cancellationToken, _sweepCts.Token);
         await _creationGate.WaitAsync(linked.Token).ConfigureAwait(false);
         var reservationHeld = false;
         try
@@ -1312,7 +1335,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
     {
         lock (_idleLock)
         {
-            if (Volatile.Read(ref _disposed) == 1 || CapacityUnavailable ||
+            if (Volatile.Read(ref _disposed) == 1 ||
                 _prewarmSuspensions.Count > 0) return false;
             var effectiveTarget = Math.Min(target, _effectiveMaxConnections);
             if (_live + _inFlightCreations >= effectiveTarget) return false;
@@ -1325,7 +1348,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
     {
         lock (_idleLock)
         {
-            if (Volatile.Read(ref _disposed) == 1 || CapacityUnavailable) return false;
+            if (Volatile.Read(ref _disposed) == 1) return false;
             if (_prewarmSuspensions.Count > 0 &&
                 _idleConnections.Count >= _prewarmSuspensions.Values.Min()) return false;
             _inFlightCreations--;
@@ -1355,14 +1378,6 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
                     priority, cancellationToken, forceIdleValidation,
                     oldestFirst, preserveIdleAge, validationCoordinator)
                 .ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (
-            CapacityUnavailable &&
-            !cancellationToken.IsCancellationRequested &&
-            !_sweepCts.IsCancellationRequested)
-        {
-            ThrowCapacityUnavailable();
-            throw;
         }
         finally
         {
@@ -1644,7 +1659,6 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         }
 
         _sweepCts.Dispose();
-        _capacityCts.Dispose();
         _maintenanceGate.Dispose();
         _creationGate.Dispose();
         _gate.Dispose();

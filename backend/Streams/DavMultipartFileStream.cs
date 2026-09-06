@@ -3,6 +3,7 @@ using NzbWebDAV.Database.Models;
 using NzbWebDAV.Exceptions;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Services;
+using NzbWebDAV.Utils;
 using Serilog;
 
 namespace NzbWebDAV.Streams;
@@ -79,20 +80,28 @@ public class DavMultipartFileStream : Stream
         return ReadAsync(buffer, offset, count).GetAwaiter().GetResult();
     }
 
-    public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        => ReadAsync(new Memory<byte>(buffer, offset, count), cancellationToken).AsTask();
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        if (_position >= _length) return 0;
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_position >= _length || buffer.IsEmpty) return 0;
         _innerStream ??= await GetFileStreamAsync(_position, cancellationToken).ConfigureAwait(false);
-        var read = await _innerStream.ReadAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false);
+        var bytesToRead = (int)Math.Min(buffer.Length, _length - _position);
+        var read = await _innerStream.ReadAsync(buffer[..bytesToRead], cancellationToken).ConfigureAwait(false);
         _position += read;
         return read;
     }
 
     public override long Seek(long offset, SeekOrigin origin)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         var absoluteOffset = origin == SeekOrigin.Begin ? offset
-            : origin == SeekOrigin.Current ? _position + offset
+            : origin == SeekOrigin.Current ? checked(_position + offset)
             : throw new InvalidOperationException("SeekOrigin must be Begin or Current.");
+        ArgumentOutOfRangeException.ThrowIfNegative(absoluteOffset);
         if (_position == absoluteOffset) return _position;
         _position = absoluteOffset;
         _innerStream?.Dispose();
@@ -197,7 +206,7 @@ public class DavMultipartFileStream : Stream
             {
                 var part = fileParts[i];
                 var extraOffset = (i == firstFilePartIndex) ? firstOffset : 0;
-                yield return Task.FromResult(OpenPart(part, extraOffset));
+                yield return OpenPartAsync(part, extraOffset, ct);
                 i++;
                 continue;
             }
@@ -213,9 +222,12 @@ public class DavMultipartFileStream : Stream
         }
     }
 
-    private Stream OpenPart(DavMultipartFile.FilePart part, long extraOffset)
+    private async Task<Stream> OpenPartAsync(DavMultipartFile.FilePart part, long extraOffset, CancellationToken ct)
     {
-        var stream = _usenetClient.GetFileStream(part.SegmentIds, part.SegmentIdByteRange.Count, _readAheadBytes);
+        var volumeSize = await RarVolumeBounds.EnsureContainsPayloadAsync(
+            part.SegmentIds, part.SegmentIdByteRange.Count, part.FilePartByteRange.EndExclusive,
+            _usenetClient, ct).ConfigureAwait(false);
+        var stream = _usenetClient.GetFileStream(part.SegmentIds, volumeSize, _readAheadBytes);
         stream.Seek(part.FilePartByteRange.StartInclusive + extraOffset, SeekOrigin.Begin);
         return stream.LimitLength(part.FilePartByteRange.Count - extraOffset);
     }
@@ -231,7 +243,7 @@ public class DavMultipartFileStream : Stream
             // to the next yield (which will hit yield break).
             return new MemoryStream(Array.Empty<byte>(), writable: false);
         }
-        return OpenPart(meta.FileParts[targetIndex], 0);
+        return await OpenPartAsync(meta.FileParts[targetIndex], 0, ct).ConfigureAwait(false);
     }
 
     protected override void Dispose(bool disposing)

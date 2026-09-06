@@ -1,8 +1,7 @@
-﻿using Microsoft.EntityFrameworkCore;
+﻿using System.Collections.Concurrent;
 using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
-using NzbWebDAV.Extensions;
 using NzbWebDAV.Utils;
 using NzbWebDAV.Websocket;
 using Serilog;
@@ -15,15 +14,13 @@ public class RemoveUnlinkedFilesTask(
     bool isDryRun
 ) : BaseTask
 {
-    private static List<string> _allRemovedPaths = [];
+    private static ConcurrentQueue<string> _allRemovedPaths = new();
     private readonly object _reportLock = new();
     private Task _reportQueue = Task.CompletedTask;
 
-    private record UnlinkedItemInfo(string Id, int Type, string Path);
-
     protected override async Task ExecuteInternal()
     {
-        _allRemovedPaths = [];
+        _allRemovedPaths = new();
         try
         {
             await RemoveUnlinkedFiles().ConfigureAwait(false);
@@ -82,32 +79,8 @@ public class RemoveUnlinkedFilesTask(
 
         await using var dbContext = new DavDatabaseContext();
 
-        // Create a new table "TMP_LINKED_FILES", dropping old one if it already exists.
-        // No index initially for fast writes.
-        await dbContext.Database.ExecuteSqlRawAsync(
-            """
-            DROP TABLE IF EXISTS TMP_LINKED_FILES;
-            CREATE TABLE TMP_LINKED_FILES (Id TEXT NOT NULL);
-            """);
-
-        var batches = scan.UniqueDavItemIds.ToBatches(100);
-        foreach (var batch in batches)
-        {
-            var values = string.Join(",", batch.Select(id => $"('{id.ToString().ToUpper()}')"));
-            await dbContext.Database.ExecuteSqlRawAsync(
-                $"INSERT INTO TMP_LINKED_FILES (Id) VALUES {values}");
-        }
-
-        // Remove duplicates and add primary key index.
-        // Create a new table with unique constraint, copy distinct values, then swap.
-        await Report($"Indexing {scan.UniqueDavItemIds.Count} unique linked files...").ConfigureAwait(false);
-        await dbContext.Database.ExecuteSqlRawAsync(
-            """
-            CREATE TABLE TMP_LINKED_FILES_UNIQUE (Id TEXT NOT NULL PRIMARY KEY);
-            INSERT OR IGNORE INTO TMP_LINKED_FILES_UNIQUE (Id) SELECT Id FROM TMP_LINKED_FILES;
-            DROP TABLE TMP_LINKED_FILES;
-            ALTER TABLE TMP_LINKED_FILES_UNIQUE RENAME TO TMP_LINKED_FILES;
-            """);
+        await UnlinkedFileCleanup.StageLinkedIdsAsync(dbContext, scan.UniqueDavItemIds, CancellationToken)
+            .ConfigureAwait(false);
 
         return scan.UniqueDavItemIds.Count;
     }
@@ -115,22 +88,8 @@ public class RemoveUnlinkedFilesTask(
     private async Task<int> CountUnlinkedItems(DateTime createdBefore)
     {
         await using var dbContext = new DavDatabaseContext();
-        var createdBeforeStr = createdBefore.ToString("yyyy-MM-dd HH:mm:ss");
-        var usenetFileType = (int)DavItem.ItemType.UsenetFile;
-
-        var count = await dbContext.Database
-            .SqlQueryRaw<int>(
-                $"""
-                 SELECT COUNT(i.Id) AS Value FROM DavItems i
-                 LEFT JOIN TMP_LINKED_FILES t ON i.Id = t.Id
-                 WHERE i.Type = {usenetFileType}
-                   AND i.HistoryItemId IS NULL
-                   AND i.CreatedAt < '{createdBeforeStr}'
-                   AND t.Id IS NULL
-                 """)
-            .FirstAsync();
-
-        return count;
+        return await UnlinkedFileCleanup.CountAsync(dbContext, createdBefore, CancellationToken)
+            .ConfigureAwait(false);
     }
 
     private async Task RemoveUnlinkedItems(DateTime createdBefore, int totalCount)
@@ -142,43 +101,26 @@ public class RemoveUnlinkedFilesTask(
 
         while (true)
         {
-            // Select items to delete (batch of 100)
-            var itemsToDelete = await dbContext.Database
-                .SqlQueryRaw<UnlinkedItemInfo>(
-                    $"""
-                     SELECT Id, Type, Path FROM DavItems
-                     WHERE Type = {(int)DavItem.ItemType.UsenetFile}
-                       AND HistoryItemId IS NULL
-                       AND CreatedAt < '{createdBefore:yyyy-MM-dd HH:mm:ss}'
-                       AND Id NOT IN (SELECT Id FROM TMP_LINKED_FILES)
-                     LIMIT 100
-                     """)
-                .ToListAsync();
-
-            // If there are no more items to delete, we're done.
-            if (itemsToDelete.Count == 0)
-                break;
-
-            // Delete the items.
-            var idsToDelete = string.Join(",", itemsToDelete.Select(x => $"'{x.Id}'"));
-            await dbContext.Database.ExecuteSqlRawAsync($"DELETE FROM DavItems WHERE Id IN ({idsToDelete})");
+            var itemsToDelete = await UnlinkedFileCleanup.RemoveFilesAsync(dbContext, createdBefore, CancellationToken)
+                .ConfigureAwait(false);
+            if (itemsToDelete.Count == 0) break;
 
             // Trigger rclone vfs/forget for deleted items
             _ = DavDatabaseContext.RcloneVfsForget(itemsToDelete.Select(x => new DavItem
             {
-                Id = Guid.Parse(x.Id),
+                Id = x.Id,
                 Type = (DavItem.ItemType)x.Type,
                 Path = x.Path
             }).ToList());
 
             // Track removed paths
-            _allRemovedPaths.AddRange(itemsToDelete.Select(x => x.Path));
+            foreach (var item in itemsToDelete) _allRemovedPaths.Enqueue(item.Path);
             removed += itemsToDelete.Count;
 
             await Report($"Removing unlinked items...\nRemoved {removed}/{totalCount}...").ConfigureAwait(false);
         }
 
-        await Report($"Removing unlinked items...\nRemoved {removed} of {removed}...").ConfigureAwait(false);
+        await Report($"Removing unlinked items...\nRemoved {removed}/{totalCount}...").ConfigureAwait(false);
     }
 
     private async Task RemoveEmptyDirectories(DateTime createdBefore)
@@ -189,31 +131,14 @@ public class RemoveUnlinkedFilesTask(
 
         while (true)
         {
-            // Find empty directories (no children).
-            // Only target regular directories (SubType = Directory), not root folders.
-            var emptyDirs = await dbContext.Database
-                .SqlQueryRaw<UnlinkedItemInfo>(
-                    $"""
-                     SELECT d.Id, d.Type, d.Path FROM DavItems d
-                     LEFT JOIN DavItems c ON c.ParentId = d.Id
-                     WHERE d.SubType = {(int)DavItem.ItemSubType.Directory}
-                       AND d.CreatedAt < '{createdBefore:yyyy-MM-dd HH:mm:ss}'
-                       AND c.Id IS NULL
-                     LIMIT 100
-                     """)
-                .ToListAsync();
-
-            if (emptyDirs.Count == 0)
-                break;
-
-            // Delete the empty directories.
-            var idsToDelete = string.Join(",", emptyDirs.Select(x => $"'{x.Id}'"));
-            await dbContext.Database.ExecuteSqlRawAsync($"DELETE FROM DavItems WHERE Id IN ({idsToDelete})");
+            var emptyDirs = await UnlinkedFileCleanup.RemoveEmptyDirectoriesAsync(dbContext, createdBefore, CancellationToken)
+                .ConfigureAwait(false);
+            if (emptyDirs.Count == 0) break;
 
             // Trigger rclone vfs/forget for deleted directories
             _ = DavDatabaseContext.RcloneVfsForget(emptyDirs.Select(x => new DavItem
             {
-                Id = Guid.Parse(x.Id),
+                Id = x.Id,
                 Type = (DavItem.ItemType)x.Type,
                 Path = x.Path
             }).ToList());
@@ -226,18 +151,10 @@ public class RemoveUnlinkedFilesTask(
     private async Task DryRunIdentifyUnlinkedFiles(DateTime createdBefore)
     {
         await using var dbContext = new DavDatabaseContext();
-        var unlinkedFiles = await dbContext.Database
-            .SqlQueryRaw<UnlinkedItemInfo>(
-                $"""
-                 SELECT Id, Type, Path FROM DavItems
-                 WHERE Type = {(int)DavItem.ItemType.UsenetFile}
-                   AND HistoryItemId IS NULL
-                   AND CreatedAt < '{createdBefore:yyyy-MM-dd HH:mm:ss}'
-                   AND Id NOT IN (SELECT Id FROM TMP_LINKED_FILES)
-                 """)
-            .ToListAsync();
+        var unlinkedFiles = await UnlinkedFileCleanup.FindAsync(dbContext, createdBefore, CancellationToken)
+            .ConfigureAwait(false);
 
-        _allRemovedPaths = unlinkedFiles.Select(x => x.Path).ToList();
+        _allRemovedPaths = new ConcurrentQueue<string>(unlinkedFiles.Select(x => x.Path));
     }
 
     private Task Report(string message)
@@ -267,8 +184,9 @@ public class RemoveUnlinkedFilesTask(
 
     public static string GetAuditReport()
     {
-        return _allRemovedPaths.Count > 0
-            ? string.Join("\n", _allRemovedPaths)
+        var paths = _allRemovedPaths.ToArray();
+        return paths.Length > 0
+            ? string.Join("\n", paths)
             : "This list is Empty.\nYou must first run the task.";
     }
 }

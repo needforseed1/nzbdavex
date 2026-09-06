@@ -74,8 +74,10 @@ public static class FilenameMatcher
         @"\b(?:season|series)[. _]*(\d{1,2})\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    // A resolution token after Sxx is not an episode number (e.g. S08.1080p).
+    // Keep rejecting ambiguous numeric suffixes such as S08.05.
     private static readonly Regex SeasonTokenRegex = new(
-        @"\bs(\d{1,2})(?![. _-]?e?\d)\b",
+        @"\bs(\d{1,2})(?=[. _-]\d{3,4}p\b|\b(?![. _-]?e?\d))",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public readonly record struct EpisodeTag(int Season, int? Episode, int? EpisodeEnd);

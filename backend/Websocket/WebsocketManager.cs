@@ -1,4 +1,5 @@
 ﻿using System.Net.WebSockets;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Microsoft.AspNetCore.Http;
 using NzbWebDAV.Extensions;
@@ -11,6 +12,7 @@ public class WebsocketManager
 {
     private readonly HashSet<WebSocket> _authenticatedSockets = [];
     private readonly Dictionary<WebsocketTopic, string> _lastMessage = new();
+    private static readonly ConditionalWeakTable<WebSocket, SemaphoreSlim> SendLocks = new();
 
     public async Task HandleRoute(HttpContext context)
     {
@@ -24,25 +26,35 @@ public class WebsocketManager
                 return;
             }
 
-            // mark the socket as authenticated
-            lock (_authenticatedSockets)
-                _authenticatedSockets.Add(webSocket);
-
-            // send current state for all topics
-            List<KeyValuePair<WebsocketTopic, string>>? lastMessage;
-            lock (_lastMessage) lastMessage = _lastMessage.ToList();
-            foreach (var message in lastMessage)
-                if (message.Key.Type == WebsocketTopic.TopicType.State)
-                    await SendMessage(webSocket, message.Key, message.Value).ConfigureAwait(false);
-
-            // wait for the socket to disconnect
-            await WaitForDisconnected(webSocket).ConfigureAwait(false);
-            lock (_authenticatedSockets)
-                _authenticatedSockets.Remove(webSocket);
+            await HandleAuthenticatedSocket(webSocket).ConfigureAwait(false);
         }
         else
         {
             context.Response.StatusCode = 400;
+        }
+    }
+
+    internal async Task HandleAuthenticatedSocket(WebSocket webSocket)
+    {
+        Task replay;
+        lock (_authenticatedSockets)
+        {
+            // Queue the complete snapshot before any live update can target
+            // this socket, so an older replay never replaces a newer state.
+            replay = Task.WhenAll(_lastMessage
+                .Where(message => message.Key.Type == WebsocketTopic.TopicType.State)
+                .Select(message => SendMessage(webSocket, message.Key, message.Value)));
+            _authenticatedSockets.Add(webSocket);
+        }
+        try
+        {
+            await replay.ConfigureAwait(false);
+            await WaitForDisconnected(webSocket).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_authenticatedSockets)
+                _authenticatedSockets.Remove(webSocket);
         }
     }
 
@@ -53,12 +65,13 @@ public class WebsocketManager
     /// <param name="message">The message to send</param>
     public Task SendMessage(WebsocketTopic topic, string message)
     {
-        lock (_lastMessage) _lastMessage[topic] = message;
-        List<WebSocket>? authenticatedSockets;
-        lock (_authenticatedSockets) authenticatedSockets = _authenticatedSockets.ToList();
         var topicMessage = new TopicMessage(topic, message);
         var bytes = new ArraySegment<byte>(Encoding.UTF8.GetBytes(topicMessage.ToJson()));
-        return Task.WhenAll(authenticatedSockets.Select(x => SendMessage(x, bytes)));
+        lock (_authenticatedSockets)
+        {
+            _lastMessage[topic] = message;
+            return Task.WhenAll(_authenticatedSockets.Select(x => SendMessage(x, bytes)));
+        }
     }
 
     /// <summary>
@@ -83,15 +96,16 @@ public class WebsocketManager
         {
             var buffer = new byte[1024];
             WebSocketReceiveResult? result = null;
-            while (result is not { CloseStatus: not null })
+            while (result is not { MessageType: WebSocketMessageType.Close })
                 result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), SigtermUtil.GetCancellationToken()).ConfigureAwait(false);
-            await socket.CloseAsync(result.CloseStatus.Value, result.CloseStatusDescription, CancellationToken.None).ConfigureAwait(false);
+            await CloseConnection(socket, result.CloseStatus ?? WebSocketCloseStatus.NormalClosure,
+                result.CloseStatusDescription).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
             // Application is shutting down - send a proper close frame
             if (socket.State == WebSocketState.Open)
-                await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Server shutting down", CancellationToken.None).ConfigureAwait(false);
+                await CloseConnection(socket, WebSocketCloseStatus.NormalClosure, "Server shutting down").ConfigureAwait(false);
         }
         catch (Exception e)
         {
@@ -121,7 +135,18 @@ public class WebsocketManager
     {
         try
         {
-            await socket.SendAsync(message, WebSocketMessageType.Text, true, SigtermUtil.GetCancellationToken()).ConfigureAwait(false);
+            var sendLock = SendLocks.GetValue(socket, _ => new SemaphoreSlim(1, 1));
+            var ct = SigtermUtil.GetCancellationToken();
+            await sendLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (socket.State == WebSocketState.Open)
+                    await socket.SendAsync(message, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                sendLock.Release();
+            }
         }
         catch (Exception e)
         {
@@ -159,8 +184,30 @@ public class WebsocketManager
     /// <param name="socket">The websocket whose connection to close.</param>
     private static async Task CloseUnauthorizedConnection(WebSocket socket)
     {
-        if (socket.State == WebSocketState.Open)
-            await socket.CloseAsync(WebSocketCloseStatus.PolicyViolation, "Unauthorized", CancellationToken.None).ConfigureAwait(false);
+        await CloseConnection(socket, WebSocketCloseStatus.PolicyViolation, "Unauthorized").ConfigureAwait(false);
+    }
+
+    private static async Task CloseConnection(WebSocket socket, WebSocketCloseStatus status, string? description)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var sendLock = SendLocks.GetValue(socket, _ => new SemaphoreSlim(1, 1));
+        try
+        {
+            await sendLock.WaitAsync(timeout.Token).ConfigureAwait(false);
+            try
+            {
+                if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+                    await socket.CloseOutputAsync(status, description, timeout.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                sendLock.Release();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            socket.Abort();
+        }
     }
 
     private sealed class TopicMessage(WebsocketTopic topic, string message)

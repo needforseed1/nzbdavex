@@ -6,17 +6,29 @@ namespace NzbWebDAV.Api.Controllers.GetHealthCheckHistory;
 public class GetHealthCheckHistoryRequest
 {
     public int PageSize { get; init; } = 20;
+    public bool IncludeSuccessful { get; init; }
+    public bool RepairedOnly { get; init; }
+    public int Offset { get; init; }
     public CancellationToken CancellationToken { get; init; }
 
     public GetHealthCheckHistoryRequest(HttpContext context)
     {
         var pageSizeParam = context.GetQueryParam("pageSize");
         CancellationToken = context.RequestAborted;
+        IncludeSuccessful = string.Equals(context.GetQueryParam("includeSuccessful"), "true", StringComparison.OrdinalIgnoreCase);
+
+        RepairedOnly = string.Equals(context.GetQueryParam("repairedOnly"), "true", StringComparison.OrdinalIgnoreCase);
+        if (context.GetQueryParam("offset") is { } offsetParam)
+        {
+            if (!int.TryParse(offsetParam, out var offset) || offset < 0)
+                throw new BadHttpRequestException("offset must be a non-negative integer");
+            Offset = offset;
+        }
 
         if (pageSizeParam is not null)
         {
             var isValidStartParam = int.TryParse(pageSizeParam, out int pageSize);
-            if (!isValidStartParam) throw new BadHttpRequestException("Invalid pageSize parameter");
+            if (!isValidStartParam || pageSize is < 1 or > 100) throw new BadHttpRequestException("pageSize must be between 1 and 100");
             PageSize = pageSize;
         }
     }

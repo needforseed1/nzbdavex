@@ -31,7 +31,9 @@ public static class SettingsRegistry
       "variants.replay-strategy":"closest-to-click","variants.fallback-on-failure":"true","variants.eviction-strategy":"lru",
       "variants.eviction-active-grace-seconds":"60","preflight.mode":"off","preflight.max-attempts":"20",
       "preflight.verify-sample-count":"3","preflight.ttl-seconds":"120","preflight.indexer-max-wait-seconds":"5",
-      "repair.enable":"false","db.is-startup-vacuum-enabled":"false","maintenance.remove-orphaned-schedule-enabled":"false",
+      "repair.enable":"false","repair.connections":"2","repair.interval-days":"7","repair.window.enabled":"false",
+      "repair.window.start":"01:00","repair.window.end":"07:00","repair.window.timezone":"UTC",
+      "db.is-startup-vacuum-enabled":"false","maintenance.remove-orphaned-schedule-enabled":"false",
       "maintenance.remove-orphaned-schedule-time":"0","api.nzb-backup-enabled":"false","api.nzb-backup-location":"",
       "api.nzb-backup-retention-count":"50"
     }
@@ -53,6 +55,8 @@ public static class SettingsRegistry
     internal static readonly IReadOnlyDictionary<string, (long Min, long Max)> Ranges =
         new Dictionary<string, (long Min, long Max)>
     {
+        ["repair.connections"] = (1, 64),
+        ["repair.interval-days"] = (1, 365),
         ["usenet.max-download-connections"] = (1, int.MaxValue),
         ["usenet.playback-reserved-connections"] = (0, int.MaxValue),
         ["usenet.max-queue-connections"] = (1, int.MaxValue),

@@ -49,7 +49,13 @@ const setApiKeyForAuthenticatedRequests = async (req: express.Request) => {
 }
 
 app.use(async (req, res, next) => {
-  const path = decodeURIComponent(req.path);
+  let path: string;
+  try {
+    path = decodeURIComponent(req.path);
+  } catch {
+    res.status(400).end("Invalid request path.");
+    return;
+  }
   if (
     req.method.toUpperCase() === "PROPFIND"
     || req.method.toUpperCase() === "OPTIONS"

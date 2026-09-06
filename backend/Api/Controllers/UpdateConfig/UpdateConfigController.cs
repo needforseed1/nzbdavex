@@ -13,6 +13,12 @@ public class UpdateConfigController(DavDatabaseClient dbClient, ConfigManager co
     private async Task<UpdateConfigResponse> UpdateConfig(UpdateConfigRequest request)
     {
         ConfigUpdateValidator.Validate(request.ConfigItems);
+        var healthSettings = request.ConfigItems.ToDictionary(x => x.ConfigName, x => x.ConfigValue);
+        string HealthValue(string key, string fallback) => healthSettings.GetValueOrDefault(key)
+            ?? configManager.GetConfigValue(key) ?? fallback;
+        if (bool.Parse(HealthValue("repair.window.enabled", "false"))
+            && HealthValue("repair.window.start", "01:00") == HealthValue("repair.window.end", "07:00"))
+            throw new Microsoft.AspNetCore.Http.BadHttpRequestException("Health-check window start and end must differ. Disable the window to allow all hours.");
         // 1. Retrieve all ConfigItems from the database that match the ConfigNames in the request
         var configNames = request.ConfigItems.Select(x => x.ConfigName).ToHashSet();
         var existingItems = await dbClient.Ctx.ConfigItems

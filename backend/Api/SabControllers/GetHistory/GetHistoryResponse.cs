@@ -63,6 +63,10 @@ public class GetHistoryResponse : SabBaseResponse
         [JsonPropertyName("providers")]
         public List<ProviderUsage>? Providers { get; set; }
 
+        [JsonPropertyName("nzbdav_manifest")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public CompletedFileManifest? FileManifest { get; set; }
+
         public static HistorySlot FromHistoryItem
         (
             HistoryItem historyItem,

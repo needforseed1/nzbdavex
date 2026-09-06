@@ -2,7 +2,7 @@ import type { Route } from "./+types/route";
 import styles from "./route.module.css";
 import { backendClient, type LiveStatsMessage, type OverviewStatsResponse, type OverviewWindow } from "~/clients/backend-client.server";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { receiveMessage } from "~/utils/websocket-util";
+import { connectWebsocket, receiveMessage } from "~/utils/websocket-util";
 import { DndContext, PointerSensor, KeyboardSensor, useSensor, useSensors, closestCenter, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, arrayMove, verticalListSortingStrategy, sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import { LiveTiles } from "./components/live-tiles/live-tiles";
@@ -109,17 +109,10 @@ export default function Overview({ loaderData }: Route.ComponentProps) {
     }, []);
 
     useEffect(() => {
-        let ws: WebSocket;
-        let disposed = false;
-        function connect() {
-            ws = new WebSocket(globalThis.location.origin.replace(/^http/, 'ws'));
+        return connectWebsocket((ws) => {
             ws.onmessage = receiveMessage(onWsMessage);
             ws.onopen = () => { ws.send(JSON.stringify(topicSubscriptions)); };
-            ws.onclose = () => { if (!disposed) setTimeout(connect, 1000); };
-            ws.onerror = () => { ws.close(); };
-        }
-        connect();
-        return () => { disposed = true; ws?.close(); };
+        });
     }, [onWsMessage]);
 
     const rowContent = useMemo<Record<string, ReactNode>>(() => ({

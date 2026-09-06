@@ -1,7 +1,7 @@
 import { Alert, Button, Form } from "react-bootstrap";
 import styles from "./remove-unlinked-files.module.css"
 import { useCallback, useEffect, useState } from "react";
-import { receiveMessage } from "~/utils/websocket-util";
+import { connectWebsocket, receiveMessage } from "~/utils/websocket-util";
 
 const cleanupTaskTopic = { 'ctp': 'state' };
 
@@ -27,17 +27,11 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
 
     // effects
     useEffect(() => {
-        let ws: WebSocket;
-        let disposed = false;
-        function connect() {
-            ws = new WebSocket(window.location.origin.replace(/^http/, 'ws'));
+        return connectWebsocket((ws) => {
             ws.onmessage = receiveMessage((_, message) => setProgress(message));
             ws.onopen = () => { setConnected(true); ws.send(JSON.stringify(cleanupTaskTopic)); }
-            ws.onclose = () => { !disposed && setTimeout(() => connect(), 1000); setProgress(null) };
-            ws.onerror = () => { ws.close() };
-            return () => { disposed = true; ws.close(); }
-        }
-        return connect();
+            ws.onclose = () => { setConnected(false); setProgress(null); };
+        });
     }, [setProgress, setConnected]);
 
     // events

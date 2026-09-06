@@ -2,6 +2,7 @@
 using NzbWebDAV.Clients.RadarrSonarr;
 using NzbWebDAV.Clients.RadarrSonarr.BaseModels;
 using NzbWebDAV.Config;
+using NzbWebDAV.Database;
 using Serilog;
 
 namespace NzbWebDAV.Services;
@@ -68,6 +69,14 @@ public class ArrMonitoringService : BackgroundService
     private async Task HandleStuckQueueItem(
         ArrQueueRecord item, ArrConfig arrConfig, ArrClient client, CancellationToken ct)
     {
+        // Manual health recovery owns its failed downloads. Do not turn a
+        // verified/manual attempt into an uncorrelated automatic Arr re-search.
+        if (Guid.TryParse(item.DownloadId, out var downloadId))
+        {
+            await using var db = new DavDatabaseContext();
+            if (await HealthRecoveryService.IsRecoveryDownloadAsync(db, downloadId, ct).ConfigureAwait(false)) return;
+        }
+
         // since there may be multiple status messages, multiple actions may apply.
         // in such case, always perform the strongest action.
         var action = arrConfig.QueueRules

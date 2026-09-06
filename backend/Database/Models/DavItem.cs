@@ -35,7 +35,8 @@ public class DavItem
         DateTimeOffset? lastHealthCheck,
         Guid? historyItemId,
         Guid? fileBlobId,
-        Guid? nzbBlobId = null
+        Guid? nzbBlobId = null,
+        int healthRecheckIntervalDays = 7
     )
     {
         return new DavItem()
@@ -51,9 +52,7 @@ public class DavItem
             Path = System.IO.Path.Join(parent.Path, name),
             ReleaseDate = releaseDate,
             LastHealthCheck = lastHealthCheck,
-            NextHealthCheck = releaseDate != null && lastHealthCheck != null
-                ? releaseDate.Value + 2 * (lastHealthCheck.Value - releaseDate.Value)
-                : null,
+            NextHealthCheck = lastHealthCheck?.AddDays(healthRecheckIntervalDays),
             HistoryItemId = historyItemId,
             FileBlobId = fileBlobId,
             NzbBlobId = nzbBlobId

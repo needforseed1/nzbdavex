@@ -10,6 +10,7 @@ public class GetHistoryRequest
     public int Limit { get; init; } = int.MaxValue;
     public string? Category { get; init; }
     public List<Guid> NzoIds { get; init; } = [];
+    public bool IncludeFileManifest { get; private set; }
     public CancellationToken CancellationToken { get; set; }
 
 
@@ -63,5 +64,9 @@ public class GetHistoryRequest
                 .Select(Guid.Parse)
                 .ToList();
         }
+
+        // Only targeted polls may request the extension; keep ordinary history
+        // responses small and avoid multiplying directory scans across jobs.
+        IncludeFileManifest = context.GetRequestParam("nzbdav_manifest") == "1" && NzoIds.Count == 1;
     }
 }

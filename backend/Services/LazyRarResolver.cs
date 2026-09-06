@@ -253,10 +253,15 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
 
         var dataStart = match.GetDataStartPosition();
         var dataSize = match.GetAdditionalDataSize();
+        var volumeSize = await RarVolumeBounds.EnsureContainsPayloadAsync(
+            pending.SegmentIds, pending.SegmentIdByteRange.Count, checked(dataStart + dataSize),
+            usenetClient, ct).ConfigureAwait(false);
         return new DavMultipartFile.FilePart
         {
             SegmentIds = pending.SegmentIds,
-            SegmentIdByteRange = LongRange.FromStartAndSize(0, dataStart + dataSize),
+            // Retain the full volume size: recovery records and archive end
+            // blocks may follow the movie payload in the same Usenet file.
+            SegmentIdByteRange = LongRange.FromStartAndSize(0, volumeSize),
             FilePartByteRange = LongRange.FromStartAndSize(dataStart, dataSize),
         };
     }

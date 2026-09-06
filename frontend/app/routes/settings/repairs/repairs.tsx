@@ -1,90 +1,63 @@
 import { Form } from "react-bootstrap";
-import styles from "./repairs.module.css"
+import styles from "./repairs.module.css";
 import { type Dispatch, type SetStateAction } from "react";
+import { isHealthSettingsValid } from "./health-settings";
 
 type RepairsSettingsProps = {
-    config: Record<string, string>
-    setNewConfig: Dispatch<SetStateAction<Record<string, string>>>
+    config: Record<string, string>;
+    setNewConfig: Dispatch<SetStateAction<Record<string, string>>>;
 };
 
 export function RepairsSettings({ config, setNewConfig }: RepairsSettingsProps) {
-    const libraryDirConfig = config["media.library-dir"] ?? "";
-    const repairsEnabled = config["repair.enable"] === "true";
-    const canEnableRepairs = libraryDirConfig.trim() !== ""
-        && hasValidArrInstance(config["arr.instances"]);
-    const helpText = canEnableRepairs
-        ? "When enabled, usenet items will be continuously monitored for health. Unhealthy items will be removed. If an unhealthy item is part of your Radarr/Sonarr library, a new search will be triggered to find a replacement."
-        : repairsEnabled
-            ? "Background Repairs is still enabled, but its library directory or Radarr/Sonarr connection is no longer valid. Restore the prerequisite or turn Repairs off before saving."
-            : "When enabled, usenet items will be continuously monitored for health. Unhealthy items will be removed and replaced. This setting can only be enabled once your Library Directory and a valid Radarr/Sonarr instance are configured.";
-
-    return (
-        <div className={styles.container}>
-            <Form.Group>
-                <Form.Check
-                    className={styles.input}
-                    type="switch"
-                    id="enable-repairs-checkbox"
-                    aria-describedby="enable-repairs-help"
-                    label={`Enable Background Repairs`}
-                    checked={repairsEnabled}
-                    disabled={!repairsEnabled && !canEnableRepairs}
-                    onChange={e => {
-                        if (e.target.checked && !canEnableRepairs) return;
-                        setNewConfig({ ...config, "repair.enable": "" + e.target.checked });
-                    }} />
-                <Form.Text id="enable-repairs-help" muted>
-                    {helpText}
-                </Form.Text>
+    const set = (key: string, value: string) => setNewConfig(current => ({ ...current, [key]: value }));
+    const windowEnabled = config["repair.window.enabled"] === "true";
+    return <div className={styles.container}>
+        <p>Check article availability while keeping your files and library links. Missing articles are reported for attention; checks do not delete files or request replacements.</p>
+        <Form.Check type="switch" id="health-enabled" label="Enable automatic health checks"
+            checked={config["repair.enable"] === "true"}
+            onChange={e => set("repair.enable", String(e.target.checked))} />
+        <Form.Group className="mt-3" controlId="health-connections">
+            <Form.Label>Maximum background health connections</Form.Label>
+            <Form.Control className={styles.input} type="number" min={1} max={64}
+                value={config["repair.connections"] ?? "2"}
+                onChange={e => set("repair.connections", e.target.value)} />
+            <Form.Text>Shared across all providers, manual rechecks, and retries. Checks pause while playback or download processing is active. Download-time verification keeps its own limits.</Form.Text>
+        </Form.Group>
+        <Form.Group className="mt-3" controlId="health-interval">
+            <Form.Label>Recheck available files every (days)</Form.Label>
+            <Form.Control className={styles.input} type="number" min={1} max={365}
+                value={config["repair.interval-days"] ?? "7"}
+                onChange={e => set("repair.interval-days", e.target.value)} />
+            <Form.Text>Measured from the last successful check, including import checks, regardless of release age. Changing this recalculates existing dates. Unverified checks retry after 1 hour; missing articles after 24 hours.</Form.Text>
+        </Form.Group>
+        <Form.Check className="mt-3" type="switch" id="health-window" label="Only check during specified hours"
+            checked={windowEnabled} onChange={e => set("repair.window.enabled", String(e.target.checked))} />
+        {windowEnabled && <>
+            <Form.Group className="mt-3" controlId="health-start">
+                <Form.Label>Start time</Form.Label>
+                <Form.Control className={styles.input} type="time" value={config["repair.window.start"] ?? "01:00"}
+                    onChange={e => set("repair.window.start", e.target.value)} />
             </Form.Group>
-            <hr />
-            <Form.Group>
-                <Form.Label htmlFor="library-dir-input">Library Directory</Form.Label>
-                <Form.Control
-                    className={styles.input}
-                    type="text"
-                    id="library-dir-input"
-                    aria-describedby="library-dir-help"
-                    value={config["media.library-dir"]}
-                    isInvalid={repairsEnabled && libraryDirConfig.trim() === ""}
-                    onChange={e => setNewConfig({ ...config, "media.library-dir": e.target.value })} />
-                <Form.Text id="library-dir-help" muted>
-                    The path to your organized media library that contains all your imported symlinks or *.strm files.
-                    Make sure this path is visible to your davex container.
-                </Form.Text>
+            <Form.Group className="mt-3" controlId="health-end">
+                <Form.Label>End time</Form.Label>
+                <Form.Control className={styles.input} type="time" value={config["repair.window.end"] ?? "07:00"}
+                    onChange={e => set("repair.window.end", e.target.value)} />
             </Form.Group>
-        </div>
-    );
+            <Form.Group className="mt-3" controlId="health-timezone">
+                <Form.Label>Timezone</Form.Label>
+                <Form.Control className={styles.input} value={config["repair.window.timezone"] ?? "UTC"}
+                    placeholder="Europe/Oslo" onChange={e => set("repair.window.timezone", e.target.value)} />
+                <Form.Text>Use a timezone such as Europe/Oslo or UTC. Overnight windows are supported. Checks pause at closing time and resume from saved progress. Start and end must differ.</Form.Text>
+            </Form.Group>
+        </>}
+        <hr />
+        <Form.Group controlId="library-dir-input">
+            <Form.Label>Library Directory</Form.Label>
+            <Form.Control className={styles.input} value={config["media.library-dir"] ?? ""}
+                onChange={e => set("media.library-dir", e.target.value)} />
+            <Form.Text>The organized library containing imported symlinks or STRM files. Used by library maintenance; health checks do not require it.</Form.Text>
+        </Form.Group>
+    </div>;
 }
 
-export function isRepairsSettingsValid(config: Record<string, string>) {
-    return config["repair.enable"] !== "true"
-        || ((config["media.library-dir"] ?? "").trim() !== ""
-            && hasValidArrInstance(config["arr.instances"]));
-}
-
-function hasValidArrInstance(rawConfig: string | undefined) {
-    try {
-        const parsed = JSON.parse(rawConfig || "{}");
-        const instances = [
-            ...(Array.isArray(parsed.RadarrInstances) ? parsed.RadarrInstances : []),
-            ...(Array.isArray(parsed.SonarrInstances) ? parsed.SonarrInstances : []),
-        ];
-        return instances.some(instance =>
-            isAbsoluteHttpUrl(instance?.Host)
-            && typeof instance?.ApiKey === "string"
-            && instance.ApiKey.trim() !== "");
-    } catch {
-        return false;
-    }
-}
-
-function isAbsoluteHttpUrl(value: unknown) {
-    if (typeof value !== "string") return false;
-    try {
-        const url = new URL(value.trim());
-        return (url.protocol === "http:" || url.protocol === "https:") && url.host !== "";
-    } catch {
-        return false;
-    }
-}
+export const isRepairsSettingsValid = isHealthSettingsValid;

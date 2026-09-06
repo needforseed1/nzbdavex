@@ -364,9 +364,12 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (buffer.IsEmpty) return 0;
 
-        while (!cancellationToken.IsCancellationRequested)
+        while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             // if the stream is null, get the next stream.
             if (_stream == null)
             {
@@ -384,8 +387,6 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
             await _stream.DisposeAsync();
             _stream = null;
         }
-
-        return 0;
     }
 
     private void ThrowIfDisposed()
