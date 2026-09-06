@@ -699,6 +699,9 @@ public class MultiProviderNntpClient(
         var attemptedProviders = 0;
         var providerCheckIncomplete = false;
         var prepFallback = cancellationToken.GetContext<PrepFallbackContext>();
+        var playbackAcquisition = playbackSegmentId is not null && prepFallback is null &&
+            cancellationToken.GetContext<DownloadPriorityContext>()?.Priority == SemaphorePriority.High;
+        var deferredPlaybackProviders = new HashSet<MultiConnectionNntpClient>();
         var orderedProviders = statOperation
             ? SelectOrderedProvidersForStat(cancellationToken, out var reserved)
             : SelectOrderedProviders(cancellationToken, out reserved);
@@ -758,6 +761,15 @@ public class MultiProviderNntpClient(
             }
             if (provider.ProviderType == ProviderType.BackupOnly)
                 playbackBackupAttempted = true;
+            if (playbackAcquisition && !ReferenceEquals(provider, reserved))
+            {
+                lock (_selectLock)
+                {
+                    reserved?.ReleasePending();
+                    reserved = provider;
+                    reserved.ReservePending();
+                }
+            }
             var isLastProvider = i == orderedProviders.Count - 1;
             PrepFallbackContext.PrepFallbackLease? fallbackAdmission = null;
 
@@ -828,6 +840,8 @@ public class MultiProviderNntpClient(
             }
             else
                 attemptCts.CancelAfter(attemptTimeout);
+            if (playbackAcquisition && !deferredPlaybackProviders.Contains(provider))
+                SetPlaybackAcquisitionContext(attemptCts, provider, orderedProviders.Skip(i + 1));
             CancellationTokenRegistration hostFailureRegistration = default;
             if (phaseSplitFallback)
             {
@@ -1027,6 +1041,26 @@ public class MultiProviderNntpClient(
                     out attemptLifetimeTransferred);
                 if (attemptLifetimeTransferred) fallbackAdmission = null;
                 return result;
+            }
+            catch (MultiConnectionNntpClient.ConnectionAcquisitionTimeoutException e)
+                when (e.IsPlaybackReroute)
+            {
+                // No NNTP command was sent. Reconsider the untried peers using
+                // current ready capacity, without treating this as a missing
+                // article or poisoning the provider's breaker/health evidence.
+                lastException = ExceptionDispatchInfo.Capture(e);
+                var remaining = OrderPlaybackProviders(orderedProviders.Skip(i + 1));
+                if (deferredPlaybackProviders.Add(provider))
+                {
+                    // A ready peer can still lack this article. Revisit the
+                    // deferred primary once before spending backup capacity,
+                    // with rerouting disabled and the original budget intact.
+                    var backupIndex = remaining.FindIndex(peer => peer.ProviderType != ProviderType.Pooled);
+                    remaining.Insert(backupIndex < 0 ? remaining.Count : backupIndex, provider);
+                }
+                orderedProviders.RemoveRange(i + 1, orderedProviders.Count - i - 1);
+                orderedProviders.AddRange(remaining);
+                Log.Debug("Playback connection acquisition rerouted from {Provider} to a ready peer.", provider.Host);
             }
             catch (OperationCanceledException e) when (!cancellationToken.IsCancellationRequested)
             {
@@ -1303,6 +1337,14 @@ public class MultiProviderNntpClient(
 
             var healthy = enabled.Where(x => !x.IsTripped).ToList();
             var pool = healthy.Count > 0 ? healthy : enabled;
+
+            if (priority == SemaphorePriority.High)
+            {
+                var playbackOrdered = OrderPlaybackProviders(pool);
+                reserved = playbackOrdered.FirstOrDefault();
+                reserved?.ReservePending();
+                return playbackOrdered;
+            }
 
             if (priority != SemaphorePriority.High)
             {
@@ -1632,6 +1674,67 @@ public class MultiProviderNntpClient(
 
     private static int ReadinessRank(MultiConnectionNntpClient provider) =>
         provider.WarmConnections > 0 ? 0 : provider.LiveConnections > 0 ? 1 : 2;
+
+    private List<MultiConnectionNntpClient> OrderPlaybackProviders(
+        IEnumerable<MultiConnectionNntpClient> candidates) => candidates
+        // Preserve account roles: saturation of pooled accounts must not turn
+        // rescue-only or metered backups into primary playback providers.
+        .OrderBy(provider => provider.ProviderType)
+        .ThenBy(provider => PlaybackReadyCapacity(provider) > 0 ? 0 : provider.LiveConnections > 0 ? 1 : 2)
+        // When every peer is busy, spread demand against established sockets,
+        // not the maximum number that might eventually finish connecting.
+        .ThenBy(provider => PlaybackReadyCapacity(provider) > 0 ? 0 : PlaybackLoad(provider))
+        .ThenBy(provider => cascadeEnabled?.Invoke() == true ? provider.Priority : 0)
+        .ThenByDescending(GetRemainingBytes)
+        .ThenBy(EstimatedDeliveryScore)
+        .ToList();
+
+    private static int PlaybackReadyCapacity(MultiConnectionNntpClient provider)
+    {
+        var warmIdle = Math.Min(provider.IdleConnections,
+            Math.Max(0, provider.WarmConnections - provider.ActiveConnections));
+        return Math.Max(0, Math.Min(warmIdle, provider.AvailableConnections) - PlaybackPendingDemand(provider));
+    }
+
+    private static int PlaybackPendingDemand(MultiConnectionNntpClient provider) =>
+        // Acquisitions overlap selections, so do not add both. Selections may
+        // already own active sockets, but active sockets can also belong to
+        // unrelated health work: subtracting all active connections would let
+        // new reservations claim the same idle capacity. Be conservative until
+        // each selection exits, even if this spreads a request to a peer early.
+        Math.Max(provider.PendingAcquisitions, provider.PendingSelections);
+
+    private static double PlaybackLoad(MultiConnectionNntpClient provider) =>
+        (provider.ActiveConnections + (double)PlaybackPendingDemand(provider)) /
+        Math.Max(1, Math.Min(provider.LiveConnections, provider.EffectiveMaxConnections));
+
+    private void SetPlaybackAcquisitionContext(
+        ContextualCancellationTokenSource cts,
+        MultiConnectionNntpClient selected,
+        IEnumerable<MultiConnectionNntpClient> candidates)
+    {
+        if (selected.ProviderType != ProviderType.Pooled) return;
+        var peers = candidates.Where(provider => provider != selected &&
+            provider.ProviderType == ProviderType.Pooled && !provider.PrepOnly).ToArray();
+        if (peers.Length == 0) return;
+        cts.SetContext(new PlaybackAcquisitionContext(() =>
+        {
+            MultiConnectionNntpClient? peer;
+            lock (_selectLock)
+                peer = peers.FirstOrDefault(candidate =>
+                    !candidate.IsTripped && !IsOverLimit(candidate) && PlaybackReadyCapacity(candidate) > 0);
+            if (peer is null) return false;
+            var playback = PlaybackDiagnosticContext.Current;
+            Log.Debug(
+                "nntp-ready-peer session={Session} request={Request} fromId={FromId} from={From} " +
+                "peerId={PeerId} peer={Peer} live={Live} idle={Idle} " +
+                "pending={Pending} pendingSelections={PendingSelections}",
+                playback?.SessionId, playback?.RequestId, selected.Id, selected.Host,
+                peer.Id, peer.Host, peer.LiveConnections, peer.IdleConnections,
+                peer.PendingAcquisitions, peer.PendingSelections);
+            return true;
+        }));
+    }
 
     private double EstimatedDeliveryScore(MultiConnectionNntpClient provider)
     {
@@ -3311,6 +3414,7 @@ public class MultiProviderNntpClient(
             var nextIndex = 0;
             var rescueFrom = chunk.Count;
             var rotatePrimary = false;
+            var retryUnstartedChunk = false;
             var rotationReason = "none";
             var chunkTimer = Stopwatch.StartNew();
             var lastResponseAtMs = 0L;
@@ -3330,6 +3434,9 @@ public class MultiProviderNntpClient(
             if (playback is not null)
                 pipelineCts.SetContext(
                     new BodyReadInactivityContext(BodyProgressInactivityTimeout));
+            if (cancellationToken.GetContext<DownloadPriorityContext>()?.Priority == SemaphorePriority.High)
+                SetPlaybackAcquisitionContext(pipelineCts, primary,
+                    orderedProviders.Where(provider => !failedProviders.Contains(provider)));
             var pipelineToken = pipelineCts.Token;
             await using (var enumerator = primary
                              .DecodedBodiesPipelinedAsync(chunk, effectiveDepth, pipelineToken)
@@ -3348,6 +3455,17 @@ public class MultiProviderNntpClient(
                             break;
                         }
                         result = enumerator.Current;
+                    }
+                    catch (MultiConnectionNntpClient.ConnectionAcquisitionTimeoutException e)
+                        when (e.IsPlaybackReroute && nextIndex == 0)
+                    {
+                        // Acquisition was cancelled before any command. Retry
+                        // this same chunk on a ready peer without refetching data.
+                        rotatePrimary = true;
+                        retryUnstartedChunk = true;
+                        rotationReason = "ready-peer";
+                        rescueFrom = 0;
+                        break;
                     }
                     catch (Exception e) when (!e.IsCancellationException())
                     {
@@ -3449,6 +3567,7 @@ public class MultiProviderNntpClient(
                         chunk.Count - rescueFrom,
                         rotationReason);
                 primary = replacement;
+                if (retryUnstartedChunk && !ReferenceEquals(failedProvider, replacement)) continue;
             }
 
             for (var rescueIndex = rescueFrom; rescueIndex < chunk.Count; rescueIndex++)
@@ -3484,6 +3603,7 @@ public class MultiProviderNntpClient(
             var nextIndex = 0;
             var rescueFrom = chunk.Count;
             var rotatePrimary = false;
+            var retryUnstartedChunk = false;
             var rotationReason = "none";
             var chunkTimer = Stopwatch.StartNew();
             var playback = PlaybackDiagnosticContext.Current;
@@ -3497,9 +3617,21 @@ public class MultiProviderNntpClient(
                     $"pipeline-chunk:{chunk.Count}",
                     pipelined: true);
 
+            using var pipelineCts =
+                ContextualCancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            // Linking copies priority, but callers can also provide explicit
+            // command deadlines and BODY inactivity limits for this pipeline.
+            if (cancellationToken.GetContext<ProviderAttemptContext>() is { } attemptContext)
+                pipelineCts.SetContext(attemptContext);
+            if (cancellationToken.GetContext<BodyReadInactivityContext>() is { } bodyContext)
+                pipelineCts.SetContext(bodyContext);
+            if (cancellationToken.GetContext<DownloadPriorityContext>()?.Priority == SemaphorePriority.High)
+                SetPlaybackAcquisitionContext(pipelineCts, primary,
+                    orderedProviders.Where(provider => !failedProviders.Contains(provider)));
+            var pipelineToken = pipelineCts.Token;
             await using (var enumerator = primary
-                             .DecodedArticlesPipelinedAsync(chunk, effectiveDepth, cancellationToken)
-                             .GetAsyncEnumerator(cancellationToken))
+                             .DecodedArticlesPipelinedAsync(chunk, effectiveDepth, pipelineToken)
+                             .GetAsyncEnumerator(pipelineToken))
             {
                 while (nextIndex < chunk.Count)
                 {
@@ -3514,6 +3646,17 @@ public class MultiProviderNntpClient(
                             break;
                         }
                         result = enumerator.Current;
+                    }
+                    catch (MultiConnectionNntpClient.ConnectionAcquisitionTimeoutException e)
+                        when (e.IsPlaybackReroute && nextIndex == 0)
+                    {
+                        // Acquisition was cancelled before any command. Retry
+                        // this same chunk on a ready peer without refetching data.
+                        rotatePrimary = true;
+                        retryUnstartedChunk = true;
+                        rotationReason = "ready-peer";
+                        rescueFrom = 0;
+                        break;
                     }
                     catch (Exception e) when (!e.IsCancellationException())
                     {
@@ -3587,6 +3730,7 @@ public class MultiProviderNntpClient(
                         chunk.Count - rescueFrom,
                         rotationReason);
                 primary = replacement;
+                if (retryUnstartedChunk && !ReferenceEquals(failedProvider, replacement)) continue;
             }
 
             for (var rescueIndex = rescueFrom; rescueIndex < chunk.Count; rescueIndex++)

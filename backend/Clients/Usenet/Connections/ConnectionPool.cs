@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using NzbWebDAV.Clients.Usenet.Concurrency;
 using NzbWebDAV.Clients.Usenet.Contexts;
+using NzbWebDAV.Services;
 
 namespace NzbWebDAV.Clients.Usenet.Connections;
 
@@ -45,6 +47,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
     public int GetAvailableConnections(SemaphorePriority priority) =>
         _gate.GetAvailableCount(priority);
     public int PendingAcquisitions => Volatile.Read(ref _pendingAcquisitions);
+    internal int InFlightCreations => Volatile.Read(ref _inFlightCreations);
 
     public event EventHandler<ConnectionPoolStats.ConnectionPoolChangedEventArgs>? OnConnectionPoolChanged;
 
@@ -62,6 +65,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
     private readonly ConnectionLifetimeBudget? _connectionBudget;
     private readonly WarmValidationCoordinator? _warmValidationCoordinator;
     private readonly bool _useRecoveryCapacity;
+    private readonly Action<ConnectionPoolLifecycleEvent>? _onLifecycleEvent;
 
     /* --------------------------------- state --------------------------------------- */
 
@@ -80,6 +84,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
 
     private int _live; // number of connections currently alive
     private int _inFlightCreations;
+    private long _nextDiagnosticCreationId;
     private int _pendingAcquisitions;
     private int _effectiveMaxConnections;
     private int _disposed; // 0 == false, 1 == true
@@ -108,7 +113,8 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         ConnectionLifetimeBudget? connectionBudget = null,
         WarmValidationCoordinator? warmValidationCoordinator = null,
         bool useRecoveryCapacity = false,
-        int highPriorityReserve = 0)
+        int highPriorityReserve = 0,
+        Action<ConnectionPoolLifecycleEvent>? onLifecycleEvent = null)
     {
         if (maxConnections <= 0)
             throw new ArgumentOutOfRangeException(nameof(maxConnections));
@@ -142,6 +148,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         _connectionBudget = connectionBudget;
         _warmValidationCoordinator = warmValidationCoordinator;
         _useRecoveryCapacity = useRecoveryCapacity;
+        _onLifecycleEvent = onLifecycleEvent;
 
         _maxConnections = maxConnections;
         _effectiveMaxConnections = maxConnections;
@@ -178,7 +185,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
             if (permit is null) return connection;
             return new ConnectionLock<T>(connection.Connection,
                 _ => { try { connection.Dispose(); } finally { permit.Dispose(); } },
-                _ => { try { connection.Replace(); connection.Dispose(); } finally { permit.Dispose(); } });
+                (_, reason) => { try { connection.Replace(reason); connection.Dispose(); } finally { permit.Dispose(); } });
         }
         catch
         {
@@ -200,6 +207,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         WarmValidationCoordinator? validationCoordinator
     )
     {
+        var lifecycleContext = CaptureLifecycleContext();
         // Make caller cancellation also cancel the wait on the gate.
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken, _sweepCts.Token);
@@ -220,6 +228,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
             Task? replacementIdleTask = null;
             while (true)
             {
+                linked.Token.ThrowIfCancellationRequested();
                 // Try to reuse an existing idle connection.
                 while (!replaceDiscardedConnection && TryTakeIdle(oldestFirst, out var item))
                 {
@@ -233,7 +242,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
                     if (idleExpired && !preserveWarmFloor)
                     {
                         replacementIdleTask = GetNextConnectionReturnTask();
-                        DiscardConnection(item.Connection);
+                        DiscardConnection(item.Connection, "idle-expired", lifecycleContext);
                         replaceDiscardedConnection = true;
                         break;
                     }
@@ -251,16 +260,18 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
                                     .ConfigureAwait(false);
                             healthy = await _validator(item.Connection, linked.Token).ConfigureAwait(false);
                         }
-                        catch
+                        catch (Exception exception)
                         {
-                            DiscardConnection(item.Connection);
+                            DiscardConnection(item.Connection,
+                                exception is OperationCanceledException ? "validation-cancelled" : "validation-failed",
+                                lifecycleContext);
                             throw;
                         }
 
                         if (!healthy)
                         {
                             replacementIdleTask = GetNextConnectionReturnTask();
-                            DiscardConnection(item.Connection);
+                            DiscardConnection(item.Connection, "validation-failed", lifecycleContext);
                             replaceDiscardedConnection = true;
                             break;
                         }
@@ -311,13 +322,16 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
 
                 // Need a fresh connection.
                 var creationReservationHeld = true;
+                var creationGateTransferred = false;
                 try
                 {
                     try
                     {
                         var speculative = await CreateUnlessIdleReturnsAsync(
                             linked.Token,
+                            priority,
                             replaceDiscardedConnection ? replacementIdleTask : null).ConfigureAwait(false);
+                        creationGateTransferred = speculative.ReservationTransferred;
                         if (!speculative.Created)
                         {
                             if (!speculative.ReservationTransferred)
@@ -334,7 +348,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
                     }
                     finally
                     {
-                        _creationGate.Release();
+                        if (!creationGateTransferred) _creationGate.Release();
                     }
                 }
                 catch (Exception e)
@@ -352,6 +366,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
             {
                 DisposeConnection(conn);
                 Interlocked.Decrement(ref _live);
+                ReportLifecycle("removed", "pool-disposed", conn, lifecycleContext);
                 ThrowDisposed();
             }
 
@@ -361,7 +376,9 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
             return BuildLock(conn);
 
             ConnectionLock<T> BuildLock(T c, long? preservedLastUsedMillis = null)
-                => new(c, returned => Return(returned, preservedLastUsedMillis), Destroy);
+                => new(c,
+                    returned => Return(returned, preservedLastUsedMillis, lifecycleContext),
+                    (discarded, reason) => Destroy(discarded, reason, lifecycleContext));
 
             static void ThrowDisposed()
                 => throw new ObjectDisposedException(nameof(ConnectionPool<T>));
@@ -394,7 +411,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         }
     }
 
-    private void Return(T connection, long? preservedLastUsedMillis = null)
+    private void Return(T connection, long? preservedLastUsedMillis, LifecycleContext lifecycleContext)
     {
         var destroy = false;
         TaskCompletionSource? idleAvailableSignal = null;
@@ -419,7 +436,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
 
         if (destroy)
         {
-            Destroy(connection);
+            Destroy(connection, "pool-disposed", lifecycleContext);
             return;
         }
 
@@ -428,14 +445,53 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         TriggerConnectionPoolChangedEvent();
     }
 
-    private void Destroy(T connection)
+    private void Destroy(T connection, string reason, LifecycleContext lifecycleContext)
     {
         // When a lock requests replacement, we dispose the connection instead of reusing.
         DisposeConnection(connection);
         Interlocked.Decrement(ref _live);
         ReleaseGateIfOpen();
 
+        ReportLifecycle("removed", reason, connection, lifecycleContext);
         TriggerConnectionPoolChangedEvent();
+    }
+
+    private readonly record struct LifecycleContext(Guid? SessionId, Guid? RequestId);
+
+    private LifecycleContext CaptureLifecycleContext()
+    {
+        if (_onLifecycleEvent is null) return default;
+        var playback = PlaybackDiagnosticContext.Current;
+        return new LifecycleContext(playback?.SessionId, playback?.RequestId);
+    }
+
+    private void ReportLifecycle(
+        string eventName,
+        string reason,
+        T? connection,
+        LifecycleContext context,
+        double? elapsedMs = null,
+        string? errorType = null,
+        long? creationId = null)
+    {
+        if (_onLifecycleEvent is null) return;
+        try
+        {
+            ConnectionPoolLifecycleEvent lifecycleEvent;
+            lock (_idleLock)
+            {
+                var idle = _idleConnections.Count;
+                lifecycleEvent = new ConnectionPoolLifecycleEvent(
+                    eventName, reason, _live, idle, Math.Max(0, _live - idle),
+                    _pendingAcquisitions, _inFlightCreations, _effectiveMaxConnections,
+                    elapsedMs, context.SessionId, context.RequestId,
+                    connection is null ? null : RuntimeHelpers.GetHashCode(connection), errorType, creationId);
+            }
+            // Never run external observers while holding the pool lock, and never
+            // let diagnostics change socket ownership or cancellation behavior.
+            _onLifecycleEvent(lifecycleEvent);
+        }
+        catch { /* Diagnostics are best effort. */ }
     }
 
     private void TriggerConnectionPoolChangedEvent()
@@ -587,16 +643,64 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
             _inFlightCreations--;
     }
 
-    private async ValueTask<T> CreateConnectionAsync(CancellationToken cancellationToken)
+    private async ValueTask<T> CreateConnectionAsync(
+        CancellationToken cancellationToken,
+        SemaphorePriority priority,
+        ForegroundCreationAttempt attempt)
     {
         if (_connectionBudget is null)
-            return await _factory(cancellationToken).ConfigureAwait(false);
+        {
+            attempt.Start(cancellationToken);
+            return await InvokeFactoryAsync(cancellationToken, "foreground").ConfigureAwait(false);
+        }
 
         using var reservation = await _connectionBudget
-            .ReserveCreationAsync(_useRecoveryCapacity, cancellationToken).ConfigureAwait(false);
-        var connection = await _factory(cancellationToken).ConfigureAwait(false);
+            .ReserveCreationAsync(_useRecoveryCapacity, priority, cancellationToken).ConfigureAwait(false);
+        // An idle socket may have satisfied this request while it waited for
+        // global admission. Do not begin an obsolete handshake after admission.
+        attempt.Start(cancellationToken);
+        var connection = await InvokeFactoryAsync(cancellationToken, "foreground").ConfigureAwait(false);
         reservation.Commit();
         return connection;
+    }
+
+    private sealed class ForegroundCreationAttempt
+    {
+        private int _state; // 0 queued, 1 factory committed, 2 queued work cancelled
+
+        public bool TryCancelQueued() => Interlocked.CompareExchange(ref _state, 2, 0) == 0;
+
+        public void Start(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
+                throw new OperationCanceledException(cancellationToken);
+        }
+    }
+
+    private async ValueTask<T> InvokeFactoryAsync(CancellationToken cancellationToken, string reason)
+    {
+        if (_onLifecycleEvent is null)
+            return await _factory(cancellationToken).ConfigureAwait(false);
+
+        var context = CaptureLifecycleContext();
+        var creationId = Interlocked.Increment(ref _nextDiagnosticCreationId);
+        ReportLifecycle("creation-started", reason, default, context, creationId: creationId);
+        var startedAt = Stopwatch.GetTimestamp();
+        try
+        {
+            var connection = await _factory(cancellationToken).ConfigureAwait(false);
+            ReportLifecycle("creation-completed", reason, connection, context,
+                Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds, creationId: creationId);
+            return connection;
+        }
+        catch (Exception exception)
+        {
+            ReportLifecycle(exception is OperationCanceledException ? "creation-cancelled" : "creation-failed",
+                reason, default, context, Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds,
+                exception.GetType().Name, creationId);
+            throw;
+        }
     }
 
     private async ValueTask<(bool Created, T Connection)> TryCreatePrewarmedConnectionAsync(
@@ -604,7 +708,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         bool demandPrewarm)
     {
         if (_connectionBudget is null)
-            return (true, await _factory(cancellationToken).ConfigureAwait(false));
+            return (true, await InvokeFactoryAsync(cancellationToken, "prewarm").ConfigureAwait(false));
 
         ConnectionLifetimeBudget.CreationReservation reservation;
         while (!_connectionBudget.TryReserveCreation(
@@ -624,7 +728,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
 
         using (reservation)
         {
-            var connection = await _factory(cancellationToken).ConfigureAwait(false);
+            var connection = await InvokeFactoryAsync(cancellationToken, "prewarm").ConfigureAwait(false);
             reservation.Commit();
             return (true, connection);
         }
@@ -633,8 +737,10 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
     private async Task<(bool Created, T Connection, bool ReservationTransferred)>
         CreateUnlessIdleReturnsAsync(
             CancellationToken cancellationToken,
+            SemaphorePriority priority,
             Task? replacementIdleTask)
     {
+        var lifecycleContext = CaptureLifecycleContext();
         // The creation is governed by the pool's lifetime rather than only this
         // caller so an in-flight handshake can be detached below and finish as
         // published idle capacity. The caller still cancels it while attached.
@@ -646,7 +752,8 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         try
         {
-            var creationTask = CreateConnectionAsync(creationGovernor.Token).AsTask();
+            var attempt = new ForegroundCreationAttempt();
+            var creationTask = CreateConnectionAsync(creationGovernor.Token, priority, attempt).AsTask();
             var idleTask = replacementIdleTask is null
                 ? WaitForIdleAsync(idleCts.Token)
                 : replacementIdleTask.WaitAsync(idleCts.Token);
@@ -666,7 +773,21 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
                 return (true, await creationTask.ConfigureAwait(false), false);
             }
 
-            await idleTask.ConfigureAwait(false);
+            try
+            {
+                await idleTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // A factory can complete just after cancellation or ignore its
+                // token briefly. Keep its reservation until an observer disposes
+                // any late socket, without making the cancelled caller wait.
+                callerRegistration.Dispose();
+                governorTransferred = true;
+                BeginChildOperation();
+                _ = CompleteCancelledCreationAsync(creationTask, creationGovernor, lifecycleContext);
+                return (false, default!, true);
+            }
             // A reusable socket is the shortest path forward for this caller, but
             // the handshake already in flight is still useful capacity. Cancelling
             // it here pinned the pool at whatever size it had when a demand burst
@@ -681,10 +802,21 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
             if (!creationTask.IsCompleted)
             {
                 callerRegistration.Dispose();
+                if (attempt.TryCancelQueued())
+                {
+                    // No handshake exists to preserve. Withdraw this waiter from
+                    // the shared queue rather than making newer playback wait
+                    // behind work already satisfied by the returned socket.
+                    creationGovernor.Cancel();
+                    try { await creationTask.ConfigureAwait(false); }
+                    catch (OperationCanceledException) { }
+                    ReportLifecycle("creation-queue-cancelled", "idle-return", default, lifecycleContext);
+                    return (false, default!, false);
+                }
                 creationGovernor.CancelAfter(DetachedCreationCompletionLimit);
                 governorTransferred = true;
                 BeginChildOperation();
-                _ = CompleteDetachedCreationAsync(creationTask, creationGovernor);
+                _ = CompleteDetachedCreationAsync(creationTask, creationGovernor, lifecycleContext);
                 return (false, default!, true);
             }
 
@@ -714,7 +846,8 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
 
     private async Task CompleteDetachedCreationAsync(
         Task<T> creationTask,
-        CancellationTokenSource creationGovernor)
+        CancellationTokenSource creationGovernor,
+        LifecycleContext lifecycleContext)
     {
         try
         {
@@ -733,6 +866,8 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
             {
                 DisposeConnection(connection);
                 ReleaseConnectionCreationReservation();
+                ReportLifecycle("removed", Volatile.Read(ref _disposed) == 1
+                    ? "pool-disposed" : "late-creation-unused", connection, lifecycleContext);
             }
         }
         catch (Exception e)
@@ -747,6 +882,31 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         finally
         {
             creationGovernor.Dispose();
+            _creationGate.Release();
+            EndOperation();
+        }
+    }
+
+    private async Task CompleteCancelledCreationAsync(
+        Task<T> creationTask, CancellationTokenSource creationGovernor,
+        LifecycleContext lifecycleContext)
+    {
+        T? discardedConnection = default;
+        var discarded = false;
+        try
+        {
+            discardedConnection = await creationTask.ConfigureAwait(false);
+            DisposeConnection(discardedConnection);
+            discarded = true;
+        }
+        catch { /* Cancellation/factory failures are observed by this owner. */ }
+        finally
+        {
+            ReleaseConnectionCreationReservation();
+            if (discarded)
+                ReportLifecycle("removed", "late-creation-cancelled", discardedConnection, lifecycleContext);
+            creationGovernor.Dispose();
+            _creationGate.Release();
             EndOperation();
         }
     }
@@ -922,10 +1082,11 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
             waiter.TrySetCanceled(_sweepCts.Token);
     }
 
-    private void DiscardConnection(T connection)
+    private void DiscardConnection(T connection, string reason, LifecycleContext lifecycleContext = default)
     {
         DisposeConnection(connection);
         Interlocked.Decrement(ref _live);
+        ReportLifecycle("removed", reason, connection, lifecycleContext);
         TriggerConnectionPoolChangedEvent();
     }
 
@@ -1018,7 +1179,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         }
 
         foreach (var connection in idle)
-            DiscardConnection(connection);
+            DiscardConnection(connection, "idle-trim");
 
         return idle.Count;
     }
@@ -1270,11 +1431,12 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
                             .ConfigureAwait(false);
                     await primer(connection.Connection, cancellationToken).ConfigureAwait(false);
                 }
-                catch
+                catch (Exception exception)
                 {
                     // A cancelled or failed pipeline may leave unread replies on
                     // the command stream. Never return that socket to the pool.
-                    connection.Replace();
+                    connection.Replace(exception is OperationCanceledException
+                        ? "primer-cancelled" : "primer-failed");
                     throw;
                 }
             }
@@ -1315,6 +1477,8 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
             if (!TryPublishPrewarmedConnection(speculative.Connection))
             {
                 DisposeConnection(speculative.Connection);
+                ReportLifecycle("removed", Volatile.Read(ref _disposed) == 1
+                    ? "pool-disposed" : "late-creation-unused", speculative.Connection, CaptureLifecycleContext());
                 return false;
             }
 
@@ -1589,6 +1753,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         {
             DisposeConnection(connection);
             Interlocked.Decrement(ref _live);
+            ReportLifecycle("removed", "idle-expired", connection, default);
             isAnyConnectionFreed = true;
         }
 
@@ -1656,6 +1821,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         {
             DisposeConnection(connection);
             Interlocked.Decrement(ref _live);
+            ReportLifecycle("removed", "pool-disposed", connection, default);
         }
 
         _sweepCts.Dispose();

@@ -576,12 +576,7 @@ public class QueueItemProcessor(
             .GetAllAsync(ct);
 
         if (shouldCheckHealth && healthCheckTask is null)
-            articlesToCheck = fileInfos
-                .Where(x => x.IsRar || FilenameUtil.IsImportantFileType(x.FileName))
-                .Where(x => !BlocklistedFilePostProcessor.MatchesAnyPattern(
-                    x.FileName, configManager.GetBlocklistedFiles()))
-                .SelectMany(x => x.NzbFile.GetSegmentIds())
-                .ToList();
+            articlesToCheck = GetRequiredHealthSegmentIds(fileInfos, configManager.GetBlocklistedFiles());
 
         // File processors and full health checks share provider pools. Wait for
         // all processor preparation to finish before starting the STAT workload;
@@ -638,6 +633,8 @@ public class QueueItemProcessor(
         stepTimer.Restart();
 
         if (deferHealthCheck) StartHealthCheck("none");
+        using var cachedRarWarmup = CachedRarHeaderWarmup.TryStart(
+            lazyRarResult, healthCheckTask, ct, queueItem.Id);
         // Preparation provider failures go straight to Watchdog. Only failures
         // observed from the subsequent health phase retain the bounded queue
         // retry policy.
@@ -647,7 +644,9 @@ public class QueueItemProcessor(
         {
             try
             {
-                await healthCheckTask.ConfigureAwait(false);
+                var completeParts = await CachedRarHeaderWarmup.CompleteAfterHealthAsync(
+                    healthCheckTask, cachedRarWarmup, ct).ConfigureAwait(false);
+                if (lazyRarResult is not null) lazyRarResult.CompleteFileParts = completeParts;
                 checkedFullHealth = true;
                 _fullHealthVerified = true;
             }
@@ -928,6 +927,14 @@ public class QueueItemProcessor(
             Log.Debug(e, "Primary health connection prewarm failed for {JobName}.", queueItem.JobName);
         }
     }
+
+    internal static List<string> GetRequiredHealthSegmentIds(
+        IEnumerable<GetFileInfosStep.FileInfo> fileInfos,
+        HashSet<string> blocklistedFiles) => fileInfos
+        .Where(x => x.IsRar || FilenameUtil.IsImportantFileType(x.FileName))
+        .Where(x => !BlocklistedFilePostProcessor.MatchesAnyPattern(x.FileName, blocklistedFiles))
+        .SelectMany(x => x.NzbFile.GetSegmentIds())
+        .ToList();
 
     internal static IReadOnlyList<string> SelectHealthPrimeSegmentIds(
         IReadOnlyList<NzbFile> files,

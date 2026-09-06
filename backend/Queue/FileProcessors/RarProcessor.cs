@@ -50,7 +50,7 @@ public class RarProcessor(
                         x.GetDataStartPosition(),
                         x.GetAdditionalDataSize()
                     ),
-                    AesParams = x.GetAesParams(password),
+                    AesParams = x.GetAesParams(password, ct),
                     FileUncompressedSize = x.GetUncompressedSize(),
                     ReleaseDate = fileInfo.ReleaseDate,
                 }).ToArray(),

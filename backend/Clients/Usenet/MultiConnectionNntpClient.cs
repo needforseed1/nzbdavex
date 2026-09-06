@@ -320,6 +320,9 @@ public class MultiConnectionNntpClient(
                 {
                     connectionLock = await AcquireProviderConnectionAsync(
                         priority, attempt, ct).ConfigureAwait(false);
+                    // Cancellation before dispatch leaves a synchronized, unused
+                    // socket. Return it through the acquisition failure path.
+                    ct.ThrowIfCancellationRequested();
                     attempt?.ArmCommandTimeout?.Invoke();
                 }
                 catch (Exception e) when (e.IsCancellationException())
@@ -333,9 +336,11 @@ public class MultiConnectionNntpClient(
                     if (e is not ConnectionAcquisitionTimeoutException &&
                         !e.TryGetCausingException(out UsenetConnectionLimitException _))
                         circuitBreaker.RecordFailure(halfOpenProbe);
-                    LogException(() => connectionLock?.Replace());
+                    LogException(() => connectionLock?.Replace("acquisition-failed"));
                     LogException(() => connectionLock?.Dispose());
-                    Log.Debug(e, "Error getting connection-lock. Failing over to another provider.");
+                    // Ready-peer reroutes have their own structured acquisition log.
+                    if (e is not ConnectionAcquisitionTimeoutException { IsPlaybackReroute: true })
+                        Log.Debug(e, "Error getting connection-lock. Failing over to another provider.");
                     LogException(() => onConnectionReadyAgain?.Invoke(ArticleBodyResult.NotRetrieved));
                     throw;
                 }
@@ -357,7 +362,7 @@ public class MultiConnectionNntpClient(
                 }
                 catch (Exception e) when (e.IsCancellationException())
                 {
-                    LogException(() => connectionLock?.Replace());
+                    LogException(() => connectionLock?.Replace($"{name.ToLowerInvariant()}-cancelled"));
                     LogException(() => connectionLock?.Dispose());
                     LogException(() => onConnectionReadyAgain?.Invoke(ArticleBodyResult.NotRetrieved));
                     throw;
@@ -381,14 +386,14 @@ public class MultiConnectionNntpClient(
                     // provider. Replace the socket (the read may have left partial bytes
                     // on the wire) and propagate so the outer provider loop moves on.
                     circuitBreaker.RecordFailure(halfOpenProbe);
-                    LogException(() => connectionLock?.Replace());
+                    LogException(() => connectionLock?.Replace($"{name.ToLowerInvariant()}-timeout"));
                     LogException(() => connectionLock?.Dispose());
                     LogException(() => onConnectionReadyAgain?.Invoke(ArticleBodyResult.NotRetrieved));
                     throw;
                 }
                 catch (Exception e)
                 {
-                    LogException(() => connectionLock?.Replace());
+                    LogException(() => connectionLock?.Replace($"{name.ToLowerInvariant()}-failed"));
                     LogException(() => connectionLock?.Dispose());
                     if (retryCount > 0)
                     {
@@ -444,7 +449,8 @@ public class MultiConnectionNntpClient(
                 void HandleConnectionReadyAgain(ArticleBodyResult articleBodyResult)
                 {
                     if (articleBodyResult == ArticleBodyResult.NotRetrieved)
-                        LogException(() => connectionLock?.Replace());
+                        LogException(() => connectionLock?.Replace(
+                            ct.IsCancellationRequested ? "body-cancelled" : "body-incomplete"));
 
                     LogException(() => connectionLock?.Dispose());
                     // The command already returned a usable response, so release the
@@ -574,7 +580,7 @@ public class MultiConnectionNntpClient(
                         // responses is already a straggler. Rotate it before the
                         // absolute command deadline so only its unresolved
                         // articles wait for fallback.
-                        connectionLock.Replace();
+                        connectionLock.Replace("pipeline-response-timeout");
                         throw new PipelinedResponseStalledException(
                             $"Provider {Host} did not return the next pipelined response within " +
                             $"{attempt!.ResponseInactivityTimeout!.Value.TotalSeconds:0.###} seconds; " +
@@ -590,7 +596,7 @@ public class MultiConnectionNntpClient(
                         // breaker-neutral, matching the previous provider-timeout
                         // semantics: synchronized slow spells must not trip every
                         // provider at once while recovery is still possible.
-                        connectionLock.Replace();
+                        connectionLock.Replace("pipeline-command-timeout");
                         throw new TimeoutException(
                             $"Provider {Host} did not complete the pipelined batch within " +
                             $"{attempt!.CommandTimeout.TotalSeconds:0.#} seconds after acquiring a connection; " +
@@ -604,7 +610,7 @@ public class MultiConnectionNntpClient(
                         // STAT batch. Rotate only the socket. The provider keeps
                         // serving its other lanes, and callers retry from the
                         // outer received count rather than replaying the prefix.
-                        connectionLock.Replace();
+                        connectionLock.Replace("pipeline-response-stalled");
                         throw new PipelinedResponseStalledException(
                             $"Provider {Host} did not return the next pipelined response; " +
                             $"{e.Message} " +
@@ -618,13 +624,13 @@ public class MultiConnectionNntpClient(
                         // wedged socket so the caller can retry the unresolved
                         // segment, but keep this breaker-neutral: a single stale
                         // connection is not evidence that the provider is down.
-                        connectionLock.Replace();
+                        connectionLock.Replace("pipeline-body-inactivity");
                         throw;
                     }
                     catch (Exception e) when (!e.IsCancellationException())
                     {
                         circuitBreaker.RecordFailure(halfOpenProbe);
-                        connectionLock.Replace();
+                        connectionLock.Replace("pipeline-failed");
                         throw;
                     }
 
@@ -633,7 +639,8 @@ public class MultiConnectionNntpClient(
             }
             finally
             {
-                if (!completed) connectionLock.Replace();
+                if (!completed) connectionLock.Replace(cancellationToken.IsCancellationRequested
+                    ? "pipeline-cancelled" : "pipeline-incomplete");
                 connectionLock.Dispose();
             }
 
@@ -660,9 +667,22 @@ public class MultiConnectionNntpClient(
     {
         var timer = Stopwatch.StartNew();
         var outcome = "interrupted";
+        var diagnostics = PlaybackDiagnosticContext.Current;
+        var traceAcquisition = priority == SemaphorePriority.High &&
+            Log.IsEnabled(Serilog.Events.LogEventLevel.Debug);
+        var startLive = connectionPool.LiveConnections;
+        var startIdle = connectionPool.IdleConnections;
+        var startPending = connectionPool.PendingAcquisitions;
+        var startCreating = connectionPool.InFlightCreations;
+        var peerChecks = 0;
+        var peerReadyAtMs = -1L;
+        var maxPeerCheckMs = 0L;
         try
         {
-            if (attempt is null)
+            var playback = priority == SemaphorePriority.High
+                ? cancellationToken.GetContext<PlaybackAcquisitionContext>()
+                : null;
+            if (attempt is null && playback is null)
             {
                 var connection = await connectionPool
                     .GetConnectionLockAsync(priority, cancellationToken)
@@ -673,32 +693,94 @@ public class MultiConnectionNntpClient(
 
             using var acquisitionCts =
                 CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            acquisitionCts.CancelAfter(attempt.AcquisitionTimeout);
+            if (attempt is not null) acquisitionCts.CancelAfter(attempt.AcquisitionTimeout);
+            var rerouted = false;
+            var acquisition = connectionPool.GetConnectionLockAsync(priority, acquisitionCts.Token);
             try
             {
-                var connection = await connectionPool
-                    .GetConnectionLockAsync(priority, acquisitionCts.Token)
-                    .ConfigureAwait(false);
+                if (playback is not null)
+                {
+                    while (!acquisition.IsCompleted)
+                    {
+                        var remainingGrace = playback.Grace - timer.Elapsed;
+                        var delay = remainingGrace > TimeSpan.Zero ? remainingGrace : playback.Poll;
+                        if (delay <= TimeSpan.Zero) delay = TimeSpan.FromMilliseconds(1);
+                        await Task.WhenAny(acquisition, Task.Delay(delay, acquisitionCts.Token))
+                            .ConfigureAwait(false);
+                        if (acquisition.IsCompleted) break;
+                        acquisitionCts.Token.ThrowIfCancellationRequested();
+                        if (timer.Elapsed < playback.Grace) continue;
+                        var checkStartedAt = timer.ElapsedMilliseconds;
+                        peerChecks++;
+                        var peerReady = playback.HasReadyAlternative();
+                        maxPeerCheckMs = Math.Max(maxPeerCheckMs,
+                            timer.ElapsedMilliseconds - checkStartedAt);
+                        if (peerReady)
+                        {
+                            // Cancel only acquisition, then observe its actual result.
+                            // A socket that wins this race is still returned for use.
+                            rerouted = true;
+                            peerReadyAtMs = timer.ElapsedMilliseconds;
+                            acquisitionCts.Cancel();
+                            break;
+                        }
+                    }
+                }
+                var connection = await acquisition.ConfigureAwait(false);
                 outcome = "acquired";
                 return connection;
             }
             catch (OperationCanceledException e) when (
                 acquisitionCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
-                outcome = "timeout";
+                await ObserveAbandonedAcquisitionAsync().ConfigureAwait(false);
+                outcome = rerouted ? "reroute" : "timeout";
                 throw new ConnectionAcquisitionTimeoutException(
-                    $"Provider {Host} had no usable connection within " +
-                    $"{attempt.AcquisitionTimeout.TotalSeconds:0.#} seconds; " +
+                    (rerouted
+                        ? $"Provider {Host} acquisition yielded to another ready playback provider; "
+                        : $"Provider {Host} had no usable connection within {attempt!.AcquisitionTimeout.TotalSeconds:0.#} seconds; ") +
                     $"poolLive={connectionPool.LiveConnections}, " +
                     $"poolActive={connectionPool.ActiveConnections}, " +
                     $"poolIdle={connectionPool.IdleConnections}, " +
-                    $"poolPending={connectionPool.PendingAcquisitions}.", e);
+                    $"poolPending={connectionPool.PendingAcquisitions}.", e,
+                    isPlaybackReroute: rerouted);
+            }
+            catch
+            {
+                await ObserveAbandonedAcquisitionAsync().ConfigureAwait(false);
+                throw;
+            }
+
+            async Task ObserveAbandonedAcquisitionAsync()
+            {
+                // This also covers cancellation or an unexpected callback failure
+                // racing with a successful acquisition, so no lease is abandoned.
+                acquisitionCts.Cancel();
+                try { (await acquisition.ConfigureAwait(false)).Dispose(); }
+                catch { /* The acquisition fault is observed; retain the outer cause. */ }
             }
         }
         finally
         {
             timer.Stop();
-            PlaybackDiagnosticContext.Current?.RecordProviderPoolWait(
+            if (traceAcquisition && (timer.ElapsedMilliseconds >= 100 || peerReadyAtMs >= 0))
+                Log.Debug(
+                    "nntp-acquisition providerId={ProviderId} provider={Provider} session={Session} request={Request} " +
+                    "outcome={Outcome} callerCancelled={CallerCancelled} waitMs={WaitMs} " +
+                    "peerChecks={PeerChecks} peerReadyAtMs={PeerReadyAtMs} afterPeerReadyMs={AfterPeerReadyMs} " +
+                    "maxPeerCheckMs={MaxPeerCheckMs} startLive={StartLive} startIdle={StartIdle} " +
+                    "startPending={StartPending} startCreating={StartCreating} " +
+                    "live={Live} active={Active} idle={Idle} pending={Pending} creating={Creating} " +
+                    "pendingSelections={PendingSelections} effectiveMax={EffectiveMax}",
+                    Id, Host, diagnostics?.SessionId, diagnostics?.RequestId,
+                    outcome, cancellationToken.IsCancellationRequested, timer.ElapsedMilliseconds,
+                    peerChecks, peerReadyAtMs,
+                    peerReadyAtMs < 0 ? -1 : timer.ElapsedMilliseconds - peerReadyAtMs,
+                    maxPeerCheckMs, startLive, startIdle, startPending, startCreating,
+                    connectionPool.LiveConnections, connectionPool.ActiveConnections,
+                    connectionPool.IdleConnections, connectionPool.PendingAcquisitions,
+                    connectionPool.InFlightCreations, PendingSelections, connectionPool.EffectiveMaxConnections);
+            diagnostics?.RecordProviderPoolWait(
                 Host,
                 timer.ElapsedMilliseconds,
                 outcome,
@@ -711,7 +793,11 @@ public class MultiConnectionNntpClient(
 
     internal sealed class ConnectionAcquisitionTimeoutException(
         string message,
-        Exception innerException) : TimeoutException(message, innerException);
+        Exception innerException,
+        bool isPlaybackReroute = false) : TimeoutException(message, innerException)
+    {
+        internal bool IsPlaybackReroute { get; } = isPlaybackReroute;
+    }
 
     private static SemaphorePriority GetDownloadPriority(CancellationToken ct)
     {

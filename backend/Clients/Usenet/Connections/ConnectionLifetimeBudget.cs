@@ -1,3 +1,5 @@
+using NzbWebDAV.Clients.Usenet.Concurrency;
+
 namespace NzbWebDAV.Clients.Usenet.Connections;
 
 /// <summary>
@@ -9,9 +11,12 @@ public sealed class ConnectionLifetimeBudget
 {
     private readonly SemaphoreSlim _connectionSlots;
     private readonly SemaphoreSlim _standardConnectionSlots;
-    private readonly SemaphoreSlim _creationSlots;
-    private readonly SemaphoreSlim _foregroundCreationSlots;
-    private readonly SemaphoreSlim _speculativeCreationSlots;
+    private readonly object _handshakeLock = new();
+    private readonly LinkedList<TaskCompletionSource> _highHandshakeWaiters = [];
+    private readonly LinkedList<TaskCompletionSource> _lowHandshakeWaiters = [];
+    private int _activeCreations;
+    private int _activeForegroundCreations;
+    private int _activeSpeculativeCreations;
     private readonly int _maxConnections;
     private readonly int _maxConcurrentCreations;
     private readonly int _maxConcurrentForegroundCreations;
@@ -35,20 +40,20 @@ public sealed class ConnectionLifetimeBudget
             : maxConcurrentCreations - _maxConcurrentSpeculativeCreations;
         _connectionSlots = new SemaphoreSlim(maxConnections, maxConnections);
         _standardConnectionSlots = new SemaphoreSlim(maxConnections, maxConnections);
-        _creationSlots = new SemaphoreSlim(maxConcurrentCreations, maxConcurrentCreations);
-        _foregroundCreationSlots = new SemaphoreSlim(
-            _maxConcurrentForegroundCreations,
-            _maxConcurrentForegroundCreations);
-        _speculativeCreationSlots = new SemaphoreSlim(
-            _maxConcurrentSpeculativeCreations,
-            _maxConcurrentSpeculativeCreations);
     }
 
     internal int ReservedConnections => _maxConnections - _connectionSlots.CurrentCount;
-    internal int ActiveCreations => _maxConcurrentCreations - _creationSlots.CurrentCount;
-    internal int ActiveSpeculativeCreations =>
-        _maxConcurrentSpeculativeCreations - _speculativeCreationSlots.CurrentCount;
+    internal int ActiveCreations => Volatile.Read(ref _activeCreations);
+    internal int ActiveSpeculativeCreations => Volatile.Read(ref _activeSpeculativeCreations);
     internal int ForegroundWaiters => Volatile.Read(ref _foregroundWaiters);
+    internal int PlaybackCreationWaiters
+    {
+        get { lock (_handshakeLock) return _highHandshakeWaiters.Count; }
+    }
+    internal int BackgroundCreationWaiters
+    {
+        get { lock (_handshakeLock) return _lowHandshakeWaiters.Count; }
+    }
     internal int AvailableStandardCapacity => _standardConnectionSlots.CurrentCount;
 
     internal async ValueTask<CreationReservation> ReserveCreationAsync(CancellationToken cancellationToken)
@@ -56,6 +61,13 @@ public sealed class ConnectionLifetimeBudget
 
     internal async ValueTask<CreationReservation> ReserveCreationAsync(
         bool useRecoveryCapacity,
+        CancellationToken cancellationToken)
+        => await ReserveCreationAsync(useRecoveryCapacity, SemaphorePriority.Low, cancellationToken)
+            .ConfigureAwait(false);
+
+    internal async ValueTask<CreationReservation> ReserveCreationAsync(
+        bool useRecoveryCapacity,
+        SemaphorePriority priority,
         CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref _foregroundWaiters);
@@ -65,44 +77,107 @@ public sealed class ConnectionLifetimeBudget
             // one of the longer-lived socket reservations. With the opposite
             // ordering, a saturated handshake gate could let queued attempts claim
             // every remaining socket slot without starting a single connection.
-            await _foregroundCreationSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await AcquireForegroundHandshakeAsync(priority, cancellationToken).ConfigureAwait(false);
             try
             {
-                await _creationSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
+                if (!useRecoveryCapacity)
+                    await _standardConnectionSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
                 try
                 {
-                    if (!useRecoveryCapacity)
-                        await _standardConnectionSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    try
-                    {
-                        await _connectionSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
-                        return new CreationReservation(
-                            this,
-                            !useRecoveryCapacity,
-                            speculative: false,
-                            foregroundLimited: true);
-                    }
-                    catch
-                    {
-                        if (!useRecoveryCapacity) _standardConnectionSlots.Release();
-                        throw;
-                    }
+                    await _connectionSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    return new CreationReservation(this, !useRecoveryCapacity, speculative: false);
                 }
                 catch
                 {
-                    _creationSlots.Release();
+                    if (!useRecoveryCapacity) _standardConnectionSlots.Release();
                     throw;
                 }
             }
             catch
             {
-                _foregroundCreationSlots.Release();
+                ReleaseHandshake(speculative: false);
                 throw;
             }
         }
         finally
         {
             Interlocked.Decrement(ref _foregroundWaiters);
+        }
+    }
+
+    private async Task AcquireForegroundHandshakeAsync(
+        SemaphorePriority priority, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        LinkedListNode<TaskCompletionSource> waiter;
+        lock (_handshakeLock)
+        {
+            // Admit both handshake quotas together. With sequential gates, low
+            // priority work can own the foreground quota while still waiting for
+            // the global quota, preventing playback from taking the next slot.
+            if (_activeCreations < _maxConcurrentCreations &&
+                _activeForegroundCreations < _maxConcurrentForegroundCreations)
+            {
+                _activeCreations++;
+                _activeForegroundCreations++;
+                return;
+            }
+
+            var queue = priority == SemaphorePriority.High
+                ? _highHandshakeWaiters : _lowHandshakeWaiters;
+            waiter = queue.AddLast(new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously));
+        }
+
+        using var registration = cancellationToken.Register(() =>
+        {
+            lock (_handshakeLock)
+            {
+                // If admission won the race, the caller owns the permit and its
+                // normal cancellation cleanup releases it after the socket wait.
+                if (waiter.List is not { } queue) return;
+                queue.Remove(waiter);
+                waiter.Value.TrySetCanceled(cancellationToken);
+            }
+        });
+        await waiter.Value.Task.ConfigureAwait(false);
+    }
+
+    private bool TryAcquireSpeculativeHandshake()
+    {
+        lock (_handshakeLock)
+        {
+            if (_activeCreations >= _maxConcurrentCreations ||
+                _activeSpeculativeCreations >= _maxConcurrentSpeculativeCreations)
+                return false;
+            _activeCreations++;
+            _activeSpeculativeCreations++;
+            return true;
+        }
+    }
+
+    private void ReleaseHandshake(bool speculative)
+    {
+        lock (_handshakeLock)
+        {
+            _activeCreations--;
+            if (speculative) _activeSpeculativeCreations--;
+            else _activeForegroundCreations--;
+
+            while (_activeCreations < _maxConcurrentCreations &&
+                   _activeForegroundCreations < _maxConcurrentForegroundCreations)
+            {
+                // Playback wins the next admission; running handshakes are never
+                // interrupted. Background work resumes as soon as no playback is
+                // queued, retaining its separate speculative warming quota.
+                var queue = _highHandshakeWaiters.Count > 0
+                    ? _highHandshakeWaiters : _lowHandshakeWaiters;
+                if (queue.First is not { } waiter) break;
+                queue.RemoveFirst();
+                _activeCreations++;
+                _activeForegroundCreations++;
+                waiter.Value.TrySetResult();
+            }
         }
     }
 
@@ -131,14 +206,14 @@ public sealed class ConnectionLifetimeBudget
             !useRecoveryCapacity &&
             _standardConnectionSlots.CurrentCount <= _maxConcurrentForegroundCreations)
             return false;
-        if (!_speculativeCreationSlots.Wait(0)) return false;
+        if (!TryAcquireSpeculativeHandshake()) return false;
 
         var standardReserved = false;
         if (!useRecoveryCapacity)
         {
             if (!_standardConnectionSlots.Wait(0))
             {
-                _speculativeCreationSlots.Release();
+                ReleaseHandshake(speculative: true);
                 return false;
             }
             standardReserved = true;
@@ -153,24 +228,22 @@ public sealed class ConnectionLifetimeBudget
             !_connectionSlots.Wait(0))
         {
             if (standardReserved) _standardConnectionSlots.Release();
-            _speculativeCreationSlots.Release();
+            ReleaseHandshake(speculative: true);
             return false;
         }
 
-        if ((!allowWhileForegroundWaiting && Volatile.Read(ref _foregroundWaiters) > 0) ||
-            !_creationSlots.Wait(0))
+        if (!allowWhileForegroundWaiting && Volatile.Read(ref _foregroundWaiters) > 0)
         {
             _connectionSlots.Release();
             if (standardReserved) _standardConnectionSlots.Release();
-            _speculativeCreationSlots.Release();
+            ReleaseHandshake(speculative: true);
             return false;
         }
 
         reservation = new CreationReservation(
             this,
             standardReserved,
-            speculative: true,
-            foregroundLimited: false);
+            speculative: true);
         return true;
     }
 
@@ -203,18 +276,15 @@ public sealed class ConnectionLifetimeBudget
         private ConnectionLifetimeBudget? _owner;
         private readonly bool _standardReserved;
         private readonly bool _speculative;
-        private readonly bool _foregroundLimited;
 
         public CreationReservation(
             ConnectionLifetimeBudget owner,
             bool standardReserved,
-            bool speculative,
-            bool foregroundLimited)
+            bool speculative)
         {
             _owner = owner;
             _standardReserved = standardReserved;
             _speculative = speculative;
-            _foregroundLimited = foregroundLimited;
         }
 
         /// <summary>
@@ -225,18 +295,14 @@ public sealed class ConnectionLifetimeBudget
         {
             var current = Interlocked.Exchange(ref _owner, null);
             if (current is null) return;
-            current._creationSlots.Release();
-            if (_speculative) current._speculativeCreationSlots.Release();
-            if (_foregroundLimited) current._foregroundCreationSlots.Release();
+            current.ReleaseHandshake(_speculative);
         }
 
         public void Dispose()
         {
             var current = Interlocked.Exchange(ref _owner, null);
             if (current is null) return;
-            current._creationSlots.Release();
-            if (_speculative) current._speculativeCreationSlots.Release();
-            if (_foregroundLimited) current._foregroundCreationSlots.Release();
+            current.ReleaseHandshake(_speculative);
             current._connectionSlots.Release();
             if (_standardReserved) current._standardConnectionSlots.Release();
         }

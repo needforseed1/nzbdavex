@@ -14,10 +14,10 @@ internal sealed class RarCryptoWrapper : Stream
     private BlockTransformer _rijndael;
     private readonly Queue<byte> _data = new();
 
-    public RarCryptoWrapper(Stream actualStream, byte[] salt, ICryptKey key)
+    public RarCryptoWrapper(Stream actualStream, byte[] salt, ICryptKey key, CancellationToken cancellationToken = default)
     {
         _actualStream = actualStream;
-        _rijndael = new BlockTransformer(key.Transformer(salt));
+        _rijndael = new BlockTransformer(key.Transformer(salt, cancellationToken));
     }
 
     public override void Flush() { }

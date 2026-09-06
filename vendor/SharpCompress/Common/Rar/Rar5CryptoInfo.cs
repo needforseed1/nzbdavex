@@ -60,19 +60,20 @@ internal class Rar5CryptoInfo
 
     public static async ValueTask<Rar5CryptoInfo> CreateAsync(
         AsyncMarkingBinaryReader reader,
-        bool readInitV
+        bool readInitV,
+        CancellationToken cancellationToken = default
     )
     {
         var cryptoInfo = new Rar5CryptoInfo();
         var cryptVersion = await reader
-            .ReadRarVIntUInt32Async(cancellationToken: CancellationToken.None)
+            .ReadRarVIntUInt32Async(cancellationToken: cancellationToken)
             .ConfigureAwait(false);
         if (cryptVersion > EncryptionConstV5.VERSION)
         {
             throw new CryptographicException($"Unsupported crypto version of {cryptVersion}");
         }
         var encryptionFlags = await reader
-            .ReadRarVIntUInt32Async(cancellationToken: CancellationToken.None)
+            .ReadRarVIntUInt32Async(cancellationToken: cancellationToken)
             .ConfigureAwait(false);
         cryptoInfo.UsePswCheck = FlagUtility.HasFlag(
             encryptionFlags,
@@ -80,7 +81,7 @@ internal class Rar5CryptoInfo
         );
         cryptoInfo.LG2Count = (int)
             await reader
-                .ReadRarVIntUInt32Async(cancellationToken: CancellationToken.None)
+                .ReadRarVIntUInt32Async(cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
         if (cryptoInfo.LG2Count > EncryptionConstV5.CRYPT5_KDF_LG2_COUNT_MAX)
         {
@@ -88,21 +89,21 @@ internal class Rar5CryptoInfo
         }
 
         cryptoInfo.Salt = await reader
-            .ReadBytesAsync(EncryptionConstV5.SIZE_SALT50, CancellationToken.None)
+            .ReadBytesAsync(EncryptionConstV5.SIZE_SALT50, cancellationToken)
             .ConfigureAwait(false);
 
         if (readInitV)
         {
-            await cryptoInfo.ReadInitVAsync(reader).ConfigureAwait(false);
+            await cryptoInfo.ReadInitVAsync(reader, cancellationToken).ConfigureAwait(false);
         }
 
         if (cryptoInfo.UsePswCheck)
         {
             cryptoInfo.PswCheck = await reader
-                .ReadBytesAsync(EncryptionConstV5.SIZE_PSWCHECK, CancellationToken.None)
+                .ReadBytesAsync(EncryptionConstV5.SIZE_PSWCHECK, cancellationToken)
                 .ConfigureAwait(false);
             var _pswCheckCsm = await reader
-                .ReadBytesAsync(EncryptionConstV5.SIZE_PSWCHECK_CSUM, CancellationToken.None)
+                .ReadBytesAsync(EncryptionConstV5.SIZE_PSWCHECK_CSUM, cancellationToken)
                 .ConfigureAwait(false);
 
 #if LEGACY_DOTNET
@@ -123,9 +124,9 @@ internal class Rar5CryptoInfo
     public void ReadInitV(MarkingBinaryReader reader) =>
         InitV = reader.ReadBytes(EncryptionConstV5.SIZE_INITV);
 
-    public async ValueTask ReadInitVAsync(AsyncMarkingBinaryReader reader) =>
+    public async ValueTask ReadInitVAsync(AsyncMarkingBinaryReader reader, CancellationToken cancellationToken = default) =>
         InitV = await reader
-            .ReadBytesAsync(EncryptionConstV5.SIZE_INITV, CancellationToken.None)
+            .ReadBytesAsync(EncryptionConstV5.SIZE_INITV, cancellationToken)
             .ConfigureAwait(false);
 
     public bool UsePswCheck = false;

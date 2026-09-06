@@ -25,6 +25,6 @@ internal sealed partial class ArchiveCryptHeader
         CancellationToken cancellationToken = default
     )
     {
-        CryptInfo = await Rar5CryptoInfo.CreateAsync(reader, false).ConfigureAwait(false);
+        CryptInfo = await Rar5CryptoInfo.CreateAsync(reader, false, cancellationToken).ConfigureAwait(false);
     }
 }

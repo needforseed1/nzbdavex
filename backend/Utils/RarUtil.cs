@@ -19,7 +19,7 @@ public static class RarUtil
     )
     {
         await using var cancellableStream = new CancellableStream(stream, ct);
-        return await Task.Run(() => GetRarHeaders(cancellableStream, password), ct).ConfigureAwait(false);
+        return await Task.Run(() => GetRarHeaders(cancellableStream, password, ct), ct).ConfigureAwait(false);
     }
 
     // Stops iterating as soon as `predicate` matches a file header. Critical
@@ -40,6 +40,17 @@ public static class RarUtil
         rar3DerivedKeyCache: null,
         rar5DerivedKeyCache: null,
         ct);
+
+    internal static Task<IRarHeader?> FindContinuationHeaderAsync(
+        Stream stream,
+        string? archivePassword,
+        string pathInArchive,
+        Rar3DerivedKeyCache? rar3DerivedKeyCache,
+        Rar5DerivedKeyCache? rar5DerivedKeyCache,
+        CancellationToken ct) =>
+        FindFirstFileHeaderAsync(
+            stream, archivePassword, header => header.GetFileName() == pathInArchive,
+            rar3DerivedKeyCache, rar5DerivedKeyCache, ct);
 
     internal static async Task<IRarHeader?> FindFirstFileHeaderAsync
     (
@@ -63,7 +74,7 @@ public static class RarUtil
                     rar3DerivedKeyCache ?? new Rar3DerivedKeyCache(),
                     rar5DerivedKeyCache ?? new Rar5DerivedKeyCache());
             await foreach (var header in headerFactory
-                               .ReadHeadersAsync(cancellableStream)
+                               .ReadHeadersAsync(cancellableStream, ct)
                                .WithCancellation(ct)
                                .ConfigureAwait(false))
             {
@@ -106,7 +117,7 @@ public static class RarUtil
             var headerFactory = new RarHeaderFactory(StreamingMode.Seekable, readerOptions);
             var headers = new List<IRarHeader>();
             await foreach (var header in headerFactory
-                               .ReadHeadersAsync(cancellableStream)
+                               .ReadHeadersAsync(cancellableStream, ct)
                                .WithCancellation(ct)
                                .ConfigureAwait(false))
             {
@@ -129,14 +140,14 @@ public static class RarUtil
         }
     }
 
-    private static List<IRarHeader> GetRarHeaders(Stream stream, string? password)
+    private static List<IRarHeader> GetRarHeaders(Stream stream, string? password, CancellationToken ct)
     {
         try
         {
             var readerOptions = new ReaderOptions() { Password = password };
             var headerFactory = new RarHeaderFactory(StreamingMode.Seekable, readerOptions);
             var headers = new List<IRarHeader>();
-            foreach (var header in headerFactory.ReadHeaders(stream))
+            foreach (var header in headerFactory.ReadHeaders(stream, ct))
             {
                 // add archive headers
                 if (header.HeaderType is HeaderType.Archive or HeaderType.EndArchive)

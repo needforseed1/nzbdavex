@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using SharpCompress.Common.Rar;
 using SharpCompress.IO;
@@ -12,14 +13,15 @@ namespace SharpCompress.Common.Rar.Headers;
 
 public partial class RarHeaderFactory
 {
-    public async IAsyncEnumerable<IRarHeader> ReadHeadersAsync(Stream stream)
+    public async IAsyncEnumerable<IRarHeader> ReadHeadersAsync(Stream stream, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var markHeader = await MarkHeader
             .ReadAsync(
                 stream,
                 Options.LeaveStreamOpen,
                 Options.LookForHeader,
-                CancellationToken.None
+                cancellationToken
             )
             .ConfigureAwait(false);
         _isRar5 = markHeader.IsRar5;
@@ -28,7 +30,7 @@ public partial class RarHeaderFactory
         RarHeader? header;
         while (
             (
-                header = await TryReadNextHeaderAsync(stream, CancellationToken.None)
+                header = await TryReadNextHeaderAsync(stream, cancellationToken)
                     .ConfigureAwait(false)
             ) != null
         )
@@ -48,6 +50,7 @@ public partial class RarHeaderFactory
         CancellationToken cancellationToken
     )
     {
+        cancellationToken.ThrowIfCancellationRequested();
         AsyncRarCrcBinaryReader reader;
         if (!IsEncrypted)
         {
@@ -65,7 +68,7 @@ public partial class RarHeaderFactory
             if (_isRar5 && _cryptInfo != null)
             {
                 await _cryptInfo
-                    .ReadInitVAsync(new AsyncMarkingBinaryReader(stream))
+                    .ReadInitVAsync(new AsyncMarkingBinaryReader(stream), cancellationToken)
                     .ConfigureAwait(false);
                 var _headerKey = new CryptKey5(
                     Options.Password!,
@@ -74,13 +77,13 @@ public partial class RarHeaderFactory
                 );
 
                 reader = await AsyncRarCryptoBinaryReader
-                    .Create(stream, _headerKey, _cryptInfo.Salt)
+                    .Create(stream, _headerKey, _cryptInfo.Salt, cancellationToken)
                     .ConfigureAwait(false);
             }
             else
             {
                 var key = new CryptKey3(Options.Password, _rar3DerivedKeyCache);
-                reader = await AsyncRarCryptoBinaryReader.Create(stream, key).ConfigureAwait(false);
+                reader = await AsyncRarCryptoBinaryReader.Create(stream, key, cancellationToken: cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -193,7 +196,8 @@ public partial class RarHeaderFactory
                                             Options.Password,
                                             fh.Rar5CryptoInfo.NotNull()
                                         )
-                                        : new CryptKey3(Options.Password)
+                                        : new CryptKey3(Options.Password),
+                                    cancellationToken
                                 );
                             }
                         }

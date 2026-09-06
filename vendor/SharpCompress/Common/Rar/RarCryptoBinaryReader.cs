@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using SharpCompress.Common.Rar.Headers;
 using SharpCompress.Crypto;
 
@@ -17,16 +18,18 @@ internal sealed class RarCryptoBinaryReader : RarCrcBinaryReader
     public static RarCryptoBinaryReader Create(
         Stream stream,
         ICryptKey cryptKey,
-        byte[]? salt = null
+        byte[]? salt = null,
+        CancellationToken cancellationToken = default
     )
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var binary = new RarCryptoBinaryReader(stream);
         if (salt == null)
         {
             salt = binary.ReadBytesBase(EncryptionConstV5.SIZE_SALT30);
             binary._readCount += EncryptionConstV5.SIZE_SALT30;
         }
-        binary._rijndael = new BlockTransformer(cryptKey.Transformer(salt));
+        binary._rijndael = new BlockTransformer(cryptKey.Transformer(salt, cancellationToken));
         return binary;
     }
 

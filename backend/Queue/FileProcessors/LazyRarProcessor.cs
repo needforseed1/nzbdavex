@@ -5,6 +5,7 @@ using NzbWebDAV.Database.Models;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Models;
 using NzbWebDAV.Queue.DeobfuscationSteps._3.GetFileInfos;
+using NzbWebDAV.Services;
 using NzbWebDAV.Utils;
 using Serilog;
 using SharpCompress.Common.Rar.Headers;
@@ -110,7 +111,7 @@ public class LazyRarProcessor(
         }
 
         var pathInArchive = fileHeader.GetFileName();
-        var aesParams = fileHeader.GetAesParams(password);
+        var aesParams = fileHeader.GetAesParams(password, ct);
         var totalFileSize = aesParams?.DecodedSize ?? fileHeader.GetUncompressedSize();
 
         // Inner-file-vs-NZB-size sanity check (replaces the dropped
@@ -196,7 +197,23 @@ public class LazyRarProcessor(
             PendingParts = pending.ToArray(),
             ReleaseDate = firstInfo.ReleaseDate,
             ArchiveName = GetArchiveName(firstInfo.FileName),
+            FirstHeaderFingerprint = TryCaptureWarmupFingerprint(fileHeader),
         };
+    }
+
+    private static CachedRarHeaderParser.HeaderFingerprint? TryCaptureWarmupFingerprint(IRarHeader header)
+    {
+        try
+        {
+            return CachedRarHeaderParser.CaptureFingerprint(header);
+        }
+        catch (Exception error)
+        {
+            // Optional evidence must never make an otherwise supported lazy
+            // import fail. The warmup declines if this fingerprint is absent.
+            Log.Debug("Cached RAR fingerprint unavailable: {ErrorType}", error.GetType().Name);
+            return null;
+        }
     }
 
     private static string GetArchiveName(string firstFileName)
@@ -263,5 +280,11 @@ public class LazyRarProcessor(
         public required DavMultipartFile.PendingPart[] PendingParts { get; init; }
         public required DateTimeOffset ReleaseDate { get; init; }
         public required string ArchiveName { get; init; }
+
+        internal CachedRarHeaderParser.HeaderFingerprint? FirstHeaderFingerprint { get; init; }
+
+        // Transient, exclusively owned map; populated only at successful full
+        // verification. No background worker mutates processor results.
+        internal DavMultipartFile.FilePart[]? CompleteFileParts { get; set; }
     }
 }

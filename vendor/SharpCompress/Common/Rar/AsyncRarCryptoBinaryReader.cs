@@ -20,18 +20,20 @@ internal sealed class AsyncRarCryptoBinaryReader : AsyncRarCrcBinaryReader
     public static async ValueTask<AsyncRarCryptoBinaryReader> Create(
         Stream stream,
         ICryptKey cryptKey,
-        byte[]? salt = null
+        byte[]? salt = null,
+        CancellationToken cancellationToken = default
     )
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var binary = new AsyncRarCryptoBinaryReader(stream);
         if (salt == null)
         {
             salt = await binary
-                .ReadBytesAsyncBase(EncryptionConstV5.SIZE_SALT30)
+                .ReadBytesAsyncBase(EncryptionConstV5.SIZE_SALT30, cancellationToken)
                 .ConfigureAwait(false);
             binary._readCount += EncryptionConstV5.SIZE_SALT30;
         }
-        binary._rijndael = new BlockTransformer(cryptKey.Transformer(salt));
+        binary._rijndael = new BlockTransformer(cryptKey.Transformer(salt, cancellationToken));
         return binary;
     }
 
@@ -54,7 +56,7 @@ internal sealed class AsyncRarCryptoBinaryReader : AsyncRarCrcBinaryReader
         return bytes[0];
     }
 
-    private ValueTask<byte[]> ReadBytesAsyncBase(int count) => base.ReadBytesAsync(count);
+    private ValueTask<byte[]> ReadBytesAsyncBase(int count, CancellationToken cancellationToken) => base.ReadBytesAsync(count, cancellationToken);
 
     public override async ValueTask<byte[]> ReadBytesAsync(
         int count,
@@ -69,6 +71,7 @@ internal sealed class AsyncRarCryptoBinaryReader : AsyncRarCrcBinaryReader
         CancellationToken cancellationToken
     )
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var queueSize = _data.Count;
         var sizeToRead = count - queueSize;
 

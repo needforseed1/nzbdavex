@@ -298,6 +298,7 @@ public class UsenetStreamingClient : WrappingNntpClient
             warmValidationCoordinator: warmValidationCoordinator,
             useRecoveryCapacity: connectionDetails.Type == ProviderType.BackupOnly,
             playbackReservedConnections: playbackReservedConnections,
+            providerId: connectionDetails.Id,
             providerHost: connectionDetails.Host,
             onConnectionPoolChanged: onConnectionPoolChanged
         );
@@ -531,10 +532,12 @@ public class UsenetStreamingClient : WrappingNntpClient
         WarmValidationCoordinator warmValidationCoordinator,
         bool useRecoveryCapacity,
         int playbackReservedConnections,
+        string providerId,
         string providerHost,
         EventHandler<ConnectionPoolStats.ConnectionPoolChangedEventArgs> onConnectionPoolChanged
     )
     {
+        var poolId = Guid.NewGuid();
         var connectionPool = new ConnectionPool<INntpClient>(
             maxConnections,
             connectionFactory,
@@ -565,7 +568,28 @@ public class UsenetStreamingClient : WrappingNntpClient
             connectionBudget: ConnectionBudget,
             warmValidationCoordinator: warmValidationCoordinator,
             useRecoveryCapacity: useRecoveryCapacity,
-            highPriorityReserve: playbackReservedConnections);
+            highPriorityReserve: playbackReservedConnections,
+            onLifecycleEvent: change =>
+            {
+                if (!Log.IsEnabled(Serilog.Events.LogEventLevel.Debug)) return;
+                Log.Debug(
+                    "nntp-pool providerId={ProviderId} provider={Provider} pool={Pool} " +
+                    "event={Event} reason={Reason} connection={Connection} creation={Creation} session={Session} request={Request} " +
+                    "live={Live} active={Active} idle={Idle} pending={Pending} creating={Creating} " +
+                    "effectiveMax={EffectiveMax} elapsedMs={ElapsedMs} errorType={ErrorType} " +
+                    "globalReserved={GlobalReserved} globalCreating={GlobalCreating} " +
+                    "globalSpeculativeCreating={GlobalSpeculativeCreating} globalForegroundWaiters={GlobalForegroundWaiters} " +
+                    "globalPlaybackWaiters={GlobalPlaybackWaiters} globalBackgroundWaiters={GlobalBackgroundWaiters} " +
+                    "globalStandardAvailable={GlobalStandardAvailable}",
+                    providerId, providerHost, poolId, change.Event, change.Reason,
+                    change.ConnectionId, change.CreationId, change.SessionId, change.RequestId,
+                    change.Live, change.Active, change.Idle, change.Pending, change.InFlight,
+                    change.EffectiveMax, change.ElapsedMs, change.ErrorType,
+                    ConnectionBudget.ReservedConnections, ConnectionBudget.ActiveCreations,
+                    ConnectionBudget.ActiveSpeculativeCreations, ConnectionBudget.ForegroundWaiters,
+                    ConnectionBudget.PlaybackCreationWaiters, ConnectionBudget.BackgroundCreationWaiters,
+                    ConnectionBudget.AvailableStandardCapacity);
+            });
         connectionPool.OnConnectionPoolChanged += onConnectionPoolChanged;
         var args = new ConnectionPoolStats.ConnectionPoolChangedEventArgs(0, 0, maxConnections);
         onConnectionPoolChanged(connectionPool, args);

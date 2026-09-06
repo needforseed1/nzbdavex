@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using SharpCompress.Common.Rar;
 using SharpCompress.IO;
 using SharpCompress.Readers;
@@ -50,14 +51,15 @@ public partial class RarHeaderFactory
     public StreamingMode StreamingMode { get; }
     public bool IsEncrypted { get; private set; }
 
-    public IEnumerable<IRarHeader> ReadHeaders(Stream stream)
+    public IEnumerable<IRarHeader> ReadHeaders(Stream stream, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var markHeader = MarkHeader.Read(stream, Options.LeaveStreamOpen, Options.LookForHeader);
         _isRar5 = markHeader.IsRar5;
         yield return markHeader;
 
         RarHeader? header;
-        while ((header = TryReadNextHeader(stream)) != null)
+        while ((header = TryReadNextHeader(stream, cancellationToken)) != null)
         {
             yield return header;
             if (header.HeaderType == HeaderType.EndArchive)
@@ -69,8 +71,9 @@ public partial class RarHeaderFactory
         }
     }
 
-    private RarHeader? TryReadNextHeader(Stream stream)
+    private RarHeader? TryReadNextHeader(Stream stream, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         RarCrcBinaryReader reader;
         if (!IsEncrypted)
         {
@@ -94,12 +97,12 @@ public partial class RarHeaderFactory
                     _rar5DerivedKeyCache
                 );
 
-                reader = RarCryptoBinaryReader.Create(stream, _headerKey, _cryptInfo.Salt);
+                reader = RarCryptoBinaryReader.Create(stream, _headerKey, _cryptInfo.Salt, cancellationToken);
             }
             else
             {
                 var key = new CryptKey3(Options.Password, _rar3DerivedKeyCache);
-                reader = RarCryptoBinaryReader.Create(stream, key);
+                reader = RarCryptoBinaryReader.Create(stream, key, cancellationToken: cancellationToken);
             }
         }
 
@@ -199,7 +202,8 @@ public partial class RarHeaderFactory
                                             Options.Password,
                                             fh.Rar5CryptoInfo.NotNull()
                                         )
-                                        : new CryptKey3(Options.Password)
+                                        : new CryptKey3(Options.Password),
+                                    cancellationToken
                                 );
                             }
                         }

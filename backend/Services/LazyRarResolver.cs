@@ -273,10 +273,10 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
         Rar3DerivedKeyCache? rar3DerivedKeyCache,
         Rar5DerivedKeyCache? rar5DerivedKeyCache,
         CancellationToken ct) =>
-        RarUtil.FindFirstFileHeaderAsync(
+        RarUtil.FindContinuationHeaderAsync(
             stream,
             archivePassword,
-            header => header.GetFileName() == pathInArchive,
+            pathInArchive,
             rar3DerivedKeyCache,
             rar5DerivedKeyCache,
             ct);

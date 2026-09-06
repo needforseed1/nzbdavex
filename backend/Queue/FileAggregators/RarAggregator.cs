@@ -38,17 +38,18 @@ public class RarAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, b
         if (ObfuscationUtil.IsProbablyObfuscated(name))
             name = mountDirectory.Name + Path.GetExtension(name);
 
+        var completeParts = checkedFullHealth ? result.CompleteFileParts : null;
         var davMultipartFile = new DavMultipartFile
         {
             Id = Guid.NewGuid(),
             Metadata = new DavMultipartFile.Meta
             {
                 AesParams = result.AesParams,
-                FileParts = [result.FirstPart],
-                IsLazy = true,
+                FileParts = completeParts ?? [result.FirstPart],
+                IsLazy = completeParts is null,
                 PathInArchive = pathInArchive,
                 ArchivePassword = result.Password,
-                PendingParts = result.PendingParts,
+                PendingParts = completeParts is null ? result.PendingParts : [],
             }
         };
 
