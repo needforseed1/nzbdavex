@@ -1,4 +1,6 @@
 export function isHealthSettingsValid(config: Record<string, string>): boolean {
+    if (!["true", "false"].includes(config["repair.auto-recovery-enabled"] ?? "false")) return false;
+    if (!["episode", "season-pack"].includes((config["repair.recovery-scope"] ?? "episode").toLowerCase())) return false;
     const connections = config["repair.connections"] ?? "2";
     if (!/^\d+$/.test(connections) || Number(connections) < 1 || Number(connections) > 64) return false;
     const interval = config["repair.interval-days"] ?? "7";

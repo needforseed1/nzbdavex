@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using NzbWebDAV.Clients.Usenet;
 using NzbWebDAV.Clients.Usenet.Connections;
 using NzbWebDAV.Clients.Usenet.Models;
+using NzbWebDAV.Exceptions;
 using NzbWebDAV.Models;
 using NzbWebDAV.Services;
 using UsenetSharp.Models;
@@ -44,23 +45,24 @@ public class BackgroundHealthDiagnosticsCaptureTests
     }
 
     [Fact]
-    public async Task SingleLaneHealthCapturesPipelineAndScalarFallbackWithoutChangingCalls()
+    public async Task SingleLaneHealthCapturesConfirmedMissingWithoutScalarRetry()
     {
         var transport = new StatClient(UsenetResponseType.ArticleExists, pipelineExists: false);
         using var client = CreateClient(transport);
         using var capture = BackgroundHealthDiagnosticsCapture.Begin();
 
-        await client.CheckAllSegmentsPipelinedAsync(["a", "b"], 2, 1, null,
-            CancellationToken.None, qualifyProviders: false);
+        await Assert.ThrowsAsync<UsenetArticleNotFoundException>(() =>
+            client.CheckAllSegmentsPipelinedAsync(["a", "b"], 2, 1, null,
+                CancellationToken.None, qualifyProviders: false));
 
         var provider = Assert.Single(capture.Snapshot());
-        Assert.Equal(4, provider.Attempted);
-        Assert.Equal(4, provider.Received);
-        Assert.Equal(2, provider.Found);
+        Assert.Equal(2, provider.Attempted);
+        Assert.Equal(2, provider.Received);
+        Assert.Equal(0, provider.Found);
         Assert.Equal(2, provider.Missing);
         Assert.Equal(0, provider.Failures);
         Assert.Equal(1, transport.PipelineCalls);
-        Assert.Equal(2, transport.ScalarCalls);
+        Assert.Equal(0, transport.ScalarCalls);
     }
 
     [Theory]
@@ -73,7 +75,10 @@ public class BackgroundHealthDiagnosticsCaptureTests
         using var client = CreateClient(new StatClient((UsenetResponseType)code));
         using var capture = BackgroundHealthDiagnosticsCapture.Begin();
 
-        await client.StatAsync("a", CancellationToken.None);
+        if (failures > 0)
+            await Assert.ThrowsAsync<CouldNotConnectToUsenetException>(() => client.StatAsync("a", CancellationToken.None));
+        else
+            await client.StatAsync("a", CancellationToken.None);
 
         var provider = Assert.Single(capture.Snapshot());
         Assert.Equal(1, provider.Attempted);

@@ -9,6 +9,10 @@ declare const styles: {
   readonly "failureReason": string;
   readonly "statsGrid": string;
   readonly "fileDetails": string;
-  readonly "iconButton": string;
+  readonly "rowActions": string;
+  readonly "actionButton": string;
+  readonly "detailsToggle": string;
+  readonly "detailsChevron": string;
+  readonly "detailsChevronOpen": string;
 };
 export = styles;

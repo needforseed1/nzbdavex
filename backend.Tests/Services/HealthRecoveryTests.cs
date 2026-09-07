@@ -171,12 +171,15 @@ public class HealthRecoveryTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task SearchGrabAndVerifiedImportRetainOriginalAndUseOnlyOnePost(bool sonarr)
+    public async Task SearchGrabAndVerifiedImportDeleteLibraryFileBeforeSearchAndUseOnlyOnePost(bool sonarr)
     {
         await using var fixture = await Fixture.Create(sonarr);
         var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
         await fixture.Service.SearchAndGrabAsync(fixture.Db, job, default);
         Assert.Equal("Monitoring", job.State);
+        Assert.Equal([7], fixture.Handler.DeletedIds);
+        Assert.True(fixture.Handler.Events.FindIndex(e => e.StartsWith("DELETE ", StringComparison.Ordinal))
+            < fixture.Handler.Events.FindIndex(e => e.StartsWith("GET /api/v3/release?", StringComparison.Ordinal)));
         Assert.Single(fixture.Handler.Posts);
         var post = JsonSerializer.Deserialize<JsonElement>(fixture.Handler.Posts.Single());
         Assert.Equal("new-guid", Text(post, "guid"));
@@ -207,7 +210,7 @@ public class HealthRecoveryTests
     [InlineData("House.S01.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-EPSiLON")]
     public async Task SeasonPackRecoveryIsSharedAndRequiresFullCoverageBeforeRetiringOriginal(string originalName)
     {
-        await using var fixture = await Fixture.Create(sonarr: true, seasonPack: true);
+        await using var fixture = await Fixture.Create(sonarr: true, seasonPack: true, recoveryScope: "season-pack");
         (await fixture.Db.NzbNames.SingleAsync()).FileName = originalName + ".nzb";
         var other = await fixture.Db.Items.SingleAsync(x => x.Id != fixture.Result.DavItemId);
         var otherResult = new HealthCheckResult { Id = Guid.NewGuid(), DavItemId = other.Id, Path = other.Path,
@@ -224,6 +227,7 @@ public class HealthRecoveryTests
         Assert.True(target.SeasonPack);
         Assert.Equal([12, 13], target.EpisodeIds);
         Assert.Equal(2, target.SourceFiles!.Length);
+        Assert.Equal([7, 9], fixture.Handler.DeletedIds.Order());
         Assert.Single(fixture.Handler.Posts);
         Assert.Equal("New.Release", job.ReleaseTitle); // Never the higher-listed episode-only result.
         fixture.Handler.Grabbed = true;
@@ -255,10 +259,10 @@ public class HealthRecoveryTests
 
     [Theory]
     [InlineData(100, true)]
-    [InlineData(200, false)]
-    public async Task FullSeasonCanReplaceAnEarlierEpisodeRepairButCannotDowngradeIt(int existingScore, bool expectedGrab)
+    [InlineData(200, true)]
+    public async Task FullSeasonDeletesEarlierEpisodeRepairAndUsesCurrentProfile(int existingScore, bool expectedGrab)
     {
-        await using var fixture = await Fixture.Create(sonarr: true, seasonPack: true);
+        await using var fixture = await Fixture.Create(sonarr: true, seasonPack: true, recoveryScope: "season-pack");
         var other = await fixture.Db.Items.SingleAsync(x => x.Id != fixture.Result.DavItemId);
         other.NzbBlobId = Guid.NewGuid(); // An episode previously repaired from a different NZB.
         await fixture.Db.SaveChangesAsync();
@@ -290,7 +294,7 @@ public class HealthRecoveryTests
     [InlineData("House.S02")]
     public async Task UnknownOrConflictingOriginalScopeCannotTriggerAGrab(string originalName)
     {
-        await using var fixture = await Fixture.Create(sonarr: true, seasonPack: true);
+        await using var fixture = await Fixture.Create(sonarr: true, seasonPack: true, recoveryScope: "season-pack");
         var name = await fixture.Db.NzbNames.SingleAsync();
         name.FileName = originalName + ".nzb";
         await fixture.Db.SaveChangesAsync();
@@ -302,7 +306,7 @@ public class HealthRecoveryTests
     [Fact]
     public async Task SeasonPackDoesNotFallBackToAnEpisodeWhenNoPackIsAvailable()
     {
-        await using var fixture = await Fixture.Create(sonarr: true, seasonPack: true);
+        await using var fixture = await Fixture.Create(sonarr: true, seasonPack: true, recoveryScope: "season-pack");
         fixture.Handler.OnlyEpisode = true;
         var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
         await fixture.Service.SearchAndGrabAsync(fixture.Db, job, default);
@@ -314,7 +318,7 @@ public class HealthRecoveryTests
     [Fact]
     public async Task ScopeMigrationDoesNotTreatLegacyFileImportAsNzbReplacement()
     {
-        await using var fixture = await Fixture.Create(sonarr: true, seasonPack: true);
+        await using var fixture = await Fixture.Create(sonarr: true, seasonPack: true, recoveryScope: "season-pack");
         var legacy = new HealthRecovery { DavItemId = fixture.Result.DavItemId, ResultId = fixture.Result.Id,
             RunId = Guid.NewGuid(), State = "Imported", Scope = "Legacy", Revision = 1 };
         fixture.Db.HealthRecoveries.Add(legacy);
@@ -351,7 +355,7 @@ public class HealthRecoveryTests
     }
 
     [Fact]
-    public async Task NoCandidateNeverSendsDownloadOrDeletesFile()
+    public async Task NoCandidateLeavesLibraryFileDeletedAndDoesNotSendDownload()
     {
         await using var fixture = await Fixture.Create();
         fixture.Handler.NoCandidates = true;
@@ -359,6 +363,7 @@ public class HealthRecoveryTests
         await fixture.Service.SearchAndGrabAsync(fixture.Db, job, default);
         Assert.Equal("NoMatch", job.State);
         Assert.Empty(fixture.Handler.Posts);
+        Assert.Equal([7], fixture.Handler.DeletedIds);
         Assert.True(await fixture.Db.Items.AnyAsync(x => x.Id == fixture.Result.DavItemId));
     }
 
@@ -372,6 +377,8 @@ public class HealthRecoveryTests
             await fixture.Db.Database.ExecuteSqlRawAsync(operation.Sql);
         foreach (var operation in new NzbWebDAV.Database.Migrations.AddNzbRecoveryScope().UpOperations.Cast<Microsoft.EntityFrameworkCore.Migrations.Operations.SqlOperation>())
             await fixture.Db.Database.ExecuteSqlRawAsync(operation.Sql);
+        foreach (var operation in new NzbWebDAV.Database.Migrations.AddAutomaticHealthRecovery().UpOperations.Cast<Microsoft.EntityFrameworkCore.Migrations.Operations.SqlOperation>())
+            await fixture.Db.Database.ExecuteSqlRawAsync(operation.Sql);
         var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
         job.VerifiedDownloadId = Guid.NewGuid().ToString();
         job.TargetJson = JsonSerializer.Serialize(MovieTarget);
@@ -384,6 +391,59 @@ public class HealthRecoveryTests
     }
 
     [Fact]
+    public async Task EpisodeRecoveryMigrationPreservesExistingJobsAndAllowsSiblingRecords()
+    {
+        await using var fixture = await Fixture.Create();
+        await fixture.Db.Database.ExecuteSqlRawAsync("DROP INDEX IX_HealthRecoveries_SourceNzbId; CREATE UNIQUE INDEX IX_HealthRecoveries_SourceNzbId ON HealthRecoveries(SourceNzbId) WHERE SourceNzbId IS NOT NULL;");
+        var existing = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
+        existing.TargetJson = JsonSerializer.Serialize(MovieTarget);
+        existing.State = "Monitoring";
+        await fixture.Db.SaveChangesAsync();
+        foreach (var operation in new NzbWebDAV.Database.Migrations.AllowEpisodeRecoveries().UpOperations
+            .Cast<Microsoft.EntityFrameworkCore.Migrations.Operations.SqlOperation>())
+            await fixture.Db.Database.ExecuteSqlRawAsync(operation.Sql);
+        fixture.Db.HealthRecoveries.Add(new HealthRecovery { DavItemId = Guid.NewGuid(),
+            SourceNzbId = existing.SourceNzbId, Scope = "Episode", State = "Replaced" });
+        await fixture.Db.SaveChangesAsync();
+        fixture.Db.ChangeTracker.Clear();
+        var saved = await fixture.Db.HealthRecoveries.SingleAsync(x => x.DavItemId == existing.DavItemId);
+        Assert.Equal("Monitoring", saved.State);
+        Assert.Equal(existing.TargetJson, saved.TargetJson);
+        Assert.Equal(existing.RunId, saved.RunId);
+        Assert.Equal(2, await fixture.Db.HealthRecoveries.CountAsync());
+    }
+
+    [Fact]
+    public async Task EpisodeFromPackCanUseStandaloneReleaseWithSameSceneName()
+    {
+        await using var fixture = await Fixture.Create(sonarr: true, seasonPack: true);
+        fixture.Handler.CandidateTitle = "Original.Release";
+        var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
+        await fixture.Service.SearchAndGrabAsync(fixture.Db, job, default);
+        Assert.Equal("Monitoring", job.State);
+        Assert.Equal("Original.Release", job.ReleaseTitle);
+        Assert.Equal([7], fixture.Handler.DeletedIds);
+        Assert.Single(fixture.Handler.Posts);
+    }
+
+    [Fact]
+    public async Task RetryUsesUpdatedArrProfileWithoutDeletingAgain()
+    {
+        await using var fixture = await Fixture.Create();
+        fixture.Handler.ProfileMinimum = 150;
+        var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
+        await fixture.Service.SearchAndGrabAsync(fixture.Db, job, default);
+        Assert.Equal("NoMatch", job.State);
+        fixture.Handler.ProfileMinimum = 50;
+        job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, job.RunId, default);
+        await fixture.Service.SearchAndGrabAsync(fixture.Db, job, default);
+        Assert.Equal("Monitoring", job.State);
+        Assert.Equal(50, Number(JsonSerializer.Deserialize<Target>(job.TargetJson!)!.Profile, "minFormatScore"));
+        Assert.Equal([7], fixture.Handler.DeletedIds);
+        Assert.Single(fixture.Handler.Posts);
+    }
+
+    [Fact]
     public async Task WrongHostWithSameApiKeyCannotReceiveRecoveryDownload()
     {
         await using var fixture = await Fixture.Create();
@@ -391,13 +451,127 @@ public class HealthRecoveryTests
         var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
         await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.Service.SearchAndGrabAsync(fixture.Db, job, default));
         Assert.Empty(fixture.Handler.Posts);
+        Assert.Empty(fixture.Handler.DeletedIds);
+    }
+
+    [Fact]
+    public async Task DisabledDownloadVerificationCannotDeleteTheOriginal()
+    {
+        await using var fixture = await Fixture.Create();
+        fixture.Handler.Category = "unverified";
+        var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.Service.SearchAndGrabAsync(fixture.Db, job, default));
+        Assert.Empty(fixture.Handler.DeletedIds);
+        Assert.Empty(fixture.Handler.Posts);
+    }
+
+    [Fact]
+    public async Task RetryAfterNoMatchUsesPersistedScopeWhenOriginalMountAndLinksAreGone()
+    {
+        await using var fixture = await Fixture.Create();
+        fixture.Handler.NoCandidates = true;
+        var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
+        fixture.Handler.BeforeDelete = async () =>
+        {
+            var saved = await fixture.Db.HealthRecoveries.AsNoTracking().SingleAsync();
+            var target = JsonSerializer.Deserialize<Target>(saved.TargetJson!)!;
+            Assert.True(target.DeleteBeforeSearch);
+            Assert.Contains(fixture.Result.DavItemId, target.SourceItemIds!);
+            Assert.Equal(7, Assert.Single(target.DeletionFiles!).FileId);
+        };
+        await fixture.Service.SearchAndGrabAsync(fixture.Db, job, default);
+        Assert.Equal("NoMatch", job.State);
+        var savedTarget = job.TargetJson;
+        var previousRunId = job.RunId;
+        await fixture.Db.Items.ExecuteDeleteAsync();
+        await fixture.Db.NzbNames.ExecuteDeleteAsync();
+        fixture.Db.ChangeTracker.Clear();
+        fixture.Handler.BeforeDelete = null;
+        fixture.Handler.NoCandidates = false;
+        job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, previousRunId, default);
+        Assert.Equal(savedTarget, job.TargetJson);
+        Assert.NotEqual(previousRunId, job.RunId);
+        await fixture.Service.SearchAndGrabAsync(fixture.Db, job, default);
+        Assert.Equal("Monitoring", job.State);
+        Assert.Equal([7], fixture.Handler.DeletedIds);
+        Assert.Single(fixture.Handler.Posts);
     }
 
     [Theory]
-    [InlineData(true, true, false)]
-    [InlineData(true, false, true)]
-    [InlineData(false, true, true)]
-    public void RequiresManualInteractiveFailureHandling(bool automatic, bool interactive, bool allowed)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RestartAfterPartialDeletionUsesSavedIdsAndPreservesNewReplacements(bool replacementAppeared)
+    {
+        await using var fixture = await Fixture.Create(sonarr: true, seasonPack: true, recoveryScope: "season-pack");
+        fixture.Handler.FailDeleteId = 9;
+        var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
+        await Assert.ThrowsAsync<HttpRequestException>(() => fixture.Service.SearchAndGrabAsync(fixture.Db, job, default));
+        Assert.Equal([7], fixture.Handler.DeletedIds);
+        Assert.NotNull(job.TargetJson);
+        Assert.DoesNotContain(fixture.Handler.Events, e => e.StartsWith("GET /api/v3/release?", StringComparison.Ordinal));
+        fixture.Db.ChangeTracker.Clear();
+        job = await fixture.Db.HealthRecoveries.SingleAsync();
+        fixture.Handler.FailDeleteId = null;
+        fixture.Handler.PartialImport = replacementAppeared;
+        if (replacementAppeared)
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.Service.SearchAndGrabAsync(fixture.Db, job, default));
+            Assert.Equal([7], fixture.Handler.DeletedIds);
+            Assert.Empty(fixture.Handler.Posts);
+        }
+        else
+        {
+            await fixture.Service.SearchAndGrabAsync(fixture.Db, job, default);
+            Assert.Equal("Monitoring", job.State);
+            Assert.Equal([7, 9], fixture.Handler.DeletedIds);
+            Assert.Single(fixture.Handler.Posts);
+        }
+    }
+
+    [Fact]
+    public async Task DefaultEpisodeRepairFromPackLeavesSiblingQueuedAndAllowsItsRecovery()
+    {
+        await using var fixture = await Fixture.Create(sonarr: true, seasonPack: true);
+        var sibling = await fixture.Db.Items.SingleAsync(x => x.Id != fixture.Result.DavItemId);
+        var siblingResult = new HealthCheckResult { Id = Guid.NewGuid(), DavItemId = sibling.Id,
+            CreatedAt = fixture.Result.CreatedAt, Path = sibling.Path, Result = HealthCheckResult.HealthResult.Unhealthy };
+        fixture.Db.HealthCheckResults.Add(siblingResult);
+        var siblingCheck = new HealthCheckJob { DavItemId = sibling.Id, RunId = Guid.NewGuid(), State = "Pending" };
+        fixture.Db.HealthCheckJobs.Add(siblingCheck);
+        await fixture.Db.SaveChangesAsync();
+        var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
+        await fixture.Service.SearchAndGrabAsync(fixture.Db, job, default);
+        var target = JsonSerializer.Deserialize<Target>(job.TargetJson!)!;
+        Assert.Equal("Episode", job.Scope);
+        Assert.False(target.SeasonPack);
+        Assert.Equal([12], target.EpisodeIds);
+        Assert.Equal([fixture.Result.DavItemId], target.SourceItemIds!);
+        Assert.Equal([7], fixture.Handler.DeletedIds);
+        fixture.Handler.Grabbed = fixture.Handler.Imported = true;
+        job.VerifiedDownloadId = fixture.Handler.DownloadId;
+        await fixture.Db.SaveChangesAsync();
+        await fixture.Service.MonitorAsync(fixture.Db, job, default);
+        Assert.Equal("Replaced", job.State);
+        await fixture.Db.Entry(siblingCheck).ReloadAsync();
+        Assert.Equal("Pending", siblingCheck.State);
+        await fixture.Db.Entry(siblingResult).ReloadAsync();
+        Assert.NotEqual(HealthCheckResult.RepairAction.Replaced, siblingResult.RepairStatus);
+        Assert.Equal(sibling.Id, (await HealthCheckService.GetHealthCheckQueueItemsQuery(new DavDatabaseClient(fixture.Db)).SingleAsync()).Id);
+        Assert.Equal(fixture.Result.Id, (await NzbWebDAV.Api.Controllers.HealthCheckQueries.RepairedResults(
+            fixture.Db.HealthCheckResults, fixture.Db.HealthRecoveries).SingleAsync()).Id);
+        var next = await fixture.Service.EnqueueAsync(fixture.Db, siblingResult.Id, null, default);
+        Assert.NotEqual(job.RunId, next.RunId);
+        Assert.Equal(sibling.Id, next.DavItemId);
+        Assert.Equal("Queued", next.State);
+        Assert.Equal(2, await fixture.Db.HealthRecoveries.CountAsync());
+    }
+
+    [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, false)]
+    public void RequiresArrAutomaticFailureHandling(bool automatic, bool interactive, bool allowed)
     {
         var settings = JsonSerializer.SerializeToElement(new { enableCompletedDownloadHandling = true,
             autoRedownloadFailed = automatic, autoRedownloadFailedFromInteractiveSearch = interactive });
@@ -405,8 +579,19 @@ public class HealthRecoveryTests
         else Assert.Throws<InvalidOperationException>(() => HealthRecoverySelection.ValidateDownloadSettings(settings));
     }
 
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"enableCompletedDownloadHandling\":true,\"autoRedownloadFailed\":true}")]
+    [InlineData("{\"enableCompletedDownloadHandling\":true,\"autoRedownloadFailedFromInteractiveSearch\":true}")]
+    [InlineData("{\"enableCompletedDownloadHandling\":false,\"autoRedownloadFailed\":true,\"autoRedownloadFailedFromInteractiveSearch\":true}")]
+    public void MissingOrDisabledDownloadHandlingStopsRecovery(string json)
+    {
+        Assert.Throws<InvalidOperationException>(() =>
+            HealthRecoverySelection.ValidateDownloadSettings(JsonSerializer.Deserialize<JsonElement>(json)));
+    }
+
     [Fact]
-    public async Task OtherDownloadsCannotOverwriteCorrelatedVerificationOrTriggerQueueRules()
+    public async Task OtherDownloadsCannotOverwriteCorrelatedVerification()
     {
         await using var fixture = await Fixture.Create();
         var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
@@ -420,14 +605,52 @@ public class HealthRecoveryTests
         Assert.False(await HealthRecoveryService.IsRecoveryDownloadAsync(fixture.Db, Guid.NewGuid(), default));
     }
 
+    [Fact]
+    public async Task DisabledAutomaticRepairStopsBeforeDeletionButManualRepairContinues()
+    {
+        await using var fixture = await Fixture.Create();
+        var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
+        job.Automatic = true;
+        await fixture.Db.SaveChangesAsync();
+        await fixture.Service.SearchAndGrabAsync(fixture.Db, job, default);
+        Assert.Equal("Queued", job.State);
+        Assert.Null(job.TargetJson);
+        Assert.Empty(fixture.Handler.DeletedIds);
+        Assert.Empty(fixture.Handler.Posts);
+        job.Automatic = false;
+        await fixture.Db.SaveChangesAsync();
+        await fixture.Service.SearchAndGrabAsync(fixture.Db, job, default);
+        Assert.Single(fixture.Handler.DeletedIds);
+        Assert.Single(fixture.Handler.Posts);
+    }
+
+    [Fact]
+    public async Task DisablingAutomaticRepairAfterDeletionDoesNotAbandonSavedRecovery()
+    {
+        await using var fixture = await Fixture.Create();
+        fixture.Config.UpdateValues([new() { ConfigName = "repair.auto-recovery-enabled", ConfigValue = "true" }]);
+        var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
+        job.Automatic = true;
+        fixture.Handler.BeforeDelete = () =>
+        {
+            fixture.Config.UpdateValues([new() { ConfigName = "repair.auto-recovery-enabled", ConfigValue = "false" }]);
+            return Task.CompletedTask;
+        };
+        await fixture.Service.SearchAndGrabAsync(fixture.Db, job, default);
+        Assert.Single(fixture.Handler.DeletedIds);
+        Assert.Single(fixture.Handler.Posts);
+        Assert.Equal("Monitoring", job.State);
+    }
+
     private sealed class Fixture(SqliteConnection connection, DavDatabaseContext db, HealthCheckResult result,
-        HealthRecoveryService service, FakeArr handler, HttpClient http) : IAsyncDisposable
+        HealthRecoveryService service, FakeArr handler, HttpClient http, ConfigManager config) : IAsyncDisposable
     {
         public DavDatabaseContext Db => db;
         public HealthCheckResult Result => result;
         public HealthRecoveryService Service => service;
         public FakeArr Handler => handler;
-        public static async Task<Fixture> Create(bool sonarr = false, bool seasonPack = false)
+        public ConfigManager Config => config;
+        public static async Task<Fixture> Create(bool sonarr = false, bool seasonPack = false, string recoveryScope = "episode")
         {
             var connection = new SqliteConnection("Data Source=:memory:");
             await connection.OpenAsync();
@@ -436,6 +659,7 @@ public class HealthRecoveryTests
             var config = new ConfigManager();
             config.UpdateValues([
                 new() { ConfigName = "api.key", ConfigValue = "test-api-key" },
+                new() { ConfigName = "repair.recovery-scope", ConfigValue = recoveryScope },
                 new() { ConfigName = "api.ensure-article-existence-categories", ConfigValue = "movies" },
                 new() { ConfigName = "media.library-dir", ConfigValue = "/library" },
                 new() { ConfigName = "arr.instances", ConfigValue = "{\"RadarrInstances\":[{\"Host\":\"http://arr.test\",\"ApiKey\":\"test-arr-key\"}]}" },
@@ -461,11 +685,11 @@ public class HealthRecoveryTests
                 var links = new List<LibraryLinkScanner.DavItemLink>();
                 void Add(string path, Guid id) => links.Add(new(path, id, new SymlinkAndStrmUtil.SymlinkInfo
                     { SymlinkPath = path, TargetPath = "/mount/.ids/" + id }));
-                if ((!handler.Imported && !handler.PartialImport) || handler.KeepOldLink) Add(MovieTarget.LinkPath, fileId);
-                if (seasonPack && !handler.Imported) Add("/library/Movie/second.mkv", secondId);
+                if (handler.HasOriginal(7) || handler.KeepOldLink) Add(MovieTarget.LinkPath, fileId);
+                if (seasonPack && handler.HasOriginal(9)) Add("/library/Movie/second.mkv", secondId);
                 return Task.FromResult(new LibraryLinkScanner.ScanResult(links, links.Select(x => x.DavItemId).ToArray(), null));
             });
-            return new(connection, db, result, service, handler, http);
+            return new(connection, db, result, service, handler, http, config);
         }
         public async ValueTask DisposeAsync() { service.Dispose(); http.Dispose(); await db.DisposeAsync(); await connection.DisposeAsync(); }
     }
@@ -473,22 +697,57 @@ public class HealthRecoveryTests
     private sealed class FakeArr : HttpMessageHandler
     {
         public List<string> Posts { get; } = [];
+        public List<string> Events { get; } = [];
+        public List<int> DeletedIds { get; } = [];
         public string DownloadId { get; } = Guid.NewGuid().ToString();
         public bool Grabbed, Imported, Uncertain, NoCandidates, WrongTarget, Sonarr, Pack, PartialImport, OnlyEpisode, KeepOldLink;
         public int OtherEpisodeScore = 100;
+        public int ProfileMinimum = 50;
+        public string CandidateTitle = "New.Release";
+        public int? FailDeleteId;
+        public string Category = "movies";
+        public Func<Task>? BeforeDelete;
+        private int[] _searchedEpisodes = [12];
+        private bool _searchedPack;
+        public bool HasOriginal(int id) => !DeletedIds.Contains(id)
+            && !(id == 7 && (Imported || PartialImport)) && !(id == 9 && Imported && _searchedEpisodes.Contains(13));
+        private int CurrentFileId(int episodeId)
+        {
+            var original = episodeId == 12 ? 7 : 9;
+            if (_searchedEpisodes.Contains(episodeId) && (Imported || (PartialImport && episodeId == _searchedEpisodes[0])))
+                return episodeId == 12 ? 8 : 10;
+            return HasOriginal(original) ? original : 0;
+        }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var path = request.RequestUri!.AbsolutePath;
+            Events.Add(request.Method + " " + path + request.RequestUri.Query);
             if (path == "/api")
             {
                 Assert.Equal(HttpMethod.Get, request.Method);
-                Assert.Equal("test-api-key", request.Headers.GetValues("X-Api-Key").Single());
+                Assert.False(request.Headers.Contains("X-Api-Key"));
                 Assert.Equal("nzbdavex.test", request.RequestUri.Host);
                 var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(request.RequestUri.Query);
                 Assert.Equal("health_recovery_target", query["mode"].ToString());
-                return Json(JsonSerializer.Serialize(new { status = !WrongTarget, runId = WrongTarget ? null : query["runId"].ToString() }));
+                var runId = Guid.Parse(query["runId"].ToString());
+                var challenge = query["challenge"].ToString();
+                Assert.Equal(HealthRecoveryTargetProof.Request("test-api-key", runId, challenge),
+                    request.Headers.GetValues(HealthRecoveryTargetProof.RequestHeader).Single());
+                return Json(JsonSerializer.Serialize(new { status = !WrongTarget,
+                    runId = WrongTarget ? null : runId.ToString(),
+                    proof = WrongTarget ? null : HealthRecoveryTargetProof.Response("test-api-key", runId, challenge) }));
             }
             Assert.Equal("test-arr-key", request.Headers.GetValues("X-Api-Key").Single());
+            if (request.Method == HttpMethod.Delete)
+            {
+                Assert.StartsWith(Sonarr ? "/api/v3/episodefile/" : "/api/v3/moviefile/", path);
+                if (BeforeDelete is not null) await BeforeDelete();
+                var id = int.Parse(path.Split('/').Last());
+                if (id == FailDeleteId) throw new HttpRequestException("Simulated interruption during file deletion");
+                Assert.DoesNotContain(id, DeletedIds);
+                DeletedIds.Add(id);
+                return new(HttpStatusCode.NoContent);
+            }
             if (request.Method == HttpMethod.Post)
             {
                 Assert.Equal("/api/v3/release", path);
@@ -496,40 +755,48 @@ public class HealthRecoveryTests
                 if (Uncertain) throw new HttpRequestException("Simulated connection loss after remote acceptance");
                 return Json("{}");
             }
-            Assert.Equal(HttpMethod.Get, request.Method); // Any DELETE fails the test.
+            Assert.Equal(HttpMethod.Get, request.Method);
             return path switch
             {
                 "/api/v3/series" => Json("[{\"id\":1,\"qualityProfileId\":1,\"path\":\"/library/Movie\"}]"),
+                "/api/v3/series/1" => Json("{\"id\":1,\"qualityProfileId\":1,\"path\":\"/library/Movie\"}"),
                 "/api/v3/episodefile" => Json(JsonSerializer.Serialize(Files())),
                 "/api/v3/episode" => Episodes(request),
-                "/api/v3/movie" => Json("[{\"id\":1,\"qualityProfileId\":1,\"movieFile\":" + FileJson + "}]"),
-                "/api/v3/movie/1" => Json(Imported ? "{\"id\":1,\"movieFile\":{\"id\":8,\"path\":\"/library/Movie/new.mkv\"}}" : "{\"id\":1,\"movieFile\":" + FileJson + "}"),
-                "/api/v3/moviefile/7" => Json(FileJson),
-                "/api/v3/qualityprofile/1" => Json(ProfileJson),
-                "/api/v3/config/downloadclient" => Json("{\"enableCompletedDownloadHandling\":true,\"autoRedownloadFailed\":true,\"autoRedownloadFailedFromInteractiveSearch\":false}"),
-                "/api/v3/downloadclient" => Json("[{\"id\":5,\"enable\":true,\"implementation\":\"Sabnzbd\",\"fields\":[{\"name\":\"apiKey\",\"value\":\"********\"},{\"name\":\"host\",\"value\":\"nzbdavex.test\"},{\"name\":\"port\",\"value\":3000},{\"name\":\"movieCategory\",\"value\":\"movies\"}]}]"),
+                "/api/v3/movie" => Json("[" + Movie() + "]"),
+                "/api/v3/movie/1" => Json(Movie()),
+                "/api/v3/moviefile/7" => HasOriginal(7) ? Json(FileJson) : new(HttpStatusCode.NotFound),
+                "/api/v3/qualityprofile/1" => Json(ProfileJson.Replace("\"minFormatScore\":50", "\"minFormatScore\":" + ProfileMinimum)),
+                "/api/v3/config/downloadclient" => Json("{\"enableCompletedDownloadHandling\":true,\"autoRedownloadFailed\":true,\"autoRedownloadFailedFromInteractiveSearch\":true}"),
+                "/api/v3/downloadclient" => Json("[{\"id\":5,\"enable\":true,\"implementation\":\"Sabnzbd\",\"fields\":[{\"name\":\"apiKey\",\"value\":\"********\"},{\"name\":\"host\",\"value\":\"nzbdavex.test\"},{\"name\":\"port\",\"value\":3000},{\"name\":\"" + (Sonarr ? "tvCategory" : "movieCategory") + "\",\"value\":\"" + Category + "\"}]}]"),
                 "/api/v3/release" => Releases(request),
                 "/api/v3/history" => Json(JsonSerializer.Serialize(new { records = History() })),
                 "/api/v3/queue" => Json("{\"records\":[]}"),
                 _ => throw new InvalidOperationException("Unexpected fake Arr path: " + path),
             };
         }
+        private string Movie() => Imported
+            ? "{\"id\":1,\"qualityProfileId\":1,\"movieFile\":{\"id\":8,\"path\":\"/library/Movie/new.mkv\"}}"
+            : "{\"id\":1,\"qualityProfileId\":1,\"movieFile\":" + (HasOriginal(7) ? FileJson : "null") + "}";
         private HttpResponseMessage Releases(HttpRequestMessage request)
         {
-            Assert.Equal(Sonarr ? Pack ? "?seriesId=1&seasonNumber=1" : "?episodeId=12" : "?movieId=1", request.RequestUri!.Query);
+            var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(request.RequestUri!.Query);
+            _searchedPack = Sonarr && query.ContainsKey("seasonNumber");
+            _searchedEpisodes = _searchedPack ? [12, 13] : Sonarr ? [int.Parse(query["episodeId"].ToString())] : [12];
+            Assert.Equal(Sonarr ? _searchedPack ? "?seriesId=1&seasonNumber=1" : "?episodeId=" + _searchedEpisodes[0] : "?movieId=1", request.RequestUri.Query);
             if (NoCandidates) return Json("[]");
             void Map(JsonObject n)
             {
+                n["approved"] = true; n["rejected"] = false; n["rejections"] = new JsonArray();
                 if (!Sonarr) return;
                 n["mappedSeriesId"] = 1; n["episodeRequested"] = true;
-                n["mappedEpisodeInfo"] = JsonSerializer.SerializeToNode((Pack ? new[] { 12, 13 } : new[] { 12 }).Select(id => new { id }));
-                n["mappedSeasonNumber"] = 1; n["fullSeason"] = Pack;
+                n["mappedEpisodeInfo"] = JsonSerializer.SerializeToNode(_searchedEpisodes.Select(id => new { id }));
+                n["mappedSeasonNumber"] = 1; n["fullSeason"] = _searchedPack;
             }
-            var wrongScope = Release("Wrong.Scope", n => { Map(n); n["fullSeason"] = !Pack;
+            var wrongScope = Release("Wrong.Scope", n => { Map(n); n["fullSeason"] = !_searchedPack;
                 n["mappedEpisodeInfo"] = JsonSerializer.SerializeToNode(new[] { new { id = 12 } }); });
             return Json(JsonSerializer.Serialize(OnlyEpisode ? new[] { wrongScope } : Sonarr
-                ? new[] { Release("Original.Release", Map), wrongScope, Release(change: Map) }
-                : new[] { Release("Original.Release", Map), Release(change: Map) }));
+                ? new[] { Release(Pack && !_searchedPack ? "House.S01" : "Original.Release", Map), wrongScope, Release(CandidateTitle, Map) }
+                : new[] { Release("Original.Release", Map), Release(CandidateTitle, Map) }));
         }
         private JsonElement[] Files()
         {
@@ -539,13 +806,17 @@ public class HealthRecoveryTests
                 if (id is 9 or 10) node["customFormatScore"] = OtherEpisodeScore;
                 return JsonSerializer.SerializeToElement(node);
             }
-            var first = Imported || PartialImport ? File(8, "/library/Movie/new.mkv") : File(7, MovieTarget.LinkPath);
-            return Pack ? [first, Imported ? File(10, "/library/Movie/new-second.mkv") : File(9, "/library/Movie/second.mkv")] : [first];
+            var files = new List<JsonElement>();
+            var first = CurrentFileId(12);
+            if (first != 0) files.Add(File(first, first == 7 ? MovieTarget.LinkPath : "/library/Movie/new.mkv"));
+            var second = CurrentFileId(13);
+            if (Pack && second != 0) files.Add(File(second, second == 9 ? "/library/Movie/second.mkv" : "/library/Movie/new-second.mkv"));
+            return files.ToArray();
         }
         private HttpResponseMessage Episodes(HttpRequestMessage request)
         {
             var episodes = (Pack ? new[] { 12, 13 } : new[] { 12 }).Select(id => new
-            { id, seriesId = 1, episodeFileId = id == 12 ? 7 : 9, seasonNumber = 1, episodeNumber = id - 11 });
+            { id, seriesId = 1, episodeFileId = CurrentFileId(id), seasonNumber = 1, episodeNumber = id - 11 });
             var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(request.RequestUri!.Query);
             if (int.TryParse(query.GetValueOrDefault("episodeFileId"), out var fileId)) episodes = episodes.Where(e => e.episodeFileId == fileId);
             return Json(JsonSerializer.Serialize(episodes));
@@ -553,11 +824,14 @@ public class HealthRecoveryTests
         private object[] History()
         {
             if (!Grabbed) return [];
-            var grabbed = new { id = 1, movieId = 1, seriesId = 1, episodeId = 12, sourceTitle = "New.Release", eventType = "grabbed", downloadId = DownloadId, data = new { guid = "new-guid" } };
-            var imported = new { id = 2, movieId = 1, seriesId = 1, episodeId = 12, sourceTitle = "New.Release", eventType = "downloadFolderImported", downloadId = DownloadId };
-            if (Imported && Pack)
-                return [grabbed, imported, new { id = 3, seriesId = 1, episodeId = 13, sourceTitle = "New.Release", eventType = "downloadFolderImported", downloadId = DownloadId }];
-            return Imported || PartialImport ? [grabbed, imported] : [grabbed];
+            var records = new List<object>();
+            foreach (var episodeId in _searchedEpisodes)
+            {
+                records.Add(new { id = episodeId, movieId = 1, seriesId = 1, episodeId, sourceTitle = CandidateTitle, eventType = "grabbed", downloadId = DownloadId, data = new { guid = "new-guid" } });
+                if (Imported || (PartialImport && episodeId == _searchedEpisodes[0]))
+                    records.Add(new { id = 100 + episodeId, movieId = 1, seriesId = 1, episodeId, sourceTitle = CandidateTitle, eventType = "downloadFolderImported", downloadId = DownloadId });
+            }
+            return records.ToArray();
         }
         private static HttpResponseMessage Json(string value) => new(HttpStatusCode.OK) { Content = new StringContent(value) };
     }

@@ -26,31 +26,42 @@ internal static class HealthCheckQueries
             x.RepairStatus != HealthCheckResult.RepairAction.Replaced);
     }
 
+    // Keep saved recovery attempts actionable after cleanup; otherwise only mounted files are active issues.
     // Group before counting/paging. Prefer a confirmed failure as the action anchor,
     // then the newest check. Never merge unrelated NZBs by their display name.
     internal static IQueryable<HealthCheckResult> IssueResults(DbSet<HealthCheckResult> results) =>
-        results.FromSqlRaw("""
+        results.FromSql($"""
             SELECT result.* FROM "HealthCheckResults" AS result
             WHERE result.rowid IN (
                 SELECT rid FROM (
                     SELECT current.rowid AS rid, ROW_NUMBER() OVER (
-                        PARTITION BY COALESCE(file."NzbBlobId", current."DavItemId")
-                        ORDER BY current."Result", current."CreatedAt" DESC, current.rowid DESC
+                        PARTITION BY COALESCE(file."NzbBlobId", recovery."SourceNzbId", current."DavItemId")
+                        ORDER BY CASE WHEN recovery."DavItemId" IS NOT NULL THEN 0 ELSE 1 END,
+                            current."Result", current."CreatedAt" DESC, current.rowid DESC
                     ) AS position
                     FROM "HealthCheckResults" AS current
                     LEFT JOIN "DavItems" AS file ON file."Id" = current."DavItemId"
-                    WHERE current."Result" != 0 AND current."RepairStatus" != 4
-                    AND current.rowid = (
+                    LEFT JOIN "HealthRecoveries" AS recovery ON recovery."ResultId" = current."Id"
+                        AND recovery."State" != 'Replaced' AND recovery."TargetJson" IS NOT NULL
+                    WHERE ((file."Type" = {(int)DavItem.ItemType.UsenetFile} AND file."HistoryItemId" IS NULL)
+                        OR recovery."DavItemId" IS NOT NULL)
+                    AND current."Result" != 0 AND current."RepairStatus" != 4
+                    AND NOT EXISTS (
+                        SELECT 1 FROM "HealthRecoveries" AS retired WHERE retired."State" = 'Replaced'
+                        AND ((retired."Scope" = 'Episode' AND retired."DavItemId" = current."DavItemId")
+                            OR (retired."Scope" != 'Episode' AND retired."SourceNzbId" = file."NzbBlobId"))
+                    )
+                    AND (recovery."DavItemId" IS NOT NULL OR current.rowid = (
                         SELECT latest.rowid FROM "HealthCheckResults" AS latest
                         WHERE latest."DavItemId" = current."DavItemId"
                         ORDER BY latest."CreatedAt" DESC, latest.rowid DESC LIMIT 1
-                    )
+                    ))
                 ) WHERE position = 1
             )
             """);
 
-    // Recovery has a unique SourceNzbId and retains its initiating result even after
-    // file cleanup. Use that durable anchor, not one latest result per episode.
+    // Each recovery retains its initiating result even after cleanup. Episode repairs
+    // sharing one source remain separate records; full-season repairs have one anchor.
     internal static IQueryable<HealthCheckResult> RepairedResults(
         IQueryable<HealthCheckResult> results, IQueryable<HealthRecovery> recoveries) =>
         results.Where(result => recoveries.Any(recovery => recovery.State == "Replaced" &&

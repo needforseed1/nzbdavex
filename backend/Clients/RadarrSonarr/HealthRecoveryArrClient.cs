@@ -1,16 +1,18 @@
+using System.Net;
 using System.Text.Json;
 using NzbWebDAV.Utils;
 
 namespace NzbWebDAV.Clients.RadarrSonarr;
 
-/// <summary>Non-destructive, interactive Arr search/grab. Never calls RemoveAndSearch.</summary>
+/// <summary>Scoped Arr recovery, with persisted file snapshots before deletion and interactive search.</summary>
 public sealed class HealthRecoveryArrClient(string host, string apiKey, string kind, HttpClient? transport = null)
     : ArrClient(host, apiKey, transport)
 {
     public string Kind { get; } = kind;
     public sealed record Target(int MediaId, int FileId, string LinkPath, string? SceneName,
         int[] EpisodeIds, int[] EpisodeNumbers, int SeasonNumber, JsonElement File, JsonElement Profile,
-        bool SeasonPack = false, Target[]? SourceFiles = null, JsonElement[]? ComparisonFiles = null);
+        bool SeasonPack = false, Target[]? SourceFiles = null, JsonElement[]? ComparisonFiles = null,
+        bool DeleteBeforeSearch = false, Guid[]? SourceItemIds = null, Target[]? DeletionFiles = null);
 
     public async Task<List<Target>> ResolveAsync(IReadOnlySet<string> paths, CancellationToken ct)
     {
@@ -52,7 +54,7 @@ public sealed class HealthRecoveryArrClient(string host, string apiKey, string k
         return matches;
     }
 
-    public async Task<Target> ScopeTargetAsync(string originalNzbName, IReadOnlyList<Target> files, CancellationToken ct)
+    public async Task<Target> ScopeTargetAsync(string originalNzbName, IReadOnlyList<Target> files, CancellationToken ct, bool episodeOnly = false)
     {
         if (files.Count == 0 || files.Any(f => f.MediaId <= 0 || f.FileId <= 0)
             || files.Select(f => f.MediaId).Distinct().Count() != 1)
@@ -61,7 +63,19 @@ public sealed class HealthRecoveryArrClient(string host, string apiKey, string k
         if (Kind == "Radarr")
         {
             if (files.Count != 1) throw new InvalidOperationException("The movie NZB has ambiguous library coverage. No download was sent.");
-            return first with { SourceFiles = files.ToArray() };
+            return first with { SourceFiles = files.ToArray(), DeletionFiles = files.ToArray() };
+        }
+        if (episodeOnly)
+        {
+            if (files.Count != 1 || first.EpisodeIds.Length == 0 || first.EpisodeIds.Any(id => id <= 0))
+                throw new InvalidOperationException("Episode recovery requires exactly one imported file with known episode coverage.");
+            var actual = (await Get<JsonElement[]>($"/episode?seriesId={first.MediaId}", ct))
+                .Where(e => Number(e, "episodeFileId") == first.FileId).ToArray();
+            if (!actual.Select(e => Number(e, "id")).ToHashSet().SetEquals(first.EpisodeIds)
+                || actual.Any(e => Number(e, "seasonNumber") != first.SeasonNumber))
+                throw new InvalidOperationException("Sonarr's episode file changed while resolving recovery. Search again.");
+            return first with { SeasonPack = false, SourceFiles = files.ToArray(),
+                ComparisonFiles = [first.File], DeletionFiles = files.ToArray() };
         }
         var tag = FilenameMatcher.ParseEpisode(originalNzbName)
             ?? throw new InvalidOperationException("Cannot determine whether the original NZB is a season pack or episode. Recovery will not guess.");
@@ -81,11 +95,115 @@ public sealed class HealthRecoveryArrClient(string host, string apiKey, string k
             .Where(f => currentFileIds.Contains(Number(f, "id"))).ToArray();
         if (comparisonFiles.Length != currentFileIds.Count)
             throw new InvalidOperationException("Sonarr's current season files changed while resolving recovery. Search again.");
+        var deletionFiles = comparisonFiles.Select(file =>
+        {
+            var id = Number(file, "id");
+            var covered = episodes.Where(e => Number(e, "episodeFileId") == id).ToArray();
+            var path = Text(file, "path");
+            if (string.IsNullOrWhiteSpace(path))
+                throw new InvalidOperationException("Sonarr returned a season file without a path. Recovery cannot safely delete it.");
+            return new Target(first.MediaId, id, path, Text(file, "sceneName"),
+                covered.Select(e => Number(e, "id")).ToArray(), covered.Select(e => Number(e, "episodeNumber")).ToArray(),
+                first.SeasonNumber, file, first.Profile);
+        }).ToArray();
         return first with
         {
             EpisodeIds = ids.Order().ToArray(), EpisodeNumbers = episodes.Select(e => Number(e, "episodeNumber")).Order().ToArray(),
             SeasonPack = tag.Episode is null, SourceFiles = files.ToArray(), ComparisonFiles = comparisonFiles,
+            DeletionFiles = deletionFiles,
         };
+    }
+
+    // Re-read the selected scope before each deletion. IDs are saved before any mutation,
+    // so retrying after a timeout never deletes a newly imported replacement.
+    public async Task DeleteFilesAsync(Target target, CancellationToken ct)
+    {
+        var snapshots = target.DeletionFiles
+            ?? throw new InvalidOperationException("Recovery has no saved deletion scope. No files were deleted.");
+        if (snapshots.Length == 0 || snapshots.Any(f => f.MediaId != target.MediaId || f.FileId <= 0
+                || string.IsNullOrWhiteSpace(f.LinkPath)) || snapshots.Select(f => f.FileId).Distinct().Count() != snapshots.Length)
+            throw new InvalidOperationException("Recovery's saved deletion scope is invalid. No files were deleted.");
+        foreach (var snapshot in snapshots)
+        {
+            var current = await CurrentScopeFilesAsync(target, ct);
+            if (current.Any(file => !snapshots.Any(saved => saved.FileId == Number(file, "id")
+                    && saved.LinkPath == Text(file, "path"))))
+                throw new InvalidOperationException("Arr has a new or changed file in the recovery scope. It was not deleted; review the replacement before retrying.");
+            if (!current.Any(file => Number(file, "id") == snapshot.FileId)) continue;
+            var status = await Delete($"/{(Kind == "Radarr" ? "moviefile" : "episodefile")}/{snapshot.FileId}", ct: ct);
+            if (status != HttpStatusCode.NotFound && ((int)status < 200 || (int)status >= 300))
+                throw new HttpRequestException("Arr could not delete the original library file.", null, status);
+        }
+        if (!await IsMissingAsync(target, ct))
+            throw new InvalidOperationException("Arr still has an imported file in the recovery scope. No replacement search was started.");
+    }
+
+    public async Task<bool> IsMissingAsync(Target target, CancellationToken ct) =>
+        (await CurrentScopeFilesAsync(target, ct)).Length == 0;
+
+    public async Task<bool> HasReplacementFilesAsync(Target target, CancellationToken ct)
+    {
+        var originals = target.DeletionFiles
+            ?? throw new InvalidOperationException("Recovery has no saved original file scope.");
+        var files = await CurrentScopeFilesAsync(target, ct, requireComplete: true);
+        return files.Length > 0 && files.All(file => originals.All(original => original.FileId != Number(file, "id")));
+    }
+
+    private async Task<JsonElement[]> CurrentScopeFilesAsync(Target target, CancellationToken ct, bool requireComplete = false)
+    {
+        if (target.MediaId <= 0) throw new InvalidOperationException("Recovery has no valid Arr title.");
+        if (Kind == "Radarr")
+        {
+            var movie = await Get<JsonElement>($"/movie/{target.MediaId}", ct);
+            if (Number(movie, "id") != target.MediaId)
+                throw new InvalidOperationException("The recovery movie no longer exists in Radarr.");
+            var file = Object(movie, "movieFile");
+            if (Number(file, "id") <= 0)
+            {
+                if (Flag(movie, "hasFile") || Number(movie, "movieFileId") > 0)
+                    throw new InvalidOperationException("Radarr returned incomplete movie file information.");
+                return [];
+            }
+            return [file];
+        }
+        var series = await Get<JsonElement>($"/series/{target.MediaId}", ct);
+        if (Number(series, "id") != target.MediaId)
+            throw new InvalidOperationException("The recovery series no longer exists in Sonarr.");
+        var allEpisodes = await Get<JsonElement[]>($"/episode?seriesId={target.MediaId}", ct);
+        var requested = target.EpisodeIds.ToHashSet();
+        var episodes = allEpisodes.Where(e => requested.Contains(Number(e, "id"))).ToArray();
+        if (requested.Count == 0 || requested.Any(id => id <= 0) || episodes.Length != requested.Count
+            || episodes.Any(e => Number(e, "seasonNumber") != target.SeasonNumber)
+            || (target.SeasonPack && !allEpisodes.Where(e => Number(e, "seasonNumber") == target.SeasonNumber)
+                .Select(e => Number(e, "id")).ToHashSet().SetEquals(requested)))
+            throw new InvalidOperationException("Sonarr's episode coverage changed. Recovery cannot safely continue.");
+        if (episodes.Any(e => Object(e, "episodeFileId").ValueKind != JsonValueKind.Number
+                || Number(e, "episodeFileId") < 0 || (Flag(e, "hasFile") && Number(e, "episodeFileId") == 0)))
+            throw new InvalidOperationException("Sonarr returned incomplete episode file information.");
+        if (requireComplete && episodes.Any(e => Number(e, "episodeFileId") == 0)) return [];
+        var ids = episodes.Select(e => Number(e, "episodeFileId")).Where(id => id > 0).ToHashSet();
+        if (ids.Count == 0) return [];
+        // A multi-episode file must not be deleted if it also covers an episode outside the saved scope.
+        if (allEpisodes.Any(e => ids.Contains(Number(e, "episodeFileId")) && !requested.Contains(Number(e, "id"))))
+            throw new InvalidOperationException("A current episode file also covers episodes outside the recovery scope.");
+        var files = (await Get<JsonElement[]>($"/episodefile?seriesId={target.MediaId}", ct))
+            .Where(f => ids.Contains(Number(f, "id"))).ToArray();
+        if (files.Length != ids.Count || files.Any(f => string.IsNullOrWhiteSpace(Text(f, "path"))))
+            throw new InvalidOperationException("Sonarr's current episode files changed while checking recovery.");
+        return files;
+    }
+
+    public async Task<Target> RefreshProfileAsync(Target target, CancellationToken ct)
+    {
+        var title = await Get<JsonElement>($"/{(Kind == "Radarr" ? "movie" : "series")}/{target.MediaId}", ct);
+        var profileId = Number(title, "qualityProfileId");
+        if (target.MediaId <= 0 || Number(title, "id") != target.MediaId || profileId <= 0)
+            throw new InvalidOperationException("Arr cannot establish the recovery title's current quality profile.");
+        var profile = await Get<JsonElement>($"/qualityprofile/{profileId}", ct);
+        if (Number(profile, "id") != profileId || Object(profile, "items").ValueKind != JsonValueKind.Array
+            || Object(profile, "minFormatScore").ValueKind != JsonValueKind.Number)
+            throw new InvalidOperationException("Arr returned an incomplete recovery quality profile.");
+        return target with { Profile = profile };
     }
 
     public Task<JsonElement[]> SearchAsync(Target target, CancellationToken ct) => Get<JsonElement[]>(
@@ -112,11 +230,13 @@ public sealed class HealthRecoveryArrClient(string host, string apiKey, string k
         if (string.IsNullOrWhiteSpace(host) || port is < 1 or > 65535)
             return false;
         var urlBase = Text(Field("urlBase"), "value")?.Trim('/') ?? "";
+        var challenge = HealthRecoveryTargetProof.NewChallenge();
         var uri = new UriBuilder(Flag(Field("useSsl"), "value") ? "https" : "http", host, port,
             (urlBase.Length == 0 ? "" : "/" + urlBase) + "/api")
-        { Query = "mode=health_recovery_target&runId=" + runId };
+        { Query = $"mode=health_recovery_target&runId={runId}&challenge={challenge}" };
         using var request = new HttpRequestMessage(HttpMethod.Get, uri.Uri);
-        request.Headers.Add("X-Api-Key", apiKey);
+        request.Headers.Add(HealthRecoveryTargetProof.RequestHeader,
+            HealthRecoveryTargetProof.Request(apiKey, runId, challenge));
         using var response = await TransportClient.SendAsync(request, ct);
         if ((int)response.StatusCode >= 500) response.EnsureSuccessStatusCode();
         if (!response.IsSuccessStatusCode) return false;
@@ -124,7 +244,9 @@ public sealed class HealthRecoveryArrClient(string host, string apiKey, string k
         try
         {
             var result = await JsonSerializer.DeserializeAsync<JsonElement>(stream, cancellationToken: ct);
-            return Flag(result, "status") && Text(result, "runId") == runId.ToString();
+            return Flag(result, "status") && Text(result, "runId") == runId.ToString()
+                && HealthRecoveryTargetProof.Matches(HealthRecoveryTargetProof.Response(apiKey, runId, challenge),
+                    Text(result, "proof"));
         }
         catch (JsonException) { return false; }
     }
@@ -132,10 +254,22 @@ public sealed class HealthRecoveryArrClient(string host, string apiKey, string k
     public async Task<JsonElement[]> HistoryAsync(Target target, string? downloadId, CancellationToken ct)
     {
         var query = downloadId is not null ? "downloadId=" + Uri.EscapeDataString(downloadId)
-            : Kind == "Radarr" ? $"movieIds={target.MediaId}" : target.SeasonPack
-                ? $"seriesIds={target.MediaId}" : $"episodeId={target.EpisodeIds[0]}";
-        var history = await Get<JsonElement>($"/history?{query}&pageSize=1000&sortKey=date&sortDirection=descending", ct);
-        return Array(history, "records");
+            : Kind == "Radarr" ? $"movieIds={target.MediaId}" : $"seriesIds={target.MediaId}";
+        var records = new Dictionary<int, JsonElement>();
+        for (var page = 1; ; page++)
+        {
+            var history = await Get<JsonElement>($"/history?{query}&page={page}&pageSize=1000&sortKey=id&sortDirection=descending", ct);
+            var batch = Array(history, "records");
+            var added = 0;
+            foreach (var record in batch)
+                if (records.TryAdd(Number(record, "id"), record)) added++;
+            if (batch.Length > 0 && added == 0)
+                throw new InvalidOperationException("Arr history could not be read completely. Recovery will retry monitoring.");
+            if (batch.Length == 0 || page * 1000 >= Number(history, "totalRecords")) break;
+            if (page >= 100)
+                throw new InvalidOperationException("Arr history could not be read completely. Recovery will retry monitoring.");
+        }
+        return records.Values.ToArray();
     }
 
     public async Task<bool> StillOwnsFileAsync(Target target, CancellationToken ct, bool requireAll = false)

@@ -3,7 +3,8 @@ import type { HealthCheckStats } from "~/clients/backend-client.server";
 
 export type HealthStatsProps = {
     stats: HealthCheckStats[];
-    resolvedCount?: number | null;
+    attentionCount: number;
+    resolvedCount: number;
 }
 
 enum HealthResult {
@@ -12,14 +13,7 @@ enum HealthResult {
     Unverified = 2,
 }
 
-enum RepairAction {
-    None = 0,
-    Repaired = 1,
-    Deleted = 2,
-    ActionNeeded = 3,
-}
-
-export function HealthStats({ stats, resolvedCount = null }: HealthStatsProps) {
+export function HealthStats({ stats, attentionCount, resolvedCount }: HealthStatsProps) {
     // Calculate totals from HealthCheckStats array
     const totalChecked = stats
         .reduce((sum, stat) => sum + stat.count, 0);
@@ -29,11 +23,10 @@ export function HealthStats({ stats, resolvedCount = null }: HealthStatsProps) {
     const unverified = stats
         .filter(stat => stat.result === HealthResult.Unverified)
         .reduce((sum, stat) => sum + stat.count, 0);
-    const attention = stats.filter(stat => stat.repairStatus === RepairAction.ActionNeeded)
-        .reduce((sum, stat) => sum + stat.count, 0);
 
     const getPercentage = (count: number) => {
-        return totalChecked > 0 ? Math.round((count / totalChecked) * 100) : 0;
+        const percentage = totalChecked > 0 ? Math.round((count / totalChecked) * 100) : 0;
+        return count > 0 && percentage === 0 ? "<1" : percentage.toString();
     };
 
     return (
@@ -41,7 +34,7 @@ export function HealthStats({ stats, resolvedCount = null }: HealthStatsProps) {
             <div className={styles.header}>
                 <h3 className={styles.title}>Overview</h3>
                 <div className={styles.statusIndicator}>
-                    <span className={styles.statusLabel}>Last 30 Days</span>
+                    <span className={styles.statusLabel}>Checks: last 30 days</span>
                 </div>
             </div>
 
@@ -59,18 +52,17 @@ export function HealthStats({ stats, resolvedCount = null }: HealthStatsProps) {
                     </div>
                 </div>
 
-                <div className={styles.statCard}>
+                <div className={styles.statCard} title="File checks that could not finish in the last 30 days; not a count of damaged NZBs">
                     <div className={styles.statNumber}>{unverified}</div>
-                    <div className={styles.statLabel}>Incomplete ({getPercentage(unverified)}%)</div>
+                    <div className={styles.statLabel}>Incomplete checks ({getPercentage(unverified)}%)</div>
                 </div>
-                <div className={styles.statCard}>
-                    <div className={styles.statNumber}>{attention}</div>
+                <div className={styles.statCard} title="NZBs currently listed under Health issues">
+                    <div className={styles.statNumber}>{attentionCount}</div>
                     <div className={styles.statLabel}>Needs attention</div>
                 </div>
 
-                <div className={styles.statCard} title="NZBs confirmed fixed">
-                    {/* Supplied by future fix tracking; legacy searches are not confirmed fixes. */}
-                    <div className={styles.statNumber}>{resolvedCount ?? "—"}</div>
+                <div className={styles.statCard} title="Confirmed NZB replacements, matching the Repaired / replaced list">
+                    <div className={styles.statNumber}>{resolvedCount}</div>
                     <div className={styles.statLabel}>Resolved</div>
                 </div>
             </div>

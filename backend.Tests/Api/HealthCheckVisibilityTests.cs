@@ -204,9 +204,212 @@ public class HealthCheckVisibilityTests
         var second = await db.AddFile("same-title");
         await db.AddResult(first, HealthResult.Unhealthy);
         await db.AddResult(second, HealthResult.Unhealthy);
-        db.Items.Remove(first);
         await db.SaveChangesAsync();
         Assert.Equal(2, await HealthCheckQueries.IssueResults(db.Results).CountAsync());
+    }
+
+    [Fact]
+    public async Task RemovedBrokenEpisodeClearsActiveIssueWithoutClaimingHealthyOrReplaced()
+    {
+        await using var db = await TestDatabase.Create();
+        var source = Guid.NewGuid();
+        var broken = await db.AddFile("season/episode-12");
+        var healthy = await db.AddFile("season/episode-13");
+        broken.NzbBlobId = healthy.NzbBlobId = source;
+        var failure = await db.AddResult(broken, HealthResult.Unhealthy);
+        await db.AddResult(healthy, HealthResult.Healthy);
+        Assert.Equal(failure.Id, (await HealthCheckQueries.IssueResults(db.Results).SingleAsync()).Id);
+
+        db.Items.Remove(broken); // Unlinked-file cleanup after an external Sonarr replacement.
+        await db.SaveChangesAsync();
+
+        Assert.Empty(await HealthCheckQueries.IssueResults(db.Results).ToListAsync());
+        Assert.Equal(healthy.Id, (await db.Items.SingleAsync()).Id);
+        var recorded = await HealthCheckQueries.VisibleResults(db.Results, true).SingleAsync(x => x.Id == failure.Id);
+        Assert.Equal(HealthResult.Unhealthy, recorded.Result);
+        Assert.Equal(RepairAction.None, recorded.RepairStatus);
+        Assert.Empty(await HealthCheckQueries.RepairedResults(db.Results, db.Recoveries).ToListAsync());
+    }
+
+    [Fact]
+    public async Task CleanupChoosesRemainingFailedEpisodeBeforeGroupingAndPaging()
+    {
+        await using var db = await TestDatabase.Create();
+        var source = Guid.NewGuid();
+        var removed = await db.AddFile("season/episode-12");
+        var remaining = await db.AddFile("season/episode-13");
+        removed.NzbBlobId = remaining.NzbBlobId = source;
+        await db.AddResult(removed, HealthResult.Unhealthy, seconds: 10);
+        var failure = await db.AddResult(remaining, HealthResult.Unhealthy);
+        db.Items.Remove(removed);
+        await db.SaveChangesAsync();
+
+        var issues = HealthCheckQueries.IssueResults(db.Results);
+        Assert.Equal(1, await issues.CountAsync());
+        var row = await issues.OrderByDescending(x => x.CreatedAt).Take(1).SingleAsync();
+        Assert.Equal(failure.Id, row.Id);
+        var page = await GetHealthCheckHistoryController.EnrichIssueGroups(
+            [new(row.Id, row.CreatedAt, row.DavItemId, row.Path, row.Result, row.RepairStatus,
+                row.Message, row.Details, source, null)], db.Items, db.Results);
+        Assert.Equal([remaining.Id], page.Single().IssueGroup!.FileIds);
+        Assert.Single(page.Single().IssueGroup!.Files);
+    }
+
+    [Fact]
+    public async Task HistoryCopiesAndDirectoriesAreNotActionableIssues()
+    {
+        await using var db = await TestDatabase.Create();
+        var history = await db.AddFile("history-copy");
+        history.HistoryItemId = Guid.NewGuid();
+        var directory = await db.AddFile("directory", DavItem.ItemType.Directory);
+        await db.AddResult(history, HealthResult.Unhealthy);
+        await db.AddResult(directory, HealthResult.Unverified);
+
+        Assert.Empty(await HealthCheckQueries.IssueResults(db.Results).ToListAsync());
+        Assert.Equal(2, await db.Results.CountAsync());
+    }
+
+    [Fact]
+    public async Task SavedEpisodeRecoveryRemainsActionableAfterCleanupUntilConfirmed()
+    {
+        await using var db = await TestDatabase.Create();
+        var source = Guid.NewGuid();
+        var episode = await db.AddFile("season/episode-12");
+        var sibling = await db.AddFile("season/episode-13");
+        episode.NzbBlobId = sibling.NzbBlobId = source;
+        var result = await db.AddResult(episode, HealthResult.Unhealthy);
+        await db.AddResult(sibling, HealthResult.Unhealthy, seconds: 10);
+        var recovery = new HealthRecovery { DavItemId = episode.Id, ResultId = result.Id,
+            SourceNzbId = source, Scope = "Episode", State = "NoMatch", TargetJson = "{}" };
+        db.Recoveries.Add(recovery);
+        db.Items.Remove(episode);
+        await db.SaveChangesAsync();
+
+        Assert.Equal(result.Id, (await HealthCheckQueries.IssueResults(db.Results).SingleAsync()).Id);
+        recovery.State = "Replaced";
+        result.RepairStatus = RepairAction.Replaced;
+        await db.SaveChangesAsync();
+        Assert.Equal(sibling.Id, (await HealthCheckQueries.IssueResults(db.Results).SingleAsync()).DavItemId);
+        Assert.Equal(result.Id, (await HealthCheckQueries.RepairedResults(db.Results, db.Recoveries).SingleAsync()).Id);
+    }
+
+    [Fact]
+    public async Task EpisodeReplacementExcludesRetainedOriginalFromSiblingDamageAndRecheck()
+    {
+        await using var db = await TestDatabase.Create();
+        var source = Guid.NewGuid();
+        var repaired = await db.AddFile("season/episode-12");
+        var remaining = await db.AddFile("season/episode-13");
+        repaired.NzbBlobId = remaining.NzbBlobId = source;
+        var original = await db.AddResult(repaired, HealthResult.Unhealthy, article: "repaired-article");
+        original.RepairStatus = RepairAction.Replaced;
+        // An unverified attempt can retain evidence without receiving the Replaced marker.
+        await db.AddResult(repaired, HealthResult.Unverified, article: "retired-evidence");
+        var failure = await db.AddResult(remaining, HealthResult.Unhealthy, article: "remaining-article");
+        db.Recoveries.Add(new HealthRecovery { DavItemId = repaired.Id, ResultId = original.Id,
+            SourceNzbId = source, Scope = "Episode", State = "Replaced" });
+        await db.SaveChangesAsync();
+
+        var page = await GetHealthCheckHistoryController.EnrichIssueGroups(
+            [new(failure.Id, failure.CreatedAt, failure.DavItemId, failure.Path, failure.Result,
+                failure.RepairStatus, failure.Message, failure.Details, source, null)],
+            db.Items, db.Results, recoveries: db.Recoveries);
+        var group = Assert.Single(page).IssueGroup!;
+        Assert.Equal([remaining.Id], group.FileIds);
+        Assert.Equal(remaining.Id, Assert.Single(group.Files).DavItemId);
+        Assert.Equal(["remaining-article"], group.Files[0].MissingArticleIds);
+        Assert.Equal(1, group.ConfirmedMissingArticles);
+        Assert.Equal(1, group.RecordedFailedChecks);
+        Assert.Equal(failure.Id, (await HealthCheckQueries.IssueResults(db.Results).SingleAsync()).Id);
+        await db.AddResult(remaining, HealthResult.Healthy, seconds: 10);
+        Assert.Empty(await HealthCheckQueries.IssueResults(db.Results).ToListAsync());
+    }
+
+    [Theory]
+    [InlineData("Monitoring")]
+    [InlineData("NoMatch")]
+    public async Task CleanedRecoveryAnchorStillIncludesLivingSeasonFilesForRecheck(string state)
+    {
+        await using var db = await TestDatabase.Create();
+        var source = Guid.NewGuid();
+        var removed = await db.AddFile("season/episode-12");
+        var remaining = await db.AddFile("season/episode-13");
+        removed.NzbBlobId = remaining.NzbBlobId = source;
+        var failure = await db.AddResult(removed, HealthResult.Unhealthy, article: "pending-article");
+        await db.AddResult(remaining, HealthResult.Unhealthy, article: "remaining-article");
+        db.Recoveries.Add(new HealthRecovery { DavItemId = removed.Id, ResultId = failure.Id,
+            SourceNzbId = source, Scope = "Episode", State = state, TargetJson = "{}" });
+        db.Items.Remove(removed);
+        await db.SaveChangesAsync();
+
+        var anchor = await HealthCheckQueries.IssueResults(db.Results).SingleAsync();
+        Assert.Equal(failure.Id, anchor.Id);
+        var page = await GetHealthCheckHistoryController.EnrichIssueGroups(
+            [new(anchor.Id, anchor.CreatedAt, anchor.DavItemId, anchor.Path, anchor.Result,
+                anchor.RepairStatus, anchor.Message, anchor.Details, null, null)],
+            db.Items, db.Results, recoveries: db.Recoveries);
+        var group = Assert.Single(page).IssueGroup!;
+        Assert.Equal([remaining.Id], group.FileIds);
+        Assert.Equal(2, group.Files.Count);
+        Assert.Equal(2, group.ConfirmedMissingArticles);
+    }
+
+    [Fact]
+    public async Task CleanedEpisodeRepairsKeepSharedSourceIdentityAndAllPendingDetails()
+    {
+        await using var db = await TestDatabase.Create();
+        var source = Guid.NewGuid();
+        var first = await db.AddFile("season/episode-12");
+        var second = await db.AddFile("season/episode-13");
+        var healthy = await db.AddFile("season/episode-14");
+        first.NzbBlobId = second.NzbBlobId = healthy.NzbBlobId = source;
+        var firstResult = await db.AddResult(first, HealthResult.Unhealthy, article: "first-pending-article");
+        var secondResult = await db.AddResult(second, HealthResult.Unhealthy, article: "second-pending-article", seconds: 1);
+        await db.AddResult(healthy, HealthResult.Healthy);
+        db.Recoveries.AddRange(
+            new HealthRecovery { DavItemId = first.Id, ResultId = firstResult.Id,
+                SourceNzbId = source, Scope = "Episode", State = "Monitoring", TargetJson = "{}" },
+            new HealthRecovery { DavItemId = second.Id, ResultId = secondResult.Id,
+                SourceNzbId = source, Scope = "Episode", State = "NoMatch", TargetJson = "{}" });
+        db.Items.RemoveRange(first, second);
+        await db.SaveChangesAsync();
+
+        var anchor = await HealthCheckQueries.IssueResults(db.Results).SingleAsync();
+        var page = await GetHealthCheckHistoryController.EnrichIssueGroups(
+            [new(anchor.Id, anchor.CreatedAt, anchor.DavItemId, anchor.Path, anchor.Result,
+                anchor.RepairStatus, anchor.Message, anchor.Details, null, null)],
+            db.Items, db.Results, recoveries: db.Recoveries);
+
+        var item = Assert.Single(page);
+        Assert.Equal(source, item.NzbBlobId); // Lets the UI associate both independent recovery rows.
+        Assert.Null(item.NzbName); // Source identity does not invent retained NZB metadata.
+        var group = item.IssueGroup!;
+        Assert.Equal([healthy.Id], group.FileIds);
+        Assert.Equal(2, group.ConfirmedMissingArticles);
+        Assert.Equal(2, group.RecordedFailedChecks);
+        Assert.Contains(group.Files, x => x.DavItemId == first.Id);
+        Assert.Contains(group.Files, x => x.DavItemId == second.Id);
+    }
+
+    [Fact]
+    public async Task SeparateEpisodeRepairsRemainSeparateInRepairedListAfterCleanup()
+    {
+        await using var db = await TestDatabase.Create();
+        var source = Guid.NewGuid();
+        for (var episode = 1; episode <= 2; episode++)
+        {
+            var file = await db.AddFile($"season/episode-{episode}");
+            file.NzbBlobId = source;
+            var result = await db.AddResult(file, HealthResult.Unhealthy);
+            result.RepairStatus = RepairAction.Replaced;
+            db.Recoveries.Add(new HealthRecovery { DavItemId = file.Id, ResultId = result.Id,
+                SourceNzbId = source, Scope = "Episode", State = "Replaced" });
+        }
+        await db.SaveChangesAsync();
+        db.Items.RemoveRange(await db.Items.ToListAsync());
+        await db.SaveChangesAsync();
+        Assert.Equal(2, await HealthCheckQueries.RepairedResults(db.Results, db.Recoveries).CountAsync());
+        Assert.Empty(await HealthCheckQueries.IssueResults(db.Results).ToListAsync());
     }
 
     [Fact]
@@ -259,9 +462,9 @@ public class HealthCheckVisibilityTests
             return db;
         }
 
-        public async Task<DavItem> AddFile(string name)
+        public async Task<DavItem> AddFile(string name, DavItem.ItemType type = DavItem.ItemType.UsenetFile)
         {
-            var item = new DavItem { Id = Guid.NewGuid(), IdPrefix = "test", Name = name, Path = $"/content/{name}", Type = DavItem.ItemType.UsenetFile };
+            var item = new DavItem { Id = Guid.NewGuid(), IdPrefix = "test", Name = name, Path = $"/content/{name}", Type = type };
             Items.Add(item);
             await SaveChangesAsync();
             return item;

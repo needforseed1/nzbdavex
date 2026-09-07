@@ -56,7 +56,9 @@ internal static class HealthRecoverySelection
                     || !mapped.SetEquals(target.EpisodeIds) || Flag(release, "fullSeason") != target.SeasonPack) continue;
                 if (target.SeasonPack && Number(release, "mappedSeasonNumber") != target.SeasonNumber) continue;
             }
-            if ((target.ComparisonFiles ?? [target.File]).Any(file => !CanImportWithoutDowngrade(release, file, target.Profile))) continue;
+            if (target.DeleteBeforeSearch
+                ? !MeetsProfileRequirements(release, target.Profile)
+                : (target.ComparisonFiles ?? [target.File]).Any(file => !CanImportWithoutDowngrade(release, file, target.Profile))) continue;
             var rejections = Object(release, "rejections");
             if (rejections.ValueKind != JsonValueKind.Array || Flag(release, "temporarilyRejected")) continue;
             var messages = rejections.EnumerateArray().ToArray();
@@ -65,6 +67,16 @@ internal static class HealthRecoverySelection
             return release;
         }
         return null;
+    }
+
+    internal static bool MeetsProfileRequirements(JsonElement release, JsonElement profile)
+    {
+        var qualityId = Number(Object(Object(release, "quality"), "quality"), "id");
+        if (qualityId <= 0 || Object(release, "customFormatScore").ValueKind != JsonValueKind.Number
+            || Number(release, "customFormatScore") < Number(profile, "minFormatScore")) return false;
+        return Array(profile, "items").Any(group => Flag(group, "allowed")
+            && (Array(group, "items") is { Length: > 0 } children ? children : [group])
+                .Any(item => Flag(item, "allowed") && Number(Object(item, "quality"), "id") == qualityId));
     }
 
     internal static bool CanImportWithoutDowngrade(JsonElement release, JsonElement file, JsonElement profile)
@@ -110,9 +122,9 @@ internal static class HealthRecoverySelection
     {
         if (!Flag(settings, "enableCompletedDownloadHandling"))
             throw new InvalidOperationException("Enable Completed Download Handling in Arr before requesting recovery.");
-        if (Object(settings, "autoRedownloadFailed").ValueKind != JsonValueKind.False
-            && Object(settings, "autoRedownloadFailedFromInteractiveSearch").ValueKind != JsonValueKind.False)
-            throw new InvalidOperationException("Disable Arr's automatic redownload of failed interactive searches for manual recovery. No settings were changed or download sent.");
+        if (!Flag(settings, "autoRedownloadFailed")
+            || !Flag(settings, "autoRedownloadFailedFromInteractiveSearch"))
+            throw new InvalidOperationException("Enable Redownload Failed and Redownload Failed from Interactive Search in Arr so failed replacements can be retried automatically. No settings were changed or download sent.");
     }
 
     public static async Task<int> SelectDownloadClientAsync(IEnumerable<JsonElement> clients,

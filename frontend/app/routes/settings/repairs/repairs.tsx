@@ -10,9 +10,9 @@ type RepairsSettingsProps = {
 
 export function RepairsSettings({ config, setNewConfig }: RepairsSettingsProps) {
     const set = (key: string, value: string) => setNewConfig(current => ({ ...current, [key]: value }));
+    const automaticRepairs = config["repair.auto-recovery-enabled"] === "true";
     const windowEnabled = config["repair.window.enabled"] === "true";
     return <div className={styles.container}>
-        <p>Check article availability while keeping your files and library links. Missing articles are reported for attention; checks do not delete files or request replacements.</p>
         <Form.Check type="switch" id="health-enabled" label="Enable automatic health checks"
             checked={config["repair.enable"] === "true"}
             onChange={e => set("repair.enable", String(e.target.checked))} />
@@ -21,14 +21,14 @@ export function RepairsSettings({ config, setNewConfig }: RepairsSettingsProps) 
             <Form.Control className={styles.input} type="number" min={1} max={64}
                 value={config["repair.connections"] ?? "2"}
                 onChange={e => set("repair.connections", e.target.value)} />
-            <Form.Text>Shared across all providers, manual rechecks, and retries. Checks pause while playback or download processing is active. Download-time verification keeps its own limits.</Form.Text>
+            <Form.Text>Shared across providers. Checks pause during playback and downloads.</Form.Text>
         </Form.Group>
         <Form.Group className="mt-3" controlId="health-interval">
             <Form.Label>Recheck available files every (days)</Form.Label>
             <Form.Control className={styles.input} type="number" min={1} max={365}
                 value={config["repair.interval-days"] ?? "7"}
                 onChange={e => set("repair.interval-days", e.target.value)} />
-            <Form.Text>Measured from the last successful check, including import checks, regardless of release age. Changing this recalculates existing dates. Unverified checks retry after 1 hour; missing articles after 24 hours.</Form.Text>
+            <Form.Text>Unverified files retry after 1 hour; missing articles after 24 hours.</Form.Text>
         </Form.Group>
         <Form.Check className="mt-3" type="switch" id="health-window" label="Only check during specified hours"
             checked={windowEnabled} onChange={e => set("repair.window.enabled", String(e.target.checked))} />
@@ -47,15 +47,27 @@ export function RepairsSettings({ config, setNewConfig }: RepairsSettingsProps) 
                 <Form.Label>Timezone</Form.Label>
                 <Form.Control className={styles.input} value={config["repair.window.timezone"] ?? "UTC"}
                     placeholder="Europe/Oslo" onChange={e => set("repair.window.timezone", e.target.value)} />
-                <Form.Text>Use a timezone such as Europe/Oslo or UTC. Overnight windows are supported. Checks pause at closing time and resume from saved progress. Start and end must differ.</Form.Text>
+                <Form.Text>For example, Europe/Oslo or UTC. Overnight windows are supported.</Form.Text>
             </Form.Group>
         </>}
         <hr />
+        <Form.Check type="switch" id="health-auto-recovery" label="Automatic repairs"
+            checked={automaticRepairs} onChange={e => set("repair.auto-recovery-enabled", String(e.target.checked))} />
+        <p className="mt-2">Delete damaged files and find replacements through Sonarr/Radarr.</p>
+        {automaticRepairs && <Form.Group className="mb-3" controlId="health-recovery-scope">
+            <Form.Label>For season packs, replace</Form.Label>
+            <Form.Select className={styles.input}
+                value={(config["repair.recovery-scope"] ?? "episode").toLowerCase()}
+                onChange={e => set("repair.recovery-scope", e.target.value)}>
+                <option value="episode">Damaged episodes only</option>
+                <option value="season-pack">The entire season</option>
+            </Form.Select>
+        </Form.Group>}
         <Form.Group controlId="library-dir-input">
             <Form.Label>Library Directory</Form.Label>
             <Form.Control className={styles.input} value={config["media.library-dir"] ?? ""}
                 onChange={e => set("media.library-dir", e.target.value)} />
-            <Form.Text>The organized library containing imported symlinks or STRM files. Used by library maintenance; health checks do not require it.</Form.Text>
+            <Form.Text>Folder containing your imported symlinks or STRM files.</Form.Text>
         </Form.Group>
     </div>;
 }

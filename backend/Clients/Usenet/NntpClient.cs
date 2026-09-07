@@ -326,7 +326,7 @@ public abstract class NntpClient : INntpClient
         }
 
         var processed = 0;
-        var anyMissing = false;
+        var indeterminate = new List<string>();
         await foreach (var result in StatsPipelinedAsync(segmentIds, depth, cancellationToken)
                            .WithCancellation(cancellationToken).ConfigureAwait(false))
         {
@@ -336,18 +336,25 @@ public abstract class NntpClient : INntpClient
                 continue;
             }
 
-            anyMissing = true;
-            break;
+            if (result.Indeterminate)
+            {
+                indeterminate.Add(result.SegmentId);
+                continue;
+            }
+
+            throw new UsenetArticleNotFoundException(result.SegmentId);
         }
 
-        if (anyMissing)
+        if (indeterminate.Count > 0)
         {
-            var verifiedPrefix = processed;
-            var remaining = segmentIds.Skip(verifiedPrefix);
-            var fallbackProgress = progress == null
+            // A single lane needs the same provider recovery as parallel lanes.
+            // Ordinary STAT may skip unavailable providers and cannot establish
+            // a missing verdict for articles they have not answered for.
+            var recoveryProgress = progress == null
                 ? null
-                : new InlineProgress<int>(x => progress.Report(verifiedPrefix + x));
-            await CheckAllSegmentsAsync(remaining, fallbackConcurrency, fallbackProgress, cancellationToken)
+                : new InlineProgress<int>(x => progress.Report(processed + x));
+            await ResolveIndeterminateSegmentsAsync(
+                    indeterminate.Distinct().ToArray(), depth, recoveryProgress, cancellationToken)
                 .ConfigureAwait(false);
         }
     }

@@ -31,7 +31,7 @@ public static class SettingsRegistry
       "variants.replay-strategy":"closest-to-click","variants.fallback-on-failure":"true","variants.eviction-strategy":"lru",
       "variants.eviction-active-grace-seconds":"60","preflight.mode":"off","preflight.max-attempts":"20",
       "preflight.verify-sample-count":"3","preflight.ttl-seconds":"120","preflight.indexer-max-wait-seconds":"5",
-      "repair.enable":"false","repair.connections":"2","repair.interval-days":"7","repair.window.enabled":"false",
+      "repair.auto-recovery-enabled":"false","repair.recovery-scope":"episode","repair.enable":"false","repair.connections":"2","repair.interval-days":"7","repair.window.enabled":"false",
       "repair.window.start":"01:00","repair.window.end":"07:00","repair.window.timezone":"UTC",
       "db.is-startup-vacuum-enabled":"false","maintenance.remove-orphaned-schedule-enabled":"false",
       "maintenance.remove-orphaned-schedule-time":"0","api.nzb-backup-enabled":"false","api.nzb-backup-location":"",
@@ -99,6 +99,7 @@ public static class SettingsRegistry
         ["variants.replay-strategy"] = ["closest-to-click", "largest", "smallest"],
         ["variants.eviction-strategy"] = ["lru", "largest-first", "smallest-first", "never"],
         ["preflight.mode"] = ["off", "light", "standard", "full"],
+        ["repair.recovery-scope"] = ["episode", "season-pack"],
     };
 
     internal static bool TryGetValidationDefault(string key, out string defaultValue)

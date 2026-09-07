@@ -2,6 +2,8 @@ import type { Route } from "./+types/route";
 import styles from "./route.module.css";
 import { backendClient, type HealthCheckQueueResponse, type HealthCheckHistoryResponse, type HealthCheckResult } from "~/clients/backend-client.server";
 import { HealthStats } from "./components/health-stats/health-stats";
+import { RecoveryModal } from "./components/recovery-modal";
+import { recoveryRequest, type RecoveryPreview } from "./recovery-selection";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { connectWebsocket, receiveMessage } from "~/utils/websocket-util";
 import { Alert, Button, Form, ProgressBar, Table } from "react-bootstrap";
@@ -32,11 +34,22 @@ export async function loader() {
 
 const date = (value: string | null) => value ? new Date(value).toLocaleString() : "Never";
 const recoveryLabel = (state: string) => ({
-    Queued: "Replacement search queued", Searching: "Searching for a replacement…",
-    Submitting: "Sending replacement to Arr…", Monitoring: "Waiting for replacement to finish",
-    Attention: "Replacement needs attention", Failed: "Replacement failed",
-    NoMatch: "No suitable replacement found", Partial: "Replacement incomplete", Replaced: "Repaired",
+    Queued: "Queued", Deleting: "Preparing replacement…", Searching: "Searching…",
+    Submitting: "Submitting…", Monitoring: "Waiting for import",
+    Attention: "Needs attention", Failed: "Repair failed",
+    NoMatch: "No replacement found", Partial: "Replacement incomplete", Replaced: "Repaired",
 }[state] ?? "Replacement in progress");
+
+const needsAttention = (state: string) => ["Failed", "Attention", "Partial", "NoMatch"].includes(state);
+
+function recoveryReason(message: string) {
+    if (message.startsWith("No Arr file matches the library path."))
+        return "No matching file found in Arr. Check library path mappings.";
+    return message
+        .replace(/ No library files were removed\.$/, "")
+        .replace(/ No files were deleted\.$/, "")
+        .replace(/ Selected library files may already be removed\. Retry uses the saved target\.$/, "");
+}
 
 function NzbName({ path }: { path: string }) {
     const parts = path.split("/").filter(Boolean);
@@ -45,80 +58,94 @@ function NzbName({ path }: { path: string }) {
     return <span title={path}>{name}</span>;
 }
 
-function HealthActionIcon({ action }: { action: "details" | "recheck" | "download" }) {
+function HealthActionIcon({ action }: { action: "recheck" | "replacement" }) {
     return <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-        strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-        {action === "details" && <><circle cx="12" cy="12" r="9" /><path d="M12 11v6M12 7h.01" /></>}
+        strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
         {action === "recheck" && <><path d="M20 7h-5m5 0V2M4 17h5m-5 0v5" /><path d="M20 7a9 9 0 0 0-15-2M4 17a9 9 0 0 0 15 2" /></>}
-        {action === "download" && <><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5" /></>}
+        {action === "replacement" && <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94L14.7 6.3Z" />}
     </svg>;
 }
 
-function HealthResultRow({ item, busy, recheck, recovery, recover }: {
+function HealthResultRow({ item, busy, recheck, recovery, recover, relatedRecoveries = [], retryRecovery }: {
     item: HealthCheckResult; busy: boolean; recheck: () => void; recovery?: Recovery; recover: () => void;
+    relatedRecoveries?: Recovery[]; retryRecovery?: (resultId: string) => void;
 }) {
     const [expanded, setExpanded] = useState(false);
     const detailsId = `health-details-${item.id}`;
     const details = item.details;
     const group = item.issueGroup;
+    const hasRecheckFiles = group === undefined || group === null || group.fileIds.length > 0;
     const replaced = recovery?.state === "Replaced" || item.repairStatus === 4;
-    const successMessage = "Replacement verified and imported.";
+    const otherRecoveries = relatedRecoveries.filter(job => job.runId !== recovery?.runId);
+    const statusLabel = relatedRecoveries.length > 1
+        ? `${relatedRecoveries.length} episode repairs · ${relatedRecoveries.filter(job => job.state === "Replaced").length} repaired · ${relatedRecoveries.filter(job => job.canRetry || job.state === "Attention").length} need attention`
+        : recovery ? recoveryLabel(recovery.state)
+        : relatedRecoveries.length === 1 ? recoveryLabel(relatedRecoveries[0].state)
+        : replaced ? "Repaired" : "Details";
     return <>
         <tr>
-            <td style={{ overflowWrap: "anywhere" }}><NzbName path={item.path} /></td>
-            <td>{date(item.createdAt)}</td>
-            <td><div className={styles.reasonSummary}>
-                {!replaced && item.result === 2 && <strong>Unverified. </strong>}
-                {replaced ? successMessage : group && group.confirmedMissingArticles > 0
-                    ? `${group.confirmedMissingArticles.toLocaleString()} missing articles across ${group.files.length.toLocaleString()} files`
-                    : item.result === 2 ? "Check incomplete. Try rechecking." : "Missing articles found."}</div>
-                {recovery && <div className="mt-2" role="status">
-                    {!replaced && <div><strong>{recoveryLabel(recovery.state)}</strong>
-                        {["Failed", "Attention", "Partial", "NoMatch"].includes(recovery.state) && <> — see Details</>}</div>}
-                    {recovery.releaseTitle && <small style={{ overflowWrap: "anywhere" }}>Replacement: {recovery.releaseTitle}</small>}
+            <td style={{ overflowWrap: "anywhere" }}>{recovery?.scope === "Episode"
+                ? <span title={item.path}>{item.path.split("/").at(-1)}</span> : <NzbName path={item.path} />}</td>
+            <td>
+                {!replaced && <div className={styles.reasonSummary}>
+                    {item.result === 2 ? "Unverified" : group && group.confirmedMissingArticles > 0
+                        ? `${group.confirmedMissingArticles.toLocaleString()} missing articles${group.files.length > 1 ? ` · ${group.files.length} files` : ""}`
+                        : "Missing articles"}
                 </div>}
-            </td>
-            <td><div className="d-flex flex-wrap gap-2">
-                {item.result === 1 && !replaced && (!recovery || recovery.canRetry) && <Button size="sm" variant="outline-warning"
-                    disabled={busy} onClick={recover}
-                    title="Find a replacement in Arr. Your existing files are kept until it succeeds.">
-                    {recovery ? "Retry replacement" : "Find replacement"}
-                </Button>}
-                <button type="button" className={styles.iconButton}
-                    aria-label={expanded ? "Hide details" : "Show details"} title={expanded ? "Hide details" : "Show details"}
+                <button type="button" className={styles.detailsToggle}
+                    aria-label={`${statusLabel} — ${expanded ? "Hide details" : "Show details"}`}
                     aria-expanded={expanded} aria-controls={detailsId}
-                    onClick={() => setExpanded(value => !value)}><HealthActionIcon action="details" /></button>
-                {recovery?.state !== "Replaced" && item.repairStatus !== 1 && item.repairStatus !== 2 && item.repairStatus !== 4 && <button type="button"
-                    className={styles.iconButton} aria-label={group ? "Recheck all files in this NZB" : "Recheck"}
-                    title={group ? "Recheck all files in this NZB" : "Recheck"}
-                    disabled={busy} onClick={recheck}><HealthActionIcon action="recheck" /></button>}
-                {item.nzbBlobId
-                    ? <a className={styles.iconButton} download
-                        aria-label="Download NZB" title="Download NZB"
-                        href={`/api/download-nzb?nzbBlobId=${encodeURIComponent(item.nzbBlobId)}`}><HealthActionIcon action="download" /></a>
-                    : <span title="The original NZB is no longer available."><button type="button"
-                        className={styles.iconButton} aria-label="NZB unavailable" disabled><HealthActionIcon action="download" /></button></span>}
+                    onClick={() => setExpanded(value => !value)}>
+                    {statusLabel}
+                    <svg className={`${styles.detailsChevron} ${expanded ? styles.detailsChevronOpen : ""}`}
+                        viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                </button>
+            </td>
+            <td><div className={styles.rowActions}>
+                {!replaced && <>
+                    <Button size="sm" variant="secondary" className={styles.actionButton}
+                        aria-label="Recheck" title={hasRecheckFiles ? "Recheck all files in this NZB" : "No mounted files remain to recheck"}
+                        disabled={busy || !hasRecheckFiles || item.repairStatus === 1 || item.repairStatus === 2} onClick={recheck}>
+                        <HealthActionIcon action="recheck" />
+                    </Button>
+                    <Button size="sm" variant="secondary" className={recovery?.canRetry ? undefined : styles.actionButton}
+                        aria-label={recovery?.canRetry ? "Retry replacement" : "Find replacement"}
+                        disabled={busy || item.result !== 1 || (!!recovery && !recovery.canRetry)} onClick={recover}
+                        title={item.result !== 1 ? "Recheck to confirm missing articles first" : recovery?.canRetry ? "Retry replacement" : "Find replacement in Arr"}>
+                        {recovery?.canRetry ? "Retry" : <HealthActionIcon action="replacement" />}
+                    </Button>
+                </>}
             </div></td>
         </tr>
-        {expanded && <tr><td colSpan={4}>
+        {expanded && <tr><td colSpan={3}>
             <section id={detailsId} className={styles.resultDetails} aria-label="Health check details">
-                {recovery && !replaced && <div className="mb-3">
-                    <h4>{recoveryLabel(recovery.state)}</h4>
-                    <p>{recovery.message}</p>
-                </div>}
-                {group && group.files.length > 0 && <>
-                    <h4>Affected files</h4>
-                    <p>Known missing articles. Incomplete checks may not show all damage.</p>
-                    <Table responsive size="sm"><thead><tr><th>File</th><th>Missing articles</th></tr></thead>
-                        <tbody>{group.files.map(file => <tr key={file.davItemId}>
-                            <td style={{ overflowWrap: "anywhere" }} title={file.path}>{file.path.split("/").at(-1)}</td>
-                            <td style={{ overflowWrap: "anywhere" }}>{file.missingArticleIds.length > 0
-                                ? <details><summary>{file.missingArticleIds.length.toLocaleString()}</summary>
-                                    {file.missingArticleIds.map(id => <div key={id}><code>{id}</code></div>)}
-                                </details> : "Not recorded"}</td>
-                        </tr>)}</tbody>
-                    </Table>
-                </>}
+                {recovery && needsAttention(recovery.state) && <p className={styles.failureReason}>{recoveryReason(recovery.message)}</p>}
+                {recovery?.releaseTitle && <p className={styles.failureReason}>Replacement: {recovery.releaseTitle}</p>}
+                {!replaced && otherRecoveries.map(job => <div key={job.runId} className="mb-3">
+                    <div className={styles.failureReason}>
+                        {relatedRecoveries.length > 1 && <strong>{group?.files.find(file => file.davItemId === job.davItemId)?.path.split("/").at(-1) || "Episode replacement"} · </strong>}
+                        {recoveryLabel(job.state)}
+                    </div>
+                    {needsAttention(job.state) && <p>{recoveryReason(job.message)}</p>}
+                    {job.releaseTitle && <p className={styles.failureReason}>Replacement: {job.releaseTitle}</p>}
+                    {job.canRetry && retryRecovery && <Button variant="outline-secondary" size="sm" disabled={busy}
+                        onClick={() => retryRecovery(job.resultId)}>Retry</Button>}
+                </div>)}
+                {details && <p>
+                    {details.checkedSegments.toLocaleString()}{!details.scanComplete && ` / ${details.totalSegments > 0 ? details.totalSegments.toLocaleString() : "unknown"}`} articles checked
+                    {" · "}{(details.durationMs / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 })}s
+                    {!details.scanComplete && " · Incomplete"}
+                </p>}
+                {details && !details.scanComplete && <p>Incomplete check; some damage may not be recorded.</p>}
+                {group && group.files.length > 1 && <Table responsive size="sm">
+                    <thead><tr><th>Affected file</th><th>Missing articles</th></tr></thead>
+                    <tbody>{group.files.map(file => <tr key={file.davItemId}>
+                        <td className={styles.failureReason} title={file.path}>{file.path.split("/").at(-1)}</td>
+                        <td>{file.missingArticleIds.length > 0 ? file.missingArticleIds.length.toLocaleString() : "Not recorded"}</td>
+                    </tr>)}</tbody>
+                </Table>}
                 <details>
                 <summary>Technical details</summary>
                 <h4 className="mt-3">File check</h4>
@@ -126,18 +153,10 @@ function HealthResultRow({ item, busy, recheck, recovery, recover }: {
                 {details ? <>
                     <dl className={styles.statsGrid}>
                         <div><dt>Check type</dt><dd>{details.manual ? "Manual recheck" : "Automatic check"}</dd></div>
-                        <div><dt>Last active attempt</dt><dd>{(details.durationMs / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 })} s</dd></div>
-                        <div><dt>Articles checked</dt><dd>{details.checkedSegments.toLocaleString()} / {details.totalSegments > 0 ? details.totalSegments.toLocaleString() : "Unknown"}</dd></div>
                         <div><dt>Connection limit</dt><dd>{details.connectionLimit}</dd></div>
-                        <div><dt>Resumed after article</dt><dd>{details.resumedFrom.toLocaleString()}</dd></div>
+                        {details.resumedFrom > 0 && <div><dt>Resumed after article</dt><dd>{details.resumedFrom.toLocaleString()}</dd></div>}
                     </dl>
-                    <p>{details.scanComplete ? "Full file scan complete, including missing articles."
-                        : "Incomplete or older scan. Recheck for a complete damage assessment."} Time covers the last active attempt.</p>
-                    {(details.missingArticleIds?.length || details.missingArticleId) && <div className={styles.failureReason}>
-                        <strong>Confirmed missing articles:</strong>
-                        {(details.missingArticleIds?.length ? details.missingArticleIds : [details.missingArticleId!])
-                            .map(id => <div key={id} style={{ overflowWrap: "anywhere" }}><code>{id}</code></div>)}
-                    </div>}
+                    <p>Time covers the last active attempt.</p>
                     {details.errorType && <p><strong>Error:</strong> {details.errorType}</p>}
                     <h4>Provider activity</h4>
                     {details.providers?.length > 0 ? <>
@@ -153,6 +172,16 @@ function HealthResultRow({ item, busy, recheck, recovery, recover }: {
                         <p>Counts include retries during the last active attempt. A missing response from one provider may be found on another. Work time adds concurrent requests and can exceed elapsed time.</p>
                     </> : <p>No provider activity was captured for this attempt.</p>}
                 </> : <p>Detailed statistics were not recorded for this older check. Recheck to capture them.</p>}
+                {group?.files.some(file => file.missingArticleIds.length > 0)
+                    ? group.files.filter(file => file.missingArticleIds.length > 0).map(file => <div key={file.davItemId} className={styles.failureReason}>
+                        <strong>{group.files.length > 1 ? file.path.split("/").at(-1) : "Missing article IDs"}</strong>
+                        {file.missingArticleIds.map(id => <div key={id}><code>{id}</code></div>)}
+                    </div>)
+                    : (details?.missingArticleIds?.length || details?.missingArticleId) ? <div className={styles.failureReason}>
+                        <strong>Missing article IDs</strong>
+                        {(details.missingArticleIds?.length ? details.missingArticleIds : [details.missingArticleId!])
+                            .map(id => <div key={id}><code>{id}</code></div>)}
+                    </div> : null}
                 <dl className={styles.fileDetails}>
                     <dt>Checked file</dt><dd>{item.path}</dd>
                     <dt>NZB</dt><dd>{item.nzbName || "Original NZB unavailable"}</dd>
@@ -173,6 +202,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
     const [rechecks, setRechecks] = useState<Rechecks | null>(null);
     const [progressUnavailable, setProgressUnavailable] = useState(false);
     const [recoveries, setRecoveries] = useState<Recovery[]>([]);
+    const [repairPreview, setRepairPreview] = useState<RecoveryPreview | null>(null);
     const [searchInput, setSearchInput] = useState("");
     const [search, setSearch] = useState("");
     const [offset, setOffset] = useState(0);
@@ -181,7 +211,6 @@ export default function Health({ loaderData }: Route.ComponentProps) {
     const [busy, setBusy] = useState(false);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
-    const [notice, setNotice] = useState<string | null>(null);
     const [refresh, setRefresh] = useState(0);
     const lastEventRefresh = useRef(0);
 
@@ -266,9 +295,9 @@ export default function Health({ loaderData }: Route.ComponentProps) {
     }), [onMessage]);
 
     const command = async (action: string, itemIds: string[], runId?: string) => {
-        setBusy(true); setError(null); setNotice(null);
+        setBusy(true); setError(null);
         try {
-            let changed = 0;
+            if (itemIds.length === 0) throw new Error("No mounted files remain to recheck. Refresh health checks.");
             for (let offset = 0; offset < itemIds.length; offset += 100) {
                 const response = await fetch("/api/health-rechecks", {
                     method: "POST", headers: { "Content-Type": "application/json" },
@@ -276,41 +305,47 @@ export default function Health({ loaderData }: Route.ComponentProps) {
                 });
                 const result = await response.json();
                 if (!response.ok || result.status !== true) throw new Error(result.error || "Recheck request failed.");
-                changed += result.changed;
             }
-            setNotice(changed === 0 ? "Already queued or finished."
-                : action === "enqueue" ? `Queued ${changed} files for checking.`
-                    : action === "cancel" ? "Check cancelled." : "Checking hours overridden.");
             if (action === "enqueue") setSelected(new Set());
             setRefresh(x => x + 1);
         } catch (e) { setError(e instanceof Error ? e.message : "Recheck request failed."); }
         finally { setBusy(false); }
     };
-    const recover = async (item: HealthCheckResult, previous?: Recovery) => {
-        setBusy(true); setError(null); setNotice(null);
+    const repair = async (resultId: string) => {
+        if (busy) return;
+        setBusy(true); setError(null);
         try {
-            const response = await fetch("/api/health-recoveries", {
-                method: "POST", headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ resultId: item.id, previousRunId: previous?.runId }),
-            });
+            const response = await fetch(`/api/health-recoveries?previewResultId=${encodeURIComponent(resultId)}`);
             const result = await response.json();
-            if (!response.ok || result.status !== true) throw new Error(result.error || "Recovery request failed.");
-            const next = result.recovery as Recovery;
-            setRecoveries(current => [...current.filter(x => x.davItemId !== next.davItemId), next]);
-            setNotice(recoveryLabel(next.state));
-            setRefresh(x => x + 1);
+            if (!response.ok || result.status !== true || !result.preview)
+                throw new Error(result.error || "Could not load repair options.");
+            const preview = result.preview as RecoveryPreview;
+            if (preview.isSeasonPack) {
+                setRepairPreview(preview);
+                return;
+            }
+            const request = recoveryRequest(preview, "episode", new Set([preview.resultId]));
+            if (!request) throw new Error("This file is no longer available for repair. Refresh health checks.");
+            const submission = await fetch("/api/health-recoveries", {
+                method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request),
+            });
+            const outcome = await submission.json();
+            if (!submission.ok || outcome.status !== true) throw new Error(outcome.error || "Recovery request failed.");
+            setRefresh(value => value + 1);
         } catch (e) { setError(e instanceof Error ? e.message : "Recovery request failed."); }
         finally { setBusy(false); }
     };
     const changePage = (next: number) => { setOffset(next); setSelected(new Set()); setLoading(true); };
     const active = rechecks?.activeJob;
     return <div className={styles.container}>
+        {repairPreview && <RecoveryModal key={repairPreview.resultId} preview={repairPreview}
+            onClose={() => setRepairPreview(null)}
+            onRecovered={() => { setRepairPreview(null); setRefresh(value => value + 1); }} />}
         <div className={styles.section}>
             <h2>Health checks</h2>
             {error && <Alert variant="danger" dismissible onClose={() => setError(null)}>{error}</Alert>}
-            {notice && <Alert variant="success" dismissible onClose={() => setNotice(null)}>{notice}</Alert>}
         </div>
-        <div className={styles.section}><HealthStats stats={history.stats} /></div>
+        <div className={styles.section}><HealthStats stats={history.stats} attentionCount={history.totalCount} resolvedCount={repaired.totalCount} /></div>
         <div className={styles.section}>
             <h3>Active health check</h3>
             {progressUnavailable && <Alert variant="warning">Progress updates unavailable. Showing the last update.</Alert>}
@@ -333,11 +368,14 @@ export default function Health({ loaderData }: Route.ComponentProps) {
         </div>
         <div className={styles.section}>
             <h3>Health issues</h3>
-            <Table responsive><thead><tr><th>NZB</th><th>Attempted</th><th>Details</th><th>Action</th></tr></thead>
+            <Table responsive><thead><tr><th>NZB</th><th>Status</th><th>Action</th></tr></thead>
                 <tbody>{history.items.map(item => {
                     const recovery = recoveries.find(x => x.davItemId === item.davItemId);
+                    const relatedRecoveries = recoveries.filter(x => x.scope === "Episode"
+                        && !!item.nzbBlobId && x.sourceNzbId === item.nzbBlobId);
                     return <HealthResultRow key={item.id} item={item} busy={busy} recovery={recovery}
-                        recheck={() => command("enqueue", item.issueGroup?.fileIds ?? [item.davItemId])} recover={() => recover(item, recovery)} />;
+                        relatedRecoveries={relatedRecoveries} retryRecovery={repair}
+                        recheck={() => command("enqueue", item.issueGroup?.fileIds ?? [item.davItemId])} recover={() => repair(item.id)} />;
                 })}</tbody>
             </Table>
             {history.items.length === 0 && <p>No health issues found.</p>}
@@ -352,9 +390,9 @@ export default function Health({ loaderData }: Route.ComponentProps) {
         <details className={styles.section}>
             <summary>Repaired / replaced ({repaired.totalCount})</summary>
 
-            <Table responsive><thead><tr><th>NZB</th><th>Attempted</th><th>Details</th><th>Action</th></tr></thead>
+            <Table responsive><thead><tr><th>NZB</th><th>Status</th><th>Action</th></tr></thead>
                 <tbody>{repaired.items.map(item => <HealthResultRow key={item.id} item={item} busy={busy}
-                    recovery={recoveries.find(x => x.davItemId === item.davItemId)}
+                    recovery={recoveries.find(x => x.resultId === item.id) ?? recoveries.find(x => x.davItemId === item.davItemId)}
                     recheck={() => {}} recover={() => {}} />)}</tbody>
             </Table>
             {repaired.items.length === 0 && <p>No confirmed replacements yet.</p>}

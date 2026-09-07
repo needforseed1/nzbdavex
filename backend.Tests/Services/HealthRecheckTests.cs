@@ -1,9 +1,14 @@
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using NzbWebDAV.Api.Controllers.HealthRechecks;
 using NzbWebDAV.Api.Controllers.UpdateConfig;
 using NzbWebDAV.Config;
+using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
 using NzbWebDAV.Services;
 
@@ -110,6 +115,85 @@ public class HealthRecheckTests
         await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => worker.SaveChangesAsync());
         await using var final = new JobContext(options);
         Assert.Equal("Cancelled", (await final.Jobs.SingleAsync()).State);
+    }
+
+    [Theory]
+    [InlineData(false, false, false)] // A manual request can resume paused automatic work when monitoring is disabled.
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)] // Promotion preserves an existing override.
+    [InlineData(false, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)] // A queued manual check can be requested outside its schedule.
+    [InlineData(true, true, false)] // A later ordinary request must not withdraw the override.
+    [InlineData(true, true, true)]
+    public async Task EnqueuePromotesPendingWorkWithoutResettingCheckpoint(
+        bool manual, bool overrideWindow, bool runNow)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<DavDatabaseContext>().UseSqlite(connection).Options;
+        await using var worker = new DavDatabaseContext(options);
+        await worker.Database.EnsureCreatedAsync();
+        var file = new DavItem { Id = Guid.NewGuid(), IdPrefix = "test", Name = "movie.mkv",
+            Path = "/content/movies/release/movie.mkv", Type = DavItem.ItemType.UsenetFile };
+        var job = new HealthCheckJob { DavItemId = file.Id };
+        HealthCheckService.ResetJob(job, file.Path, manual, overrideWindow);
+        job.CheckedSegments = 128;
+        job.TotalSegments = 1000;
+        job.Fingerprint = "provider-and-articles";
+        job.MissingArticleIdsJson = "[\"missing@article\"]";
+        worker.Items.Add(file);
+        worker.HealthCheckJobs.Add(job);
+        await worker.SaveChangesAsync();
+
+        var config = new ConfigManager();
+        var coordinator = new HealthRecheckCoordinator(config, null!, null!, null!);
+        var command = new HealthRechecksController.Command("enqueue", [file.Id], RunNow: runNow);
+        var changed = !manual || (runNow && !overrideWindow);
+        Assert.Equal(changed ? 1 : 0, await Enqueue(command));
+        await using var verification = new DavDatabaseContext(options);
+        var saved = await verification.HealthCheckJobs.AsNoTracking().SingleAsync();
+        Assert.True(saved.Manual);
+        Assert.Equal(overrideWindow || runNow, saved.OverrideWindow);
+        Assert.Equal("Pending", saved.State);
+        Assert.Equal(job.RunId, saved.RunId);
+        Assert.Equal(job.RequestedAt, saved.RequestedAt);
+        Assert.Equal(job.Path, saved.Path);
+        Assert.Equal(job.CheckedSegments, saved.CheckedSegments);
+        Assert.Equal(job.TotalSegments, saved.TotalSegments);
+        Assert.Equal(job.Fingerprint, saved.Fingerprint);
+        Assert.Equal(job.MissingArticleIdsJson, saved.MissingArticleIdsJson);
+        Assert.Equal(job.Revision + (changed ? 1 : 0), saved.Revision);
+
+        Assert.Equal(0, await Enqueue(command));
+        Assert.Equal(saved.Revision, (await verification.HealthCheckJobs.AsNoTracking().SingleAsync()).Revision);
+        if (changed)
+        {
+            job.State = "Completed";
+            job.Revision++;
+            await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => worker.SaveChangesAsync());
+            Assert.Equal("Pending", (await verification.HealthCheckJobs.AsNoTracking().SingleAsync()).State);
+        }
+
+        async Task<int> Enqueue(HealthRechecksController.Command request)
+        {
+            await using var browser = new DavDatabaseContext(options);
+            var context = new DefaultHttpContext();
+            context.Request.Method = HttpMethods.Post;
+            context.Request.ContentType = "application/json";
+            using var body = new MemoryStream(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(request)));
+            context.Request.Body = body;
+            var controller = new HealthRechecksController(new DavDatabaseClient(browser), config, coordinator)
+            {
+                ControllerContext = new ControllerContext { HttpContext = context },
+            };
+            // Exercise the HTTP handler and persisted database without changing process-wide API credentials.
+            var handler = typeof(HealthRechecksController).GetMethod("HandleRequest", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var response = Assert.IsType<OkObjectResult>(await (Task<IActionResult>)handler.Invoke(controller, null)!);
+            var result = JsonSerializer.SerializeToElement(response.Value);
+            Assert.True(result.GetProperty("Status").GetBoolean());
+            return result.GetProperty("Changed").GetInt32();
+        }
     }
 
     private sealed class JobContext(DbContextOptions<JobContext> options) : DbContext(options)

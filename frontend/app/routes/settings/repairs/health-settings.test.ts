@@ -5,6 +5,14 @@ import { isHealthSettingsValid } from "./health-settings";
 test("check-only monitoring has no Arr or library prerequisite", () => {
     assert.equal(isHealthSettingsValid({ "repair.enable": "true" }), true);
 });
+test("automatic repairs are opt-in and independent of automatic health monitoring", () => {
+    assert.equal(isHealthSettingsValid({}), true);
+    for (const enabled of ["true", "false"])
+        assert.equal(isHealthSettingsValid({ "repair.enable": "false", "repair.auto-recovery-enabled": enabled }), true);
+    assert.equal(isHealthSettingsValid({ "repair.auto-recovery-enabled": "yes" }), false);
+    assert.equal(isHealthSettingsValid({ "repair.auto-recovery-enabled": "true", "repair.recovery-scope": "season-pack" }), true);
+    assert.equal(isHealthSettingsValid({ "repair.recovery-scope": "invalid" }), false);
+});
 test("connection budgets are bounded positive integers", () => {
     for (const value of ["0", "65", "-1", "2.5", "", "two"])
         assert.equal(isHealthSettingsValid({ "repair.connections": value }), false, value);

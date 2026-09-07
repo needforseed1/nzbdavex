@@ -30,7 +30,7 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
             request.CancellationToken).ConfigureAwait(false);
         if (!request.RepairedOnly && !request.IncludeSuccessful)
             enriched = await EnrichIssueGroups(enriched, dbClient.Ctx.Items, dbClient.Ctx.HealthCheckResults,
-                request.CancellationToken).ConfigureAwait(false);
+                request.CancellationToken, dbClient.Ctx.HealthRecoveries).ConfigureAwait(false);
         return new GetHealthCheckHistoryResponse()
         {
             Stats = stats,
@@ -61,23 +61,50 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
 
     internal static async Task<List<HealthCheckHistoryItem>> EnrichIssueGroups(
         List<HealthCheckHistoryItem> page, IQueryable<DavItem> files,
-        IQueryable<HealthCheckResult> results, CancellationToken ct = default)
+        IQueryable<HealthCheckResult> results, CancellationToken ct = default,
+        IQueryable<HealthRecovery>? recoveries = null)
     {
         if (page.Count == 0) return page;
         var anchors = page.Select(x => x.DavItemId).ToArray();
         // Read identity independently of retained NZB downloads: the NzbNames row may be gone.
         var sourceIds = await files.Where(x => anchors.Contains(x.Id))
             .Select(x => new { x.Id, x.NzbBlobId }).ToDictionaryAsync(x => x.Id, x => x.NzbBlobId, ct);
+        if (recoveries is not null)
+        {
+            var savedSources = await recoveries.Where(x => anchors.Contains(x.DavItemId) && x.SourceNzbId != null)
+                .Select(x => new { x.DavItemId, x.SourceNzbId }).ToListAsync(ct);
+            foreach (var saved in savedSources)
+                if (sourceIds.GetValueOrDefault(saved.DavItemId) is null)
+                    sourceIds[saved.DavItemId] = saved.SourceNzbId;
+        }
         var nzbIds = sourceIds.Values.Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToArray();
         var members = await files.Where(x => x.NzbBlobId != null && nzbIds.Contains(x.NzbBlobId.Value))
             .Select(x => new { x.Id, x.NzbBlobId }).ToDictionaryAsync(x => x.Id, x => x.NzbBlobId!.Value, ct);
+        // A saved recovery can anchor a group after its mounted file was cleaned up.
+        foreach (var (id, source) in sourceIds)
+            if (source is { } nzbId) members.TryAdd(id, nzbId);
+        if (recoveries is not null)
+        {
+            var savedMembers = await recoveries.Where(x => x.SourceNzbId != null
+                    && nzbIds.Contains(x.SourceNzbId.Value) && x.TargetJson != null && x.State != "Replaced")
+                .Select(x => new { x.DavItemId, x.SourceNzbId }).ToListAsync(ct);
+            foreach (var saved in savedMembers)
+                members.TryAdd(saved.DavItemId, saved.SourceNzbId!.Value);
+        }
         var fileIds = members.Keys.Concat(anchors).Distinct().ToArray();
+        var replacements = recoveries is null ? [] : await recoveries.Where(x => x.State == "Replaced"
+                && (fileIds.Contains(x.DavItemId) || (x.SourceNzbId != null && nzbIds.Contains(x.SourceNzbId.Value))))
+            .Select(x => new { x.DavItemId, x.SourceNzbId, x.Scope }).ToListAsync(ct);
+        var retiredIds = fileIds.Where(id => replacements.Any(recovery => recovery.Scope == "Episode"
+            ? recovery.DavItemId == id
+            : members.TryGetValue(id, out var source) && recovery.SourceNzbId == source)).ToHashSet();
         var recheckIds = (await files.Where(x => fileIds.Contains(x.Id) && x.Type == DavItem.ItemType.UsenetFile
-            && x.HistoryItemId == null).Select(x => x.Id).ToListAsync(ct)).ToHashSet();
+            && x.HistoryItemId == null).Select(x => x.Id).ToListAsync(ct)).Where(id => !retiredIds.Contains(id)).ToHashSet();
         // Include all recorded failures, not only the latest check or the visible page.
         // Repeated observations of the same article are counted once per source NZB.
         var failures = await results.AsNoTracking().Where(x => fileIds.Contains(x.DavItemId) &&
-                x.Result != HealthCheckResult.HealthResult.Healthy)
+                x.Result != HealthCheckResult.HealthResult.Healthy && x.RepairStatus != HealthCheckResult.RepairAction.Replaced
+                && !retiredIds.Contains(x.DavItemId))
             .OrderByDescending(x => x.CreatedAt).ThenBy(x => x.Id).ToListAsync(ct);
         var grouped = failures.Where(x => x.Result == HealthCheckResult.HealthResult.Unhealthy || RecordedMissingArticles(x).Any())
             .GroupBy(x => members.GetValueOrDefault(x.DavItemId, x.DavItemId))
@@ -90,7 +117,8 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
                 group.Key, group.First().Path, group.First().Message,
                 group.SelectMany(RecordedMissingArticles)
                     .Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.Ordinal).Order().ToList(), group.Count())).ToList();
-            return item with { IssueGroup = new HealthIssueGroup(
+            return item with { NzbBlobId = item.NzbBlobId ?? sourceIds.GetValueOrDefault(item.DavItemId),
+                IssueGroup = new HealthIssueGroup(
                 fileDetails.SelectMany(x => x.MissingArticleIds).Distinct(StringComparer.Ordinal).Count(),
                 recorded.Count, fileDetails) { FileIds = members.Where(x => x.Value == key)
                     .Select(x => x.Key).Append(item.DavItemId).Where(recheckIds.Contains).Distinct().ToArray() } };

@@ -15,7 +15,9 @@ internal static class HealthCheckSchedule
               AND NextHealthCheck IS NOT LastHealthCheck + {seconds}
               AND NOT EXISTS (
                   SELECT 1 FROM HealthRecoveries recovery
-                  WHERE recovery.SourceNzbId = DavItems.NzbBlobId AND recovery.State = 'Replaced')
+                  WHERE recovery.State = 'Replaced' AND
+                    ((recovery.Scope = 'Episode' AND recovery.DavItemId = DavItems.Id) OR
+                     (recovery.Scope != 'Episode' AND recovery.SourceNzbId = DavItems.NzbBlobId)))
               AND NOT EXISTS (
                   SELECT 1 FROM HealthCheckJobs j WHERE j.DavItemId = DavItems.Id
                     AND j.State IN ('Pending', 'Cancelled'))

@@ -257,12 +257,6 @@ public class QueueItemProcessor(
         var archivePassword = FilenameUtil.GetNzbPassword(queueItem.FileName) ??
             nzb.Metadata.GetValueOrDefault("password");
 
-        // step 0 -- perform article existence pre-check against cache
-        // https://github.com/nzbdav-dev/nzbdav/issues/101
-        var articlesToPrecheck = FetchFirstSegmentsStep.SelectFilesForPrep(
-                nzbFiles, configManager.GetBlocklistedFiles())
-            .SelectMany(x => x.Segments).Select(x => x.MessageId);
-        HealthCheckService.CheckCachedMissingSegmentIds(articlesToPrecheck);
         IReadOnlyList<string> healthAdmissionSegmentIds = shouldCheckHealth &&
                                                             configManager.IsHealthPipeliningEnabled() &&
                                                             configManager.IsHealthProviderQualificationEnabled()
@@ -1197,6 +1191,16 @@ public class QueueItemProcessor(
             .ToDictionary(g => g.Key, g => g.First().Nickname, StringComparer.OrdinalIgnoreCase);
         var historySlot = GetHistoryResponse.HistorySlot.FromHistoryItem(
             historyItem, mountFolder, configManager, providerUsage, nicknamesByHost);
+        if (error is null && _fullHealthVerified)
+        {
+            // Arr may pick a different title before recovery can correlate its new
+            // download ID. Record every verified download atomically with SAB completion.
+            dbClient.Ctx.HealthRecoveryDownloadVerifications.Add(new HealthRecoveryDownloadVerification
+            {
+                DownloadId = queueItem.Id.ToString(),
+                VerifiedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            });
+        }
         if (error is null && _fullHealthVerified
             && HealthRecoveryService.TryGetRunId(queueItem.SubmissionSource, out var recoveryRunId))
         {

@@ -1,0 +1,419 @@
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using NzbWebDAV.Api.Controllers.HealthRecoveries;
+using NzbWebDAV.Clients.RadarrSonarr;
+using NzbWebDAV.Config;
+using NzbWebDAV.Database;
+using NzbWebDAV.Database.Models;
+using NzbWebDAV.Services;
+using static NzbWebDAV.Database.Models.HealthCheckResult;
+
+namespace NzbWebDAV.Tests.Api;
+
+public class HealthRecoveryPreviewTests
+{
+    [Fact]
+    public async Task SeasonPreviewUsesLatestVerdictsAndPreservesUncheckedAndUnverifiedFiles()
+    {
+        await using var fixture = await Fixture.Create();
+        var (broken, failure) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        var (rechecked, oldFailure) = await fixture.AddFile("Show.S22E13.mkv", HealthResult.Unhealthy);
+        var healthy = await fixture.AddResult(rechecked, HealthResult.Healthy);
+        var (unknown, _) = await fixture.AddFile("Show.S22E14.mkv", HealthResult.Unverified);
+        var (uncheckedFile, _) = await fixture.AddFile("Show.S22E15.mkv");
+        var (foreign, _) = await fixture.AddFile("Show.S22E16.mkv", HealthResult.Unhealthy, Guid.NewGuid());
+
+        var preview = await fixture.Service.PreviewAsync(fixture.Db, failure!.Id, default);
+
+        Assert.True(preview.CanReplaceSeason);
+        Assert.True(preview.IsSeasonPack);
+        Assert.Equal(4, preview.TotalEpisodes);
+        Assert.Equal(1, preview.DamagedEpisodes);
+        Assert.Null(preview.SavedScope);
+        Assert.Null(preview.PreviousRunId);
+        Assert.Equal("Show.S22.nzb", preview.Name);
+        Assert.Equal(broken.Id, Assert.Single(preview.Files, x => x.CanRepair).DavItemId);
+        Assert.Equal(4, preview.Files.Count);
+        Assert.DoesNotContain(preview.Files, x => x.DavItemId == foreign.Id || x.ResultId == oldFailure!.Id);
+        Assert.Equal(healthy.Id, preview.Files.Single(x => x.DavItemId == rechecked.Id).ResultId);
+        Assert.Equal(HealthResult.Unverified, preview.Files.Single(x => x.DavItemId == unknown.Id).Result);
+        Assert.Null(preview.Files.Single(x => x.DavItemId == uncheckedFile.Id).Result);
+        Assert.Empty(await fixture.Db.HealthRecoveries.ToListAsync());
+    }
+
+    [Fact]
+    public async Task PreviewExcludesRetiredAndHistoryFilesAndDoesNotSelectPendingSiblings()
+    {
+        await using var fixture = await Fixture.Create();
+        var (_, failure) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        var (retired, retiredResult) = await fixture.AddFile("Show.S22E13.mkv", HealthResult.Unhealthy);
+        var (pending, pendingResult) = await fixture.AddFile("Show.S22E14.mkv", HealthResult.Unhealthy);
+        var (history, _) = await fixture.AddFile("Show.S22E15.mkv", HealthResult.Unhealthy);
+        history.HistoryItemId = Guid.NewGuid();
+        fixture.AddJob(retired, retiredResult!, "Replaced");
+        fixture.AddJob(pending, pendingResult!, "Monitoring");
+        await fixture.Db.SaveChangesAsync();
+
+        var preview = await fixture.Service.PreviewAsync(fixture.Db, failure!.Id, default);
+
+        Assert.Equal(2, preview.Files.Count);
+        Assert.DoesNotContain(preview.Files, x => x.DavItemId == retired.Id || x.DavItemId == history.Id);
+        Assert.False(preview.Files.Single(x => x.DavItemId == pending.Id).CanRepair);
+        Assert.False(preview.CanReplaceSeason);
+        Assert.True(preview.IsSeasonPack);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SavedDeletionRetryKeepsOriginalMissingFileAndLocksScope(bool seasonPack)
+    {
+        await using var fixture = await Fixture.Create();
+        var (deleted, failure) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        var (_, siblingFailure) = await fixture.AddFile("Show.S22E13.mkv", HealthResult.Unhealthy);
+        var (_, siblingHealthy) = await fixture.AddFile("Show.S22E14.mkv", HealthResult.Healthy);
+        var job = fixture.AddJob(deleted, failure!, "NoMatch", seasonPack ? "SeasonPack" : "Episode");
+        var empty = JsonSerializer.SerializeToElement(new { });
+        job.TargetJson = JsonSerializer.Serialize(new HealthRecoveryArrClient.Target(1, 12, "/library/12.mkv",
+            "Show.S22", [112], [12], 22, empty, empty, SeasonPack: seasonPack, DeleteBeforeSearch: true,
+            SourceItemIds: [deleted.Id]));
+        fixture.Db.Items.Remove(deleted);
+        await fixture.Db.SaveChangesAsync();
+
+        var preview = await fixture.Service.PreviewAsync(fixture.Db, failure!.Id, default);
+
+        Assert.Equal(seasonPack ? "season-pack" : "episode", preview.SavedScope);
+        Assert.Equal(job.RunId, preview.PreviousRunId);
+        Assert.Equal(seasonPack, preview.CanReplaceSeason);
+        Assert.True(preview.IsSeasonPack);
+        var selected = Assert.Single(preview.Files, x => x.CanRepair);
+        Assert.Equal(failure.Id, selected.ResultId);
+        Assert.Equal(deleted.Id, selected.DavItemId);
+        Assert.Contains(preview.Files, x => x.ResultId == siblingFailure!.Id && !x.CanRepair);
+        Assert.Contains(preview.Files, x => x.ResultId == siblingHealthy!.Id && !x.CanRepair);
+    }
+
+    [Fact]
+    public async Task DeletedOrphanCannotBecomeAReplacementWithoutSavedTarget()
+    {
+        await using var fixture = await Fixture.Create();
+        var (deleted, failure) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        fixture.Db.Items.Remove(deleted);
+        await fixture.Db.SaveChangesAsync();
+
+        await Assert.ThrowsAsync<BadHttpRequestException>(() => fixture.Service.PreviewAsync(fixture.Db, failure!.Id, default));
+        Assert.Empty(await fixture.Db.HealthRecoveries.ToListAsync());
+    }
+
+    [Fact]
+    public async Task OldFailureCannotOfferRepairAfterSuccessfulRecheck()
+    {
+        await using var fixture = await Fixture.Create();
+        var (item, failure) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        await fixture.AddResult(item, HealthResult.Healthy);
+
+        await Assert.ThrowsAsync<BadHttpRequestException>(() => fixture.Service.PreviewAsync(fixture.Db, failure!.Id, default));
+    }
+
+    [Theory]
+    [InlineData("Show.S22E12.nzb")]
+    [InlineData("Movie.2025.nzb")]
+    public async Task NonSeasonSourceDoesNotOfferWholeSeasonReplacement(string name)
+    {
+        await using var fixture = await Fixture.Create(name);
+        var (_, failure) = await fixture.AddFile("file.mkv", HealthResult.Unhealthy);
+        var preview = await fixture.Service.PreviewAsync(fixture.Db, failure!.Id, default);
+        Assert.False(preview.CanReplaceSeason);
+        Assert.False(preview.IsSeasonPack);
+    }
+
+    [Fact]
+    public async Task EpisodeCountsDeduplicateEncodesAndExpandRangesWithoutCountingSubtitles()
+    {
+        await using var fixture = await Fixture.Create();
+        var (_, failure) = await fixture.AddFile("Show.S22E01-E03.mkv", HealthResult.Unhealthy);
+        await fixture.AddFile("Show.S22E02.1080p.mkv", HealthResult.Unhealthy);
+        await fixture.AddFile("Show.S22E03.720p.mkv", HealthResult.Healthy);
+        await fixture.AddFile("Show.S22E04.mkv", HealthResult.Healthy);
+        await fixture.AddFile("Show.S22E05.mkv", HealthResult.Unverified);
+        await fixture.AddFile("Show.S22E06.mkv");
+        var (subtitle, _) = await fixture.AddFile("Show.S22E07.srt", HealthResult.Unhealthy);
+        await fixture.AddFile("Show.S23E01.mkv", HealthResult.Healthy);
+        await fixture.AddFile("obfuscated-a.mkv", HealthResult.Unhealthy);
+        await fixture.AddFile("obfuscated-b.mp4", HealthResult.Unverified);
+
+        var preview = await fixture.Service.PreviewAsync(fixture.Db, failure!.Id, default);
+
+        Assert.Equal(9, preview.TotalEpisodes);
+        Assert.Equal(4, preview.DamagedEpisodes);
+        Assert.False(preview.Files.Single(x => x.DavItemId == subtitle.Id).CanRepair);
+    }
+
+    [Fact]
+    public async Task SavedSeasonTargetIdentifiesPackWhenOriginalNameIsUnavailable()
+    {
+        await using var fixture = await Fixture.Create("obfuscated.nzb");
+        var (deleted, failure) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        var job = fixture.AddJob(deleted, failure!, "NoMatch", "SeasonPack");
+        job.TargetJson = SavedTarget(job, true);
+        fixture.Db.Items.Remove(deleted);
+        await fixture.Db.SaveChangesAsync();
+
+        var preview = await fixture.Service.PreviewAsync(fixture.Db, failure!.Id, default);
+
+        Assert.True(preview.IsSeasonPack);
+        Assert.True(preview.CanReplaceSeason);
+        Assert.Equal("season-pack", preview.SavedScope);
+        Assert.Equal(1, preview.TotalEpisodes);
+        Assert.Equal(1, preview.DamagedEpisodes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GroupedStatusReturnsEachEpisodeRecoveryWithItsOwnAnchor(bool cleanedUp)
+    {
+        await using var fixture = await Fixture.Create();
+        var (first, firstFailure) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        var (second, secondFailure) = await fixture.AddFile("Show.S22E13.mkv", HealthResult.Unhealthy);
+        fixture.AddJob(first, firstFailure!, "Monitoring");
+        fixture.AddJob(second, secondFailure!, "NoMatch");
+        if (cleanedUp) fixture.Db.Items.RemoveRange(first, second);
+        await fixture.Db.SaveChangesAsync();
+
+        var response = await fixture.Get($"?itemIds={first.Id}");
+
+        var items = response.GetProperty("Items").EnumerateArray().ToArray();
+        Assert.Equal(2, items.Length);
+        Assert.Contains(items, x => x.GetProperty("DavItemId").GetGuid() == first.Id
+            && x.GetProperty("ResultId").GetGuid() == firstFailure!.Id);
+        Assert.Contains(items, x => x.GetProperty("DavItemId").GetGuid() == second.Id
+            && x.GetProperty("ResultId").GetGuid() == secondFailure!.Id);
+    }
+
+    [Fact]
+    public async Task PreviewApiReturnsReadOnlySelectionBeforeStatusQuery()
+    {
+        await using var fixture = await Fixture.Create();
+        var (_, failure) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+
+        var response = await fixture.Get($"?previewResultId={failure!.Id}&itemIds=not-a-guid");
+
+        Assert.True(response.GetProperty("Status").GetBoolean());
+        Assert.Equal(failure.Id, response.GetProperty("Preview").GetProperty("ResultId").GetGuid());
+        Assert.Empty(await fixture.Db.HealthRecoveries.ToListAsync());
+    }
+
+    [Theory]
+    [InlineData("{\"ResultId\":\"not-a-guid\"}")]
+    [InlineData("{\"ResultId\":\"00000000-0000-0000-0000-000000000001\",\"ResultIds\":[\"invalid\"]}")]
+    [InlineData("{")]
+    public async Task MalformedSelectionReturnsBadRequestWithoutChangingQueue(string body)
+    {
+        await using var fixture = await Fixture.Create();
+        await Assert.ThrowsAsync<BadHttpRequestException>(() => fixture.Request(HttpMethods.Post, "", body));
+        Assert.Empty(await fixture.Db.HealthRecoveries.ToListAsync());
+    }
+
+    [Fact]
+    public async Task BatchApiReturnsActualOwnersForEachSelectedEpisode()
+    {
+        await using var fixture = await Fixture.Create();
+        var (first, firstFailure) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        var (second, secondFailure) = await fixture.AddFile("Show.S22E13.mkv", HealthResult.Unhealthy);
+        var command = new HealthRecoveriesController.Command(firstFailure!.Id, Scope: "episode",
+            ResultIds: [firstFailure.Id, secondFailure!.Id]);
+
+        var response = await fixture.Request(HttpMethods.Post, "", JsonSerializer.Serialize(command));
+
+        var jobs = response.GetProperty("Items").EnumerateArray().ToArray();
+        Assert.Equal(2, jobs.Length);
+        Assert.Equal(first.Id, response.GetProperty("Recovery").GetProperty("DavItemId").GetGuid());
+        Assert.Contains(jobs, job => job.GetProperty("DavItemId").GetGuid() == second.Id
+            && job.GetProperty("ResultId").GetGuid() == secondFailure.Id);
+        Assert.Equal(2, await fixture.Db.HealthRecoveries.CountAsync());
+    }
+
+    [Theory]
+    [InlineData("stale")]
+    [InlineData("foreign")]
+    [InlineData("healthy")]
+    public async Task InvalidBatchMemberRejectsTheEntireSelection(string kind)
+    {
+        await using var fixture = await Fixture.Create();
+        var (_, first) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        var (secondFile, second) = await fixture.AddFile("Show.S22E13.mkv",
+            kind == "healthy" ? HealthResult.Healthy : HealthResult.Unhealthy,
+            kind == "foreign" ? Guid.NewGuid() : null);
+        if (kind == "stale") await fixture.AddResult(secondFile, HealthResult.Unverified);
+
+        await Assert.ThrowsAsync<BadHttpRequestException>(() => fixture.Service.EnqueueBatchAsync(fixture.Db,
+            first!.Id, [first.Id, second!.Id], "episode", null, default));
+
+        Assert.Empty(await fixture.Db.HealthRecoveries.ToListAsync());
+    }
+
+    [Fact]
+    public async Task FreshAnchorMayBeDeselectedWhileAnotherFailedEpisodeIsQueued()
+    {
+        await using var fixture = await Fixture.Create();
+        var (_, anchor) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        var (selected, selectedResult) = await fixture.AddFile("Show.S22E13.mkv", HealthResult.Unhealthy);
+
+        var jobs = await fixture.Service.EnqueueBatchAsync(fixture.Db, anchor!.Id,
+            [selectedResult!.Id], "episode", null, default);
+
+        Assert.Equal(selected.Id, Assert.Single(jobs).DavItemId);
+        Assert.Equal(selectedResult.Id, (await fixture.Db.HealthRecoveries.SingleAsync()).ResultId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SavedRetryCannotDeselectItsOriginalFileOrSwitchScope(bool switchScope)
+    {
+        await using var fixture = await Fixture.Create();
+        var (original, anchor) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        var (_, sibling) = await fixture.AddFile("Show.S22E13.mkv", HealthResult.Unhealthy);
+        var job = fixture.AddJob(original, anchor!, "NoMatch");
+        job.TargetJson = SavedTarget(job, false);
+        fixture.Db.Items.Remove(original);
+        await fixture.Db.SaveChangesAsync();
+        var runId = job.RunId;
+
+        await Assert.ThrowsAsync<BadHttpRequestException>(() => fixture.Service.EnqueueBatchAsync(fixture.Db,
+            anchor!.Id, [switchScope ? anchor.Id : sibling!.Id], switchScope ? "season-pack" : "episode", runId, default));
+
+        var saved = await fixture.Db.HealthRecoveries.AsNoTracking().SingleAsync();
+        Assert.Equal(runId, saved.RunId);
+        Assert.Equal("NoMatch", saved.State);
+    }
+
+    [Theory]
+    [InlineData(false, "Failed")]
+    [InlineData(false, "NoMatch")]
+    [InlineData(true, "Failed")]
+    [InlineData(true, "NoMatch")]
+    public async Task FailedSavedScopeBlocksAnOverlappingSiblingScope(bool existingSeason, string state)
+    {
+        await using var fixture = await Fixture.Create();
+        var (original, originalResult) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        var (_, selected) = await fixture.AddFile("Show.S22E13.mkv", HealthResult.Unhealthy);
+        var prior = fixture.AddJob(original, originalResult!, state, existingSeason ? "SeasonPack" : "Episode");
+        prior.TargetJson = SavedTarget(prior, existingSeason);
+        await fixture.Db.SaveChangesAsync();
+
+        await Assert.ThrowsAsync<BadHttpRequestException>(() => fixture.Service.EnqueueBatchAsync(fixture.Db,
+            selected!.Id, [selected.Id], existingSeason ? "episode" : "season-pack", null, default));
+
+        Assert.Equal(prior.DavItemId, (await fixture.Db.HealthRecoveries.SingleAsync()).DavItemId);
+    }
+
+    [Fact]
+    public async Task QueueLimitFailureAfterFirstEnqueueRollsBackTheEntireBatch()
+    {
+        await using var fixture = await Fixture.Create();
+        var (firstFile, first) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        var (secondFile, second) = await fixture.AddFile("Show.S22E13.mkv", HealthResult.Unhealthy);
+        fixture.Db.HealthRecoveries.AddRange(Enumerable.Range(0, 99).Select(_ => new HealthRecovery
+            { DavItemId = Guid.NewGuid(), State = "Queued", Scope = "Episode" }));
+        await fixture.Db.SaveChangesAsync();
+
+        await Assert.ThrowsAsync<BadHttpRequestException>(() => fixture.Service.EnqueueBatchAsync(fixture.Db,
+            first!.Id, [first.Id, second!.Id], "episode", null, default));
+
+        Assert.Equal(99, await fixture.Db.HealthRecoveries.CountAsync());
+        Assert.False(await fixture.Db.HealthRecoveries.AnyAsync(x => x.DavItemId == firstFile.Id || x.DavItemId == secondFile.Id));
+    }
+
+    private static string SavedTarget(HealthRecovery job, bool seasonPack)
+    {
+        var empty = JsonSerializer.SerializeToElement(new { });
+        return JsonSerializer.Serialize(new HealthRecoveryArrClient.Target(1, 12, "/library/12.mkv",
+            "Show.S22", [112], [12], 22, empty, empty, SeasonPack: seasonPack, DeleteBeforeSearch: true,
+            SourceItemIds: [job.DavItemId]));
+    }
+
+    private sealed class Fixture(SqliteConnection connection, DavDatabaseContext db, ConfigManager config) : IAsyncDisposable
+    {
+        public DavDatabaseContext Db => db;
+        public Guid Source { get; } = Guid.NewGuid();
+        public HealthRecoveryService Service { get; } = new(config);
+
+        public static async Task<Fixture> Create(string name = "Show.S22.nzb")
+        {
+            var connection = new SqliteConnection("Data Source=:memory:");
+            await connection.OpenAsync();
+            var db = new DavDatabaseContext(new DbContextOptionsBuilder<DavDatabaseContext>().UseSqlite(connection).Options);
+            await db.Database.EnsureCreatedAsync();
+            var config = new ConfigManager();
+            config.UpdateValues([
+                new() { ConfigName = "media.library-dir", ConfigValue = "/library" },
+                new() { ConfigName = "arr.instances", ConfigValue = "{\"SonarrInstances\":[{\"Host\":\"http://arr.test\",\"ApiKey\":\"test-arr-key\"}]}" },
+            ]);
+            var fixture = new Fixture(connection, db, config);
+            db.NzbNames.Add(new NzbName { Id = fixture.Source, FileName = name });
+            await db.SaveChangesAsync();
+            return fixture;
+        }
+
+        public async Task<(DavItem File, HealthCheckResult? Result)> AddFile(string name, HealthResult? health = null, Guid? source = null)
+        {
+            var file = new DavItem { Id = Guid.NewGuid(), IdPrefix = "test", Name = name, Path = "/content/Show.S22/" + name,
+                Type = DavItem.ItemType.UsenetFile, NzbBlobId = source ?? Source };
+            db.Items.Add(file);
+            await db.SaveChangesAsync();
+            return (file, health is { } result ? await AddResult(file, result) : null);
+        }
+
+        public async Task<HealthCheckResult> AddResult(DavItem item, HealthResult health)
+        {
+            var result = new HealthCheckResult { Id = Guid.NewGuid(), DavItemId = item.Id, Path = item.Path,
+                Result = health, CreatedAt = DateTimeOffset.FromUnixTimeSeconds(12345) };
+            db.HealthCheckResults.Add(result);
+            await db.SaveChangesAsync();
+            return result;
+        }
+
+        public HealthRecovery AddJob(DavItem item, HealthCheckResult result, string state, string scope = "Episode")
+        {
+            var job = new HealthRecovery { DavItemId = item.Id, ResultId = result.Id, SourceNzbId = Source,
+                State = state, Scope = scope, RunId = Guid.NewGuid() };
+            db.HealthRecoveries.Add(job);
+            return job;
+        }
+
+        public Task<JsonElement> Get(string query) => Request(HttpMethods.Get, query);
+
+        public async Task<JsonElement> Request(string method, string query, string? body = null)
+        {
+            var context = new DefaultHttpContext();
+            context.Request.Method = method;
+            context.Request.QueryString = new QueryString(query);
+            if (body is not null)
+            {
+                context.Request.ContentType = "application/json";
+                context.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(body));
+            }
+            var controller = new HealthRecoveriesController(new DavDatabaseClient(db), Service)
+            {
+                ControllerContext = new ControllerContext { HttpContext = context },
+            };
+            var handler = typeof(HealthRecoveriesController).GetMethod("HandleRequest", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var response = Assert.IsType<OkObjectResult>(await (Task<IActionResult>)handler.Invoke(controller, null)!);
+            return JsonSerializer.SerializeToElement(response.Value);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            Service.Dispose();
+            await db.DisposeAsync();
+            await connection.DisposeAsync();
+        }
+    }
+}

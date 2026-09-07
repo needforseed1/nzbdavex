@@ -42,7 +42,7 @@ public class HealthCheckResult
         Repaired = 1,
         Deleted = 2,
         ActionNeeded = 3,
-        Replaced = 4, // Confirmed NZB-level replacement, not an availability verdict.
+        Replaced = 4, // Confirmed replacement of this file or its NZB, not an availability verdict.
     }
 }
 

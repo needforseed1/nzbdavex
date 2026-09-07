@@ -71,35 +71,64 @@
     margin-bottom: 0;
 }
 
-.iconButton {
+.rowActions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.actionButton {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 34px;
-    height: 34px;
+    width: 36px;
+    height: 36px;
     padding: 0;
-    color: var(--text-primary);
-    background: var(--bg-surface);
+    flex: 0 0 36px;
+    border-radius: 9px;
+}
+
+.actionButton svg {
+    flex-shrink: 0;
+}
+
+.detailsToggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 28px;
+    margin-top: 8px;
+    padding: 2px 6px;
+    text-align: left;
+    color: var(--text-secondary);
+    background: transparent;
     border: 1px solid var(--border-default);
     border-radius: var(--radius-sm);
-    text-decoration: none;
     cursor: pointer;
-    transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+    font-size: 0.8rem;
 }
 
-.iconButton:hover:not(:disabled) {
+.detailsToggle:hover {
     color: var(--accent);
     background: var(--bg-surface-2);
-    border-color: var(--border-strong);
 }
 
-.iconButton:focus-visible {
+.detailsToggle:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
 }
 
-.iconButton:disabled {
-    color: var(--text-muted);
-    opacity: 0.4;
-    cursor: not-allowed;
+.detailsChevron {
+    width: 16px;
+    height: 16px;
+    transition: transform 150ms ease;
+}
+
+.detailsChevronOpen {
+    transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .detailsChevron { transition: none; }
 }

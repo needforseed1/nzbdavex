@@ -706,6 +706,11 @@ public class MultiProviderNntpClient(
             ? SelectOrderedProvidersForStat(cancellationToken, out var reserved)
             : SelectOrderedProviders(cancellationToken, out reserved);
         using var releasePending = new ScopeReleaser(() => reserved?.ReleasePending());
+        // A circuit breaker or quarantine can omit an eligible STAT provider.
+        // Its silence cannot establish that an article is missing everywhere.
+        if (statOperation)
+            providerCheckIncomplete = SelectStatEligibleProviders(cancellationToken)
+                .Except(orderedProviders).Any();
         // Playback must not spend its entire operation budget on earlier tiers
         // and leave BackupOnly providers untried. Keep one normal attempt window
         // in reserve (at most half the total budget), while preserving the
@@ -892,8 +897,16 @@ public class MultiProviderNntpClient(
                 if (phaseSplitFallback)
                     prepFallback!.MarkResponsive(provider);
 
+                if (statOperation && result.ResponseType is not
+                    (UsenetResponseType.ArticleExists or UsenetResponseType.NoArticleWithThatMessageId))
+                {
+                    providerCheckIncomplete = true;
+                    continue;
+                }
+
                 // if no article with that message-id is found, try again with the next provider.
-                if (!isLastProvider && result.ResponseType == UsenetResponseType.NoArticleWithThatMessageId)
+                if ((!isLastProvider || (statOperation && providerCheckIncomplete)) &&
+                    result.ResponseType == UsenetResponseType.NoArticleWithThatMessageId)
                 {
                     if (isPlaybackBackupAttempt)
                         playback?.RecordBackupOutcome(

@@ -82,13 +82,24 @@ public sealed class HealthRechecksController(
                 jobs.TryGetValue(id, out var job);
                 if (request.Action == "enqueue")
                 {
-                    if (job?.State == "Pending") continue; // Idempotent; never resets an active run.
-                    if (job is null)
+                    if (job?.State == "Pending")
                     {
-                        job = new HealthCheckJob { DavItemId = id };
-                        db.Ctx.HealthCheckJobs.Add(job);
+                        // Promote existing work without discarding its saved checkpoint or run identity.
+                        // Repeated requests remain idempotent and cannot withdraw a window override.
+                        if (job.Manual && (!request.RunNow || job.OverrideWindow)) continue;
+                        job.Manual = true;
+                        job.OverrideWindow |= request.RunNow;
+                        job.Revision++;
                     }
-                    HealthCheckService.ResetJob(job, items.Single(x => x.Id == id).Path, true, request.RunNow);
+                    else
+                    {
+                        if (job is null)
+                        {
+                            job = new HealthCheckJob { DavItemId = id };
+                            db.Ctx.HealthCheckJobs.Add(job);
+                        }
+                        HealthCheckService.ResetJob(job, items.Single(x => x.Id == id).Path, true, request.RunNow);
+                    }
                 }
                 else
                 {

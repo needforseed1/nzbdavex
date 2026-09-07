@@ -39,6 +39,7 @@ public sealed class DavDatabaseContext : DbContext
     public DbSet<HealthCheckResult> HealthCheckResults => Set<HealthCheckResult>();
     public DbSet<HealthCheckJob> HealthCheckJobs => Set<HealthCheckJob>();
     public DbSet<HealthRecovery> HealthRecoveries => Set<HealthRecovery>();
+    public DbSet<HealthRecoveryDownloadVerification> HealthRecoveryDownloadVerifications => Set<HealthRecoveryDownloadVerification>();
     public DbSet<HealthCheckStat> HealthCheckStats => Set<HealthCheckStat>();
     public DbSet<ConfigItem> ConfigItems => Set<ConfigItem>();
     public DbSet<BlobCleanupItem> BlobCleanupItems => Set<BlobCleanupItem>();
@@ -59,6 +60,7 @@ public sealed class DavDatabaseContext : DbContext
     {
         HealthCheckJob.Configure(b);
         HealthRecovery.Configure(b);
+        HealthRecoveryDownloadVerification.Configure(b);
         // Account
         b.Entity<Account>(e =>
         {

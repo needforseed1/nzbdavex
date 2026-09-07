@@ -2,19 +2,20 @@ using Microsoft.EntityFrameworkCore;
 
 namespace NzbWebDAV.Database.Models;
 
-/// <summary>Manual replacement state, separate from the immutable article-availability verdict.</summary>
+/// <summary>Replacement state, separate from the immutable article-availability verdict.</summary>
 public sealed class HealthRecovery
 {
     public Guid DavItemId { get; set; }
     public Guid? SourceNzbId { get; set; }
     public string Scope { get; set; } = "Legacy";
+    public bool Automatic { get; set; }
     public Guid ResultId { get; set; }
     public Guid RunId { get; set; }
     public int Revision { get; set; }
     public long RequestedAt { get; set; }
     public long SubmittedAt { get; set; }
     public string State { get; set; } = "Queued";
-    public string Message { get; set; } = "Waiting to search Arr. Existing file retained.";
+    public string Message { get; set; } = "Waiting to prepare replacement in Arr.";
     public string? ArrHost { get; set; }
     public string? ArrKind { get; set; }
     public string? TargetJson { get; set; }
@@ -36,6 +37,6 @@ public sealed class HealthRecovery
         e.Property(x => x.DavItemId).ValueGeneratedNever();
         e.Property(x => x.Revision).IsConcurrencyToken();
         e.HasIndex(x => new { x.State, x.RequestedAt });
-        e.HasIndex(x => x.SourceNzbId).IsUnique().HasFilter("\"SourceNzbId\" IS NOT NULL");
+        e.HasIndex(x => x.SourceNzbId).HasFilter("\"SourceNzbId\" IS NOT NULL");
     });
 }

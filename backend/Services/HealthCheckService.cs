@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
@@ -24,7 +23,6 @@ public class HealthCheckService(
     WebsocketManager websocket,
     HealthRecheckCoordinator coordinator) : BackgroundService
 {
-    private static readonly MissingSegmentCache _missingSegmentIds = new(TimeProvider.System);
     private int? _scheduledIntervalDays;
     internal static readonly TimeSpan IncompleteCheckRetryInterval = TimeSpan.FromHours(1);
 
@@ -53,7 +51,8 @@ public class HealthCheckService(
 
     public static IQueryable<DavItem> GetHealthCheckQueueItemsQuery(DavDatabaseClient db) =>
         db.Ctx.Items.Where(x => x.Type == DavItem.ItemType.UsenetFile && x.HistoryItemId == null)
-            .Where(x => x.NzbBlobId == null || !db.Ctx.HealthRecoveries.Any(r => r.SourceNzbId == x.NzbBlobId && r.State == "Replaced"));
+            .Where(x => !db.Ctx.HealthRecoveries.Any(r => r.State == "Replaced"
+                && (r.Scope == "Episode" ? r.DavItemId == x.Id : x.NzbBlobId != null && r.SourceNzbId == x.NzbBlobId)));
 
     public static IOrderedQueryable<DavItem> GetHealthCheckQueueItems(DavDatabaseClient db) =>
         GetHealthCheckQueueItemsQuery(db).OrderBy(x => x.NextHealthCheck)
@@ -384,59 +383,5 @@ public class HealthCheckService(
                 MultipartSegments((await db.GetDavMultipartFileAsync(item, ct).ConfigureAwait(false))?.Metadata),
             _ => [],
         };
-    }
-
-    public static void CheckCachedMissingSegmentIds(IEnumerable<string> segmentIds)
-    {
-        foreach (var segmentId in segmentIds)
-            if (_missingSegmentIds.Contains(segmentId))
-                throw new UsenetArticleNotFoundException(segmentId);
-    }
-
-    /// <summary>
-    /// TTL + size bounded cache of segment ids confirmed missing by background
-    /// health checks. Entries expire so a propagation-delayed or transiently
-    /// unavailable article cannot poison future NZBs for the process lifetime.
-    /// Only confirmed-missing articles belong here — never unverifiable ones.
-    /// </summary>
-    internal sealed class MissingSegmentCache(TimeProvider timeProvider)
-    {
-        internal static readonly TimeSpan Ttl = TimeSpan.FromHours(6);
-        internal const int MaxEntries = 100_000;
-        private readonly ConcurrentDictionary<string, long> _entries = new(StringComparer.Ordinal);
-
-        internal int Count => _entries.Count;
-
-        public void Add(string segmentId)
-        {
-            var now = timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
-            _entries[segmentId] = now + (long)Ttl.TotalMilliseconds;
-            if (_entries.Count > MaxEntries) Compact(now);
-        }
-
-        public bool Contains(string segmentId)
-        {
-            if (!_entries.TryGetValue(segmentId, out var expiry)) return false;
-            if (timeProvider.GetUtcNow().ToUnixTimeMilliseconds() < expiry) return true;
-            _entries.TryRemove(segmentId, out _);
-            return false;
-        }
-
-        public void Clear() => _entries.Clear();
-
-        private void Compact(long now)
-        {
-            // Drop expired entries first — a plain scan, no sorting.
-            foreach (var entry in _entries)
-                if (entry.Value <= now)
-                    _entries.TryRemove(entry.Key, out _);
-
-            // Only a pathological volume of live entries reaches this point;
-            // evict the entries closest to expiry to get back under the cap.
-            var overflow = _entries.Count - MaxEntries;
-            if (overflow <= 0) return;
-            foreach (var entry in _entries.OrderBy(x => x.Value).Take(overflow))
-                _entries.TryRemove(entry.Key, out _);
-        }
     }
 }

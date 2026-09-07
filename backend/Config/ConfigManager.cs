@@ -39,6 +39,12 @@ public class ConfigManager
         }
     }
 
+    public string GetHealthRecoveryScope() =>
+        string.Equals(GetConfigValue("repair.recovery-scope"), "season-pack", StringComparison.OrdinalIgnoreCase)
+            ? "season-pack" : "episode";
+
+    public bool IsAutomaticHealthRecoveryEnabled() => GetBoolean("repair.auto-recovery-enabled", false);
+
     internal string? GetConfigValue(string configName)
     {
         lock (_config)

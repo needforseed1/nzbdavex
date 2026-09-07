@@ -184,11 +184,20 @@ namespace NzbWebDAV.Database.Migrations
                     b.ToTable("DavRarFiles", (string)null);
                 });
 
+            modelBuilder.Entity("NzbWebDAV.Database.Models.HealthRecoveryDownloadVerification", b =>
+                {
+                    b.Property<string>("DownloadId").HasColumnType("TEXT");
+                    b.Property<long>("VerifiedAt").HasColumnType("INTEGER");
+                    b.HasKey("DownloadId");
+                    b.ToTable("HealthRecoveryDownloadVerifications");
+                });
+
             modelBuilder.Entity("NzbWebDAV.Database.Models.HealthRecovery", b =>
                 {
                     b.Property<Guid>("DavItemId").HasColumnType("TEXT");
                     b.Property<Guid?>("SourceNzbId").HasColumnType("TEXT");
                     b.Property<string>("Scope").IsRequired().HasColumnType("TEXT");
+                    b.Property<bool>("Automatic").HasColumnType("INTEGER");
                     b.Property<Guid>("ResultId").HasColumnType("TEXT");
                     b.Property<Guid>("RunId").HasColumnType("TEXT");
                     b.Property<int>("Revision").IsConcurrencyToken().HasColumnType("INTEGER");
@@ -208,7 +217,7 @@ namespace NzbWebDAV.Database.Migrations
                     b.Property<string>("ExcludedTitlesJson").IsRequired().HasColumnType("TEXT");
                     b.HasKey("DavItemId");
                     b.HasIndex("State", "RequestedAt");
-                    b.HasIndex("SourceNzbId").IsUnique().HasFilter("\"SourceNzbId\" IS NOT NULL");
+                    b.HasIndex("SourceNzbId").HasFilter("\"SourceNzbId\" IS NOT NULL");
                     b.ToTable("HealthRecoveries");
                 });
 

@@ -45,7 +45,7 @@ public class HealthCheckScheduleTests
                 LastHealthCheck INTEGER, NextHealthCheck INTEGER, NzbBlobId TEXT);
             CREATE TABLE HealthCheckResults (DavItemId TEXT, Result INTEGER, CreatedAt INTEGER);
             CREATE TABLE HealthCheckJobs (DavItemId TEXT, State TEXT);
-            CREATE TABLE HealthRecoveries (SourceNzbId TEXT, State TEXT);
+            CREATE TABLE HealthRecoveries (SourceNzbId TEXT, State TEXT, DavItemId TEXT, Scope TEXT);
             INSERT INTO DavItems (Id, Type, HistoryItemId, LastHealthCheck, NextHealthCheck) VALUES
                 ('import',2,NULL,1000000,900000000),
                 ('healthy',2,NULL,1000000,900000000),
@@ -56,28 +56,34 @@ public class HealthCheckScheduleTests
                 ('cancelled',2,NULL,1000000,1086400),
                 ('history',2,'download',1000000,900000000),
                 ('directory',1,NULL,1000000,900000000),
-                ('retired',2,NULL,1000000,NULL);
+                ('retired',2,NULL,1000000,NULL),
+                ('replaced-episode',2,NULL,1000000,NULL),
+                ('healthy-sibling',2,NULL,1000000,900000000);
             UPDATE DavItems SET NzbBlobId = 'old-pack' WHERE Id = 'retired';
-            INSERT INTO HealthRecoveries VALUES ('old-pack','Replaced');
+            UPDATE DavItems SET NzbBlobId = 'partial-pack' WHERE Id IN ('replaced-episode','healthy-sibling');
+            INSERT INTO HealthRecoveries VALUES ('old-pack','Replaced','retired','SeasonPack'),
+                ('partial-pack','Replaced','replaced-episode','Episode');
             INSERT INTO HealthCheckResults VALUES
                 ('healthy',1,1000000),('healthy',0,1000000),
                 ('missing',0,900000),('missing',1,1000000),('unverified',2,1000000);
             INSERT INTO HealthCheckJobs VALUES ('pending','Pending'),('cancelled','Cancelled');
             """);
 
-        Assert.Equal(2, await HealthCheckSchedule.RecalculateAsync(db, 7, default));
+        Assert.Equal(3, await HealthCheckSchedule.RecalculateAsync(db, 7, default));
         Assert.Equal(1604800L, await Next("import"));
         Assert.Equal(1604800L, await Next("healthy"));
         Assert.Equal(1086400L, await Next("missing"));
         Assert.Equal(1003600L, await Next("unverified"));
         Assert.Equal(DBNull.Value, await Next("unchecked"));
         Assert.Equal(DBNull.Value, await Next("retired"));
+        Assert.Equal(DBNull.Value, await Next("replaced-episode"));
+        Assert.Equal(1604800L, await Next("healthy-sibling"));
         Assert.Equal(900000000L, await Next("pending"));
         Assert.Equal(1086400L, await Next("cancelled"));
         Assert.Equal(900000000L, await Next("history"));
         Assert.Equal(900000000L, await Next("directory"));
         Assert.Equal(0, await HealthCheckSchedule.RecalculateAsync(db, 7, default));
-        Assert.Equal(2, await HealthCheckSchedule.RecalculateAsync(db, 3, default));
+        Assert.Equal(3, await HealthCheckSchedule.RecalculateAsync(db, 3, default));
         Assert.Equal(1259200L, await Next("import"));
 
         async Task<object?> Next(string id)

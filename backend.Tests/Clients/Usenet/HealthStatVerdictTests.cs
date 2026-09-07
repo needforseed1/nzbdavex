@@ -21,6 +21,42 @@ public class HealthStatVerdictTests
 {
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(30);
 
+    [Theory]
+    [InlineData("Found")]
+    [InlineData("Missing")]
+    [InlineData("Stall")]
+    public async Task SingleBackgroundLaneRecoversTrippedProviderBeforeDeciding(string recoveryAnswer)
+    {
+        var answer = Enum.Parse<StatAnswer>(recoveryAnswer);
+        var recovering = new VerdictStatClient((_, _) => answer);
+        var missing = new VerdictStatClient((_, _) => StatAnswer.Missing,
+            sequentialScript: (_, _) => StatAnswer.Missing);
+        var breaker = new ProviderCircuitBreaker("recovering");
+        for (var i = 0; i < 3; i++) breaker.RecordFailure();
+        using var client = CreateClient([
+            Provider(recovering, "recovering", breaker: breaker),
+            Provider(missing, "missing"),
+        ]);
+        using var budget = new BackgroundHealthBudget(1).Enter();
+
+        var check = client.CheckAllSegmentsPipelinedAsync(
+            ["s1", "s2"], depth: 2, fallbackConcurrency: 1, null,
+            CancellationToken.None, qualifyProviders: false).WaitAsync(TestTimeout);
+        if (answer == StatAnswer.Found)
+            await check;
+        else if (answer == StatAnswer.Missing)
+            await Assert.ThrowsAsync<UsenetArticleNotFoundException>(() => check);
+        else
+        {
+            var error = await Assert.ThrowsAsync<UsenetArticleUnverifiableException>(() => check);
+            Assert.Contains("recovering", error.UnavailableProviders);
+            Assert.Equal(["s1", "s2"], error.SegmentIds.Order());
+        }
+
+        Assert.True(recovering.Calls > 0);
+        Assert.Equal(0, missing.SequentialCalls);
+    }
+
     [Fact]
     public async Task MidChainProviderTimeoutWithLaterMissIsUnverifiableNotMissing()
     {
@@ -516,12 +552,13 @@ public class HealthStatVerdictTests
         INntpClient transport,
         string host,
         ProviderType type = ProviderType.Pooled,
-        int maxConnections = 4)
+        int maxConnections = 4,
+        ProviderCircuitBreaker? breaker = null)
         => new(
             new ConnectionPool<INntpClient>(
                 maxConnections, _ => ValueTask.FromResult(transport)),
             type,
-            new ProviderCircuitBreaker(host),
+            breaker ?? new ProviderCircuitBreaker(host),
             host,
             byteLimit: null,
             bytesUsedOffset: 0,
