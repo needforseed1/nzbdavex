@@ -391,6 +391,112 @@ public class HealthCheckVisibilityTests
         Assert.Contains(group.Files, x => x.DavItemId == second.Id);
     }
 
+    [Theory]
+    [InlineData(HealthResult.Healthy)]
+    [InlineData(HealthResult.Unverified)]
+    public async Task NewRecoveryChoiceUsesLatestVerdictWhenChecksShareATimestamp(HealthResult latestVerdict)
+    {
+        await using var db = await TestDatabase.Create();
+        var source = Guid.NewGuid();
+        var anchorFile = await db.AddFile("season/episode-12.mkv");
+        var candidate = await db.AddFile("season/episode-13.mkv");
+        anchorFile.NzbBlobId = candidate.NzbBlobId = source;
+        var anchor = await db.AddResult(anchorFile, HealthResult.Unhealthy);
+        db.Recoveries.Add(new HealthRecovery { DavItemId = anchorFile.Id, ResultId = anchor.Id,
+            SourceNzbId = source, Scope = "Episode", State = "Attention", TargetJson = "{}" });
+        await db.AddResult(candidate, HealthResult.Unhealthy, "ffffffff-ffff-ffff-ffff-ffffffffffff");
+        await db.AddResult(candidate, latestVerdict, "00000000-0000-0000-0000-000000000001");
+
+        Assert.Null((await EnrichIssue(db, anchor)).IssueGroup!.NewRecoveryResultId);
+
+        var current = await db.AddResult(candidate, HealthResult.Unhealthy, "00000000-0000-0000-0000-000000000002");
+        var item = await EnrichIssue(db, anchor);
+        Assert.Equal(anchor.Id, item.Id);
+        Assert.Equal(current.Id, item.IssueGroup!.NewRecoveryResultId);
+    }
+
+    [Fact]
+    public async Task NewRecoveryChoiceExcludesUnavailableFilesAndEveryExistingEpisodeAttempt()
+    {
+        await using var db = await TestDatabase.Create();
+        var source = Guid.NewGuid();
+        var anchorFile = await db.AddFile("season/anchor.mkv");
+        anchorFile.NzbBlobId = source;
+        var anchor = await db.AddResult(anchorFile, HealthResult.Unhealthy);
+        db.Recoveries.Add(new HealthRecovery { DavItemId = anchorFile.Id, ResultId = anchor.Id,
+            SourceNzbId = source, Scope = "Episode", State = "Monitoring", TargetJson = "{}" });
+
+        foreach (var state in new[] { "Queued", "Monitoring", "Attention", "NoMatch", "Failed", "Replaced" })
+        {
+            var (file, failure) = await AddCandidate($"{state}.mkv");
+            db.Recoveries.Add(new HealthRecovery { DavItemId = file.Id, ResultId = failure.Id,
+                SourceNzbId = source, Scope = "Episode", State = state });
+        }
+        var (healthy, _) = await AddCandidate("healthy.mkv");
+        await db.AddResult(healthy, HealthResult.Healthy);
+        var (unverified, _) = await AddCandidate("unverified.mkv");
+        await db.AddResult(unverified, HealthResult.Unverified);
+        var (deleted, _) = await AddCandidate("deleted.mkv");
+        db.Items.Remove(deleted);
+        var (_, retired) = await AddCandidate("retired.mkv");
+        retired.RepairStatus = RepairAction.Replaced;
+        var (history, _) = await AddCandidate("history.mkv");
+        history.HistoryItemId = Guid.NewGuid();
+        await AddCandidate("directory.mkv", DavItem.ItemType.Directory);
+        await AddCandidate("subtitle.srt");
+        var (unrelated, _) = await AddCandidate("unrelated.mkv");
+        unrelated.NzbBlobId = Guid.NewGuid();
+        var (unknownSource, _) = await AddCandidate("unknown-source.mkv");
+        unknownSource.NzbBlobId = null;
+        await db.SaveChangesAsync();
+
+        Assert.Null((await EnrichIssue(db, anchor)).IssueGroup!.NewRecoveryResultId);
+
+        var (_, eligible) = await AddCandidate("new-failure.mkv");
+        Assert.Equal(eligible.Id, (await EnrichIssue(db, anchor)).IssueGroup!.NewRecoveryResultId);
+
+        async Task<(DavItem File, HealthCheckResult Result)> AddCandidate(string name,
+            DavItem.ItemType type = DavItem.ItemType.UsenetFile)
+        {
+            var file = await db.AddFile("season/" + name, type);
+            file.NzbBlobId = source;
+            return (file, await db.AddResult(file, HealthResult.Unhealthy));
+        }
+    }
+
+    [Theory]
+    [InlineData("Resolving", "Queued")]
+    [InlineData("SeasonPack", "Monitoring")]
+    [InlineData("SeasonPack", "Attention")]
+    [InlineData("SeasonPack", "NoMatch")]
+    [InlineData("SeasonPack", "Replaced")]
+    public async Task OverlappingSourceRecoveryPreventsANewEpisodeChoice(string scope, string state)
+    {
+        await using var db = await TestDatabase.Create();
+        var source = Guid.NewGuid();
+        var original = await db.AddFile("season/episode-12.mkv");
+        var sibling = await db.AddFile("season/episode-13.mkv");
+        original.NzbBlobId = sibling.NzbBlobId = source;
+        var anchor = await db.AddResult(original, HealthResult.Unhealthy);
+        await db.AddResult(sibling, HealthResult.Unhealthy);
+        db.Recoveries.Add(new HealthRecovery { DavItemId = original.Id, ResultId = anchor.Id,
+            SourceNzbId = source, Scope = scope, State = state, TargetJson = "{}" });
+        db.Items.Remove(original);
+        await db.SaveChangesAsync();
+
+        var item = await EnrichIssue(db, anchor);
+
+        Assert.Equal(anchor.Id, item.Id);
+        Assert.Equal(source, item.NzbBlobId);
+        Assert.Null(item.IssueGroup!.NewRecoveryResultId);
+    }
+
+    private static async Task<HealthCheckHistoryItem> EnrichIssue(TestDatabase db, HealthCheckResult anchor) =>
+        Assert.Single(await GetHealthCheckHistoryController.EnrichIssueGroups(
+            [new(anchor.Id, anchor.CreatedAt, anchor.DavItemId, anchor.Path, anchor.Result,
+                anchor.RepairStatus, anchor.Message, anchor.Details, null, null)],
+            db.Items, db.Results, recoveries: db.Recoveries));
+
     [Fact]
     public async Task SeparateEpisodeRepairsRemainSeparateInRepairedListAfterCleanup()
     {

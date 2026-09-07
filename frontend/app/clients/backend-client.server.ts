@@ -893,6 +893,7 @@ export type HealthCheckResult = {
     issueGroup?: {
         confirmedMissingArticles: number,
         fileIds: string[],
+        newRecoveryResultId: string | null,
         recordedFailedChecks: number,
         files: { davItemId: string, path: string, message: string | null, missingArticleIds: string[], recordedFailedChecks: number }[],
     } | null,

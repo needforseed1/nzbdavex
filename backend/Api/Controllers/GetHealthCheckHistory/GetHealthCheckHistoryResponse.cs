@@ -28,6 +28,7 @@ public sealed record HealthIssueGroup(int ConfirmedMissingArticles, int Recorded
     List<HealthIssueFile> Files)
 {
     public Guid[] FileIds { get; init; } = [];
+    public Guid? NewRecoveryResultId { get; init; }
 }
 
 public sealed record HealthIssueFile(Guid DavItemId, string Path, string? Message,

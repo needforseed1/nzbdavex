@@ -5,6 +5,8 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using NzbWebDAV.Api.Controllers;
+using NzbWebDAV.Api.Controllers.GetHealthCheckHistory;
 using NzbWebDAV.Api.Controllers.HealthRecoveries;
 using NzbWebDAV.Clients.RadarrSonarr;
 using NzbWebDAV.Config;
@@ -194,6 +196,56 @@ public class HealthRecoveryPreviewTests
             && x.GetProperty("ResultId").GetGuid() == firstFailure!.Id);
         Assert.Contains(items, x => x.GetProperty("DavItemId").GetGuid() == second.Id
             && x.GetProperty("ResultId").GetGuid() == secondFailure!.Id);
+    }
+
+    [Theory]
+    [InlineData("Monitoring", false)]
+    [InlineData("Attention", false)]
+    [InlineData("Monitoring", true)]
+    [InlineData("Attention", true)]
+    [InlineData("NoMatch", true)]
+    public async Task GroupOffersNewSiblingRepairWithoutChangingSavedRecovery(string state, bool cleanedUp)
+    {
+        await using var fixture = await Fixture.Create();
+        var (original, originalFailure) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        var existing = fixture.AddJob(original, originalFailure!, state);
+        existing.TargetJson = SavedTarget(existing, false);
+        var savedTarget = existing.TargetJson;
+        var savedRun = existing.RunId;
+        if (cleanedUp) fixture.Db.Items.Remove(original);
+        var (sibling, siblingFailure) = await fixture.AddFile("Show.S22E13.mkv", HealthResult.Unhealthy);
+        await fixture.Db.SaveChangesAsync();
+
+        var anchor = await HealthCheckQueries.IssueResults(fixture.Db.HealthCheckResults).SingleAsync();
+        var page = await GetHealthCheckHistoryController.EnrichIssueGroups(
+            [new(anchor.Id, anchor.CreatedAt, anchor.DavItemId, anchor.Path, anchor.Result,
+                anchor.RepairStatus, anchor.Message, anchor.Details, null, null)],
+            fixture.Db.Items, fixture.Db.HealthCheckResults, recoveries: fixture.Db.HealthRecoveries);
+        var row = Assert.Single(page);
+        Assert.Equal(originalFailure!.Id, row.Id);
+        Assert.Equal(fixture.Source, row.NzbBlobId);
+        Assert.Equal(siblingFailure!.Id, row.IssueGroup!.NewRecoveryResultId);
+        var serialized = JsonSerializer.SerializeToElement(row.IssueGroup, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.Equal(siblingFailure.Id, serialized.GetProperty("newRecoveryResultId").GetGuid());
+
+        var resultId = row.IssueGroup.NewRecoveryResultId!.Value;
+        var preview = await fixture.Service.PreviewAsync(fixture.Db, resultId, default);
+        Assert.Null(preview.SavedScope);
+        Assert.Null(preview.PreviousRunId);
+        Assert.False(preview.CanReplaceSeason);
+        Assert.Equal(sibling.Id, Assert.Single(preview.Files, x => x.CanRepair).DavItemId);
+        var created = Assert.Single(await fixture.Service.EnqueueBatchAsync(fixture.Db, resultId,
+            [resultId], "episode", null, default));
+
+        Assert.Equal(sibling.Id, created.DavItemId);
+        Assert.Equal(siblingFailure.Id, created.ResultId);
+        Assert.Equal("Episode", created.Scope);
+        Assert.Equal("Queued", created.State);
+        var preserved = await fixture.Db.HealthRecoveries.AsNoTracking().SingleAsync(x => x.DavItemId == original.Id);
+        Assert.Equal(savedRun, preserved.RunId);
+        Assert.Equal(savedTarget, preserved.TargetJson);
+        Assert.Equal(state, preserved.State);
+        Assert.Equal(originalFailure.Id, preserved.ResultId);
     }
 
     [Fact]

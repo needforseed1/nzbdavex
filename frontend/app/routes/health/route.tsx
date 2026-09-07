@@ -3,6 +3,7 @@ import styles from "./route.module.css";
 import { backendClient, type HealthCheckQueueResponse, type HealthCheckHistoryResponse, type HealthCheckResult } from "~/clients/backend-client.server";
 import { HealthStats } from "./components/health-stats/health-stats";
 import { RecoveryModal } from "./components/recovery-modal";
+import { RecoveryActions } from "./components/recovery-actions";
 import { recoveryRequest, type RecoveryPreview } from "./recovery-selection";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { connectWebsocket, receiveMessage } from "~/utils/websocket-util";
@@ -67,13 +68,17 @@ function HealthActionIcon({ action }: { action: "recheck" | "replacement" }) {
 }
 
 function HealthResultRow({ item, busy, recheck, recovery, recover, relatedRecoveries = [], retryRecovery }: {
-    item: HealthCheckResult; busy: boolean; recheck: () => void; recovery?: Recovery; recover: () => void;
+    item: HealthCheckResult; busy: boolean; recheck: () => void; recovery?: Recovery; recover: (resultId: string) => void;
     relatedRecoveries?: Recovery[]; retryRecovery?: (resultId: string) => void;
 }) {
     const [expanded, setExpanded] = useState(false);
     const detailsId = `health-details-${item.id}`;
     const details = item.details;
     const group = item.issueGroup;
+    const newRecoveryResultId = group ? group.newRecoveryResultId
+        : !recovery && item.result === 1 ? item.id : null;
+    // Saved deletion targets pin the group result; preflight failures use the latest verdict.
+    const retryRecoveryTarget = recovery && { resultId: item.id, canRetry: recovery.canRetry && item.result === 1 };
     const hasRecheckFiles = group === undefined || group === null || group.fileIds.length > 0;
     const replaced = recovery?.state === "Replaced" || item.repairStatus === 4;
     const otherRecoveries = relatedRecoveries.filter(job => job.runId !== recovery?.runId);
@@ -110,12 +115,10 @@ function HealthResultRow({ item, busy, recheck, recovery, recover, relatedRecove
                         disabled={busy || !hasRecheckFiles || item.repairStatus === 1 || item.repairStatus === 2} onClick={recheck}>
                         <HealthActionIcon action="recheck" />
                     </Button>
-                    <Button size="sm" variant="secondary" className={recovery?.canRetry ? undefined : styles.actionButton}
-                        aria-label={recovery?.canRetry ? "Retry replacement" : "Find replacement"}
-                        disabled={busy || item.result !== 1 || (!!recovery && !recovery.canRetry)} onClick={recover}
-                        title={item.result !== 1 ? "Recheck to confirm missing articles first" : recovery?.canRetry ? "Retry replacement" : "Find replacement in Arr"}>
-                        {recovery?.canRetry ? "Retry" : <HealthActionIcon action="replacement" />}
-                    </Button>
+                    <RecoveryActions newRecoveryResultId={newRecoveryResultId} recovery={retryRecoveryTarget}
+                        busy={busy} onRecover={recover} className={styles.actionButton}>
+                        <HealthActionIcon action="replacement" />
+                    </RecoveryActions>
                 </>}
             </div></td>
         </tr>
@@ -375,7 +378,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
                         && !!item.nzbBlobId && x.sourceNzbId === item.nzbBlobId);
                     return <HealthResultRow key={item.id} item={item} busy={busy} recovery={recovery}
                         relatedRecoveries={relatedRecoveries} retryRecovery={repair}
-                        recheck={() => command("enqueue", item.issueGroup?.fileIds ?? [item.davItemId])} recover={() => repair(item.id)} />;
+                        recheck={() => command("enqueue", item.issueGroup?.fileIds ?? [item.davItemId])} recover={repair} />;
                 })}</tbody>
             </Table>
             {history.items.length === 0 && <p>No health issues found.</p>}

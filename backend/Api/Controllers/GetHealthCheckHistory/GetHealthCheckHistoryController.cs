@@ -2,6 +2,7 @@
 using Microsoft.EntityFrameworkCore;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
+using NzbWebDAV.Utils;
 
 namespace NzbWebDAV.Api.Controllers.GetHealthCheckHistory;
 
@@ -61,7 +62,7 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
 
     internal static async Task<List<HealthCheckHistoryItem>> EnrichIssueGroups(
         List<HealthCheckHistoryItem> page, IQueryable<DavItem> files,
-        IQueryable<HealthCheckResult> results, CancellationToken ct = default,
+        DbSet<HealthCheckResult> results, CancellationToken ct = default,
         IQueryable<HealthRecovery>? recoveries = null)
     {
         if (page.Count == 0) return page;
@@ -100,6 +101,21 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
             : members.TryGetValue(id, out var source) && recovery.SourceNzbId == source)).ToHashSet();
         var recheckIds = (await files.Where(x => fileIds.Contains(x.Id) && x.Type == DavItem.ItemType.UsenetFile
             && x.HistoryItemId == null).Select(x => x.Id).ToListAsync(ct)).Where(id => !retiredIds.Contains(id)).ToHashSet();
+        // The saved group anchor owns status and retries. A new repair needs a separate,
+        // current failure so a pending episode cannot hide newly damaged siblings.
+        var newRecoveryResults = recoveries is null ? [] : await (
+            from result in HealthCheckQueries.LatestResults(results)
+            join file in files on result.DavItemId equals file.Id
+            where file.NzbBlobId != null && nzbIds.Contains(file.NzbBlobId.Value)
+                && file.Type == DavItem.ItemType.UsenetFile && file.HistoryItemId == null
+                && result.Result == HealthCheckResult.HealthResult.Unhealthy
+                && result.RepairStatus != HealthCheckResult.RepairAction.Replaced
+                && !recoveries.Any(recovery => recovery.DavItemId == file.Id
+                    || (recovery.SourceNzbId == file.NzbBlobId && recovery.Scope != "Episode"))
+            orderby result.CreatedAt descending, result.Id
+            select new { result.Id, SourceNzbId = file.NzbBlobId!.Value, file.Path }).ToListAsync(ct);
+        var newRecoveryIds = newRecoveryResults.Where(x => FilenameUtil.IsVideoFile(x.Path))
+            .GroupBy(x => x.SourceNzbId).ToDictionary(x => x.Key, x => (Guid?)x.First().Id);
         // Include all recorded failures, not only the latest check or the visible page.
         // Repeated observations of the same article are counted once per source NZB.
         var failures = await results.AsNoTracking().Where(x => fileIds.Contains(x.DavItemId) &&
@@ -120,7 +136,8 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
             return item with { NzbBlobId = item.NzbBlobId ?? sourceIds.GetValueOrDefault(item.DavItemId),
                 IssueGroup = new HealthIssueGroup(
                 fileDetails.SelectMany(x => x.MissingArticleIds).Distinct(StringComparer.Ordinal).Count(),
-                recorded.Count, fileDetails) { FileIds = members.Where(x => x.Value == key)
+                recorded.Count, fileDetails) { NewRecoveryResultId = newRecoveryIds.GetValueOrDefault(key),
+                    FileIds = members.Where(x => x.Value == key)
                     .Select(x => x.Key).Append(item.DavItemId).Where(recheckIds.Contains).Distinct().ToArray() } };
         }).ToList();
     }
