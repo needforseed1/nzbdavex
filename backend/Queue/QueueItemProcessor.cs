@@ -572,10 +572,6 @@ public class QueueItemProcessor(
         Log.Information("queue-stage nzo={NzoId} job={JobName} stage=processors start processors={Processors}",
             queueItem.Id, queueItem.JobName, fileProcessors.Count);
         var processorConcurrency = GetProcessorConcurrency(configManager.GetMaxQueueConnections());
-        var fileProcessingTask = fileProcessors
-            .Select(x => x!.ProcessAsync(part2Progress.SubProgress))
-            .WithConcurrencyAsync(processorConcurrency)
-            .GetAllAsync(ct);
 
         if (shouldCheckHealth && healthCheckTask is null)
             articlesToCheck = GetRequiredHealthSegmentIds(fileInfos, configManager.GetBlocklistedFiles());
@@ -593,7 +589,12 @@ public class QueueItemProcessor(
         List<BaseProcessor.Result?> fileProcessingResultsAll;
         try
         {
-            fileProcessingResultsAll = await fileProcessingTask.ConfigureAwait(false);
+            fileProcessingResultsAll = await BoundedTaskGroup.RunAsync(
+                fileProcessors,
+                (createProcessor, processorToken) => createProcessor(processorToken)
+                    .ProcessAsync(part2Progress.SubProgress),
+                processorConcurrency,
+                ct).ConfigureAwait(false);
         }
         catch
         {
@@ -980,7 +981,7 @@ public class QueueItemProcessor(
         return result;
     }
 
-    private IEnumerable<BaseProcessor> GetFileProcessors
+    private IEnumerable<Func<CancellationToken, BaseProcessor>> GetFileProcessors
     (
         List<GetFileInfosStep.FileInfo> fileInfos,
         string? archivePassword,
@@ -994,22 +995,22 @@ public class QueueItemProcessor(
         foreach (var group in groups)
         {
             if (group.Key == "7z")
-                yield return new SevenZipProcessor(group.ToList(), usenetClient, configManager, archivePassword, ct);
+                yield return processorToken => new SevenZipProcessor(group.ToList(), usenetClient, configManager, archivePassword, processorToken);
 
             else if (group.Key == "rar")
             {
                 if (skipRarGroup) continue;
                 foreach (var fileInfo in group)
-                    yield return new RarProcessor(fileInfo, usenetClient, archivePassword, ct);
+                    yield return processorToken => new RarProcessor(fileInfo, usenetClient, archivePassword, processorToken);
             }
 
             else if (group.Key == "multipart-mkv")
-                yield return new MultipartMkvProcessor(group.ToList(), usenetClient, ct);
+                yield return processorToken => new MultipartMkvProcessor(group.ToList(), usenetClient, processorToken);
 
             else if (group.Key == "other")
                 foreach (var fileInfo in group)
                     if (ShouldProcessNonArchiveFile(fileInfo.FileName, blocklistedFiles))
-                        yield return new FileProcessor(fileInfo, usenetClient, ct);
+                        yield return processorToken => new FileProcessor(fileInfo, usenetClient, processorToken);
         }
     }
 

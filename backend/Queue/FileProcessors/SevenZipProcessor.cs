@@ -124,21 +124,30 @@ public class SevenZipProcessor : BaseProcessor
 
         // otherwise, let's populate the missing file sizes.
         var progressPercentage = progress.ToPercentage(missingFileSizes.Count);
-        var populatedFileSizes = await missingFileSizes
-            .Select(PopulateMissingFileSize)
-            .WithConcurrencyAsync(_configManager.GetMaxQueueConnections())
-            .GetAllAsync(_ct, progressPercentage)
-            .ConfigureAwait(false);
+        var completed = 0;
+        var progressLock = new Lock();
+        var populatedFileSizes = await BoundedTaskGroup.RunAsync(
+            missingFileSizes,
+            async (fileInfo, token) =>
+            {
+                var populated = await PopulateMissingFileSize(fileInfo, token).ConfigureAwait(false);
+                // The parent aggregate expects ordered, serial reports from
+                // each processor even though its size probes complete in parallel.
+                lock (progressLock) progressPercentage.Report(++completed);
+                return populated;
+            },
+            _configManager.GetMaxQueueConnections(),
+            _ct).ConfigureAwait(false);
         progress.Report(100);
         return withFileSizes.Concat(populatedFileSizes).ToList();
     }
 
-    private async Task<GetFileInfosStep.FileInfo> PopulateMissingFileSize(GetFileInfosStep.FileInfo fileInfo)
+    private async Task<GetFileInfosStep.FileInfo> PopulateMissingFileSize(GetFileInfosStep.FileInfo fileInfo, CancellationToken cancellationToken)
     {
         return fileInfo with
         {
             FileSize = await _usenetClient
-                .GetFileSizeAsync(fileInfo.NzbFile, _ct)
+                .GetFileSizeAsync(fileInfo.NzbFile, cancellationToken)
                 .ConfigureAwait(false)
         };
     }
