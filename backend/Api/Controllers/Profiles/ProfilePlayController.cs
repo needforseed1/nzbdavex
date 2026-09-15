@@ -971,10 +971,7 @@ public class ProfilePlayController(
                         && configManager.IsPlaybackWatchdogEnabled()
                         && newlyEnqueuedNzoId.HasValue;
         var stallWindow = TimeSpan.FromSeconds(configManager.GetGrabStallFailoverWindowSeconds());
-        var maxPerCandidate = TimeSpan.FromSeconds(configManager.GetGrabStallFailoverCeilingSeconds());
-        var candidateStart = DateTimeOffset.UtcNow;
-        var lastProgress = -1;
-        var lastProgressAt = candidateStart;
+        var stallTracker = new PlaybackStallTracker(stallWindow);
 
         while (DateTimeOffset.UtcNow < deadline)
         {
@@ -1043,17 +1040,7 @@ public class ProfilePlayController(
 
             if (stallFailover)
             {
-                var (inProg, inProgPct) = queueManager.GetInProgressQueueItem();
-                var isMine = inProg?.Id == nzoId;
-                var now = DateTimeOffset.UtcNow;
-                if (!isMine)
-                    lastProgressAt = now;
-                else if (inProgPct is { } pct && pct != lastProgress)
-                {
-                    lastProgress = pct;
-                    lastProgressAt = now;
-                }
-                if ((isMine && now - lastProgressAt >= stallWindow) || now - candidateStart >= maxPerCandidate)
+                if (stallTracker.IsStalled(queueManager.GetActivitySnapshot(nzoId), commitTimer.Elapsed))
                     return (null, CommitReason.Aborted, newlyEnqueuedNzoId, null, null, null, null, null, null);
             }
 

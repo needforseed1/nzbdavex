@@ -83,7 +83,7 @@ Remaining limitations:
 | Verify mode | **Working** | none/stat/body routing is wired. |
 | `play.verify-sample-count` | **Fixed / added to UI** | The active backend setting was hidden; it is now shown when verification is relevant and validated 1–10. |
 | Candidate negative-cache minutes | **Working / validated** | TTL is wired and bounded. Provider changes now clear the health service’s stale cache because the listener watches `usenet.providers`, not the obsolete single-host key. |
-| Stall failover enabled, window, ceiling | **Working / validated** | Ceiling must be at least the window; documented ranges are enforced. |
+| Stall failover enabled, window | **Updated 2026-09-15** | Tracks actual preparation/health progress after admission. The unconditional candidate ceiling was removed; total playback budget remains. Legacy ceiling values are accepted but unused. See [playback findings](playback-flow-findings.md). |
 | Variant mode, tolerance, max copies, replay, fallback, eviction strategy | **Working / validated** | Off/smart/collect-all and eviction modes are wired. `never` intentionally allows the cap to be exceeded. |
 | Variant eviction grace | **Description fixed / Decision** | Code protects recently created/played copies, not a continuously open stream. It is now labelled “recent-use grace”. True active-read protection needs HistoryItem↔active-read identity integration. |
 

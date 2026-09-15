@@ -40,7 +40,8 @@ public class QueueItemProcessor(
     ConcurrentDictionary<Guid, int> retryAttempts,
     ConcurrentDictionary<Guid, int> unverifiableAttempts,
     Action firstSegmentsCompleted,
-    CancellationToken ct
+    CancellationToken ct,
+    Action? progressActivity = null
 )
 {
     // Retry a transient provider failure observed after preparation once, then
@@ -95,6 +96,7 @@ public class QueueItemProcessor(
             BuildQueueItemStatusMessage(queueItem.Id, "Downloading"));
 
         using var providerScope = providerUsageTracker.BeginScope(queueItem.Id);
+        using var byteCapture = providerUsageTracker.BeginByteCapture();
         using var recoveryNoticeCapture = providerUsageTracker.BeginRecoveryNoticeCapture(notice =>
             _ = websocketManager.SendMessage(
                 WebsocketTopic.QueueItemRecoveryNotice,
@@ -368,8 +370,8 @@ public class QueueItemProcessor(
                     queueItem.Id, queueItem.JobName, articlesToCheck.Count, overlap);
             }
             healthProgress.Report(0);
-            var currentHealthProgress = new InlineProgress<int>(value => healthProgress.Report(value))
-                .ToPercentage(articlesToCheck.Count);
+            var currentHealthProgress = new QueueHealthProgress(
+                articlesToCheck.Count, healthProgress, progressActivity);
             var healthCheckConcurrency = configManager.GetHealthCheckConnections();
             var healthPipelineDepth = configManager.GetHealthPipeliningDepth();
             var healthPipelineLanes = Math.Min(
@@ -489,9 +491,15 @@ public class QueueItemProcessor(
         // Provider recovery details remain available in the persisted Watchdog
         // statistics after this stage completes.
         providerUsageTracker.ReportRecoveryNotice(null);
+        string? recordedPrepStage = null;
         void RecordPrepProgress(string lastStage, long par2Ms = 0, long rarMs = 0,
             long processorsMs = 0, bool lazyRarMounted = false)
         {
+            if (recordedPrepStage != lastStage)
+            {
+                recordedPrepStage = lastStage;
+                progressActivity?.Invoke();
+            }
             _prepDurationMs = ToDurationMs(msFirstSeg + par2Ms + rarMs + processorsMs);
             providerUsageTracker.RecordPrepStats(new PrepUsageSnapshot(
                 prepFiles.Count, prepConnections, queuedMs, msFirstSeg, par2Ms, rarMs, processorsMs,

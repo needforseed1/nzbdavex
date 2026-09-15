@@ -209,27 +209,9 @@ export function WatchdogSettings({ config, setNewConfig }: WatchdogSettingsProps
                     value={config["grab.stall-failover-window-seconds"] ?? "2"}
                     onChange={e => set("grab.stall-failover-window-seconds", e.target.value)} />
                 <p className={styles.hint}>
-                    A candidate that has started but reported no progress for this many seconds is set aside.
-                    A candidate that keeps reporting progress is never set aside by this window — but the
-                    per-candidate ceiling below still applies. Default 2.
-                </p>
-            </Form.Group>
-
-            <Form.Group className={styles.section}>
-                <Form.Label>Per-candidate ceiling (seconds)</Form.Label>
-                <Form.Control
-                    className={styles.input}
-                    type="number"
-                    min={5}
-                    max={120}
-                    disabled={!enabled || !stallFailoverEnabled}
-                    value={config["grab.stall-failover-ceiling-seconds"] ?? "5"}
-                    onChange={e => set("grab.stall-failover-ceiling-seconds", e.target.value)} />
-                <p className={styles.hint}>
-                    Upper limit on how long a single candidate is given before moving on — it applies even
-                    to a candidate that is actively progressing, not just one stuck in the queue. If large
-                    releases need longer than this to prepare, they will be set aside on every attempt:
-                    raise the ceiling if big items keep failing to start. Default 5.
+                    A candidate that has started but made no preparation or health-check progress for this
+                    many seconds is set aside. Waiting in the queue does not count as a stall. Progressing
+                    candidates can continue until the total playback budget expires. Default 2.
                 </p>
             </Form.Group>
 
@@ -391,7 +373,6 @@ export function isWatchdogSettingsValid(config: Record<string, string>) {
         ["play.max-attempts", "10", 1, 200],
         ["play.candidate-negative-cache-minutes", "5", 1, 1440],
         ["grab.stall-failover-window-seconds", "2", 2, 60],
-        ["grab.stall-failover-ceiling-seconds", "5", 5, 120],
         ["variants.tolerance-pct", "25", 0, 100],
         ["variants.max-per-group", "3", 0, 50],
         ["variants.eviction-active-grace-seconds", "60", 0, 300],
@@ -403,7 +384,5 @@ export function isWatchdogSettingsValid(config: Record<string, string>) {
     const verifySampleCount = config["play.verify-sample-count"];
     if (verifySampleCount !== undefined && !isIntegerInRange(verifySampleCount, 1, 10)) return false;
 
-    const stallWindow = Number(value("grab.stall-failover-window-seconds", "2"));
-    const stallCeiling = Number(value("grab.stall-failover-ceiling-seconds", "5"));
-    return stallCeiling >= stallWindow;
+    return true;
 }

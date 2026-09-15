@@ -64,6 +64,20 @@ public class QueueManager : IDisposable
     public int? GetInProgressQueueHealthProgress() =>
         _inProgressQueueItem?.HealthProgressPercentage;
 
+    internal QueueActivitySnapshot? GetActivitySnapshot(Guid queueItemId)
+    {
+        var current = _inProgressQueueItem;
+        if (current?.QueueItem.Id != queueItemId) return null;
+
+        return new QueueActivitySnapshot(
+            current.ProgressPercentage,
+            current.HealthProgressPercentage,
+            Interlocked.Read(ref current.ActivityVersion),
+            _providerUsageTracker.Snapshot(queueItemId).Values.Sum(),
+            _providerUsageTracker.SnapshotBytes(queueItemId).Values.Sum(),
+            _providerUsageTracker.SnapshotPrep(queueItemId)?.LastStage);
+    }
+
     public void AwakenQueue(DateTime? dateTime = null)
     {
         _sleepingQueueSignal.Awaken(dateTime);
@@ -313,7 +327,8 @@ public class QueueManager : IDisposable
             _configManager, _websocketManager, _providerUsageTracker,
             _watchdogLog, _sourceTracker, progressHook, healthProgressHook,
             _retryAttempts, _unverifiableAttempts,
-            EndQueuePrewarm, cts.Token
+            EndQueuePrewarm, cts.Token,
+            progressActivity: () => Interlocked.Increment(ref inProgressQueueItem.ActivityVersion)
         ).ProcessAsync();
         return inProgressQueueItem;
     }
@@ -379,6 +394,7 @@ public class QueueManager : IDisposable
         public QueueItem QueueItem { get; init; }
         public int ProgressPercentage { get; set; }
         public int? HealthProgressPercentage { get; set; }
+        public long ActivityVersion;
         public Task ProcessingTask { get; set; }
         public CancellationTokenSource CancellationTokenSource { get; init; }
     }
