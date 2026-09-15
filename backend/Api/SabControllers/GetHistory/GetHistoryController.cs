@@ -16,7 +16,7 @@ public class GetHistoryController(
     ProviderUsageTracker providerUsageTracker
 ) : SabApiController.BaseController(httpContext, configManager)
 {
-    private async Task<GetHistoryResponse> GetHistoryAsync(GetHistoryRequest request)
+    internal async Task<GetHistoryResponse> GetHistoryAsync(GetHistoryRequest request)
     {
         // get query
         IQueryable<HistoryItem> query = dbClient.Ctx.HistoryItems;
@@ -27,36 +27,40 @@ public class GetHistoryController(
         query = HistoryCategoryClassifier.ApplyFilter(
             query, request.Category, usePhysicalCategories: isStreamingClient);
 
-        // get total count
-        var totalCountPromise = query
-            .CountAsync(request.CancellationToken);
-        var categoriesQuery = dbClient.Ctx.HistoryItems
-            .Select(q => new { q.Category, q.SubmissionSource })
-            .Distinct()
-            .OrderBy(item => item.Category);
-
-        // get history items
-        var historyItemsPromise = query
-            .OrderByDescending(q => q.CreatedAt)
-            .Skip(request.Start)
-            .Take(request.Limit)
-            .ToArrayAsync(request.CancellationToken);
-
-        // await results
-        var totalCount = await totalCountPromise.ConfigureAwait(false);
-        var historyItems = await historyItemsPromise.ConfigureAwait(false);
-        var categoryPairs = await categoriesQuery
-            .ToArrayAsync(request.CancellationToken).ConfigureAwait(false);
-        var categories = categoryPairs
-            .Select(item => HistoryCategoryClassifier.GetDisplayCategory(
-                item.Category, item.SubmissionSource))
-            .Distinct(StringComparer.Ordinal)
-            .OrderBy(category => category, StringComparer.Ordinal)
-            .ToList();
+        int totalCount;
+        HistoryItem[] historyItems;
+        List<string> categories;
+        if (request.NzoIds.Count == 1 && request.Start >= 0 && request.Limit >= 0)
+        {
+            // Completion polls need only one indexed lookup. Derive count and
+            // targeted categories before paging so an empty page keeps its total.
+            var matches = await query.ToArrayAsync(request.CancellationToken).ConfigureAwait(false);
+            totalCount = matches.Length;
+            historyItems = matches.Skip(request.Start).Take(request.Limit).ToArray();
+            categories = matches.Select(item => HistoryCategoryClassifier.GetDisplayCategory(
+                item.Category, item.SubmissionSource)).Distinct(StringComparer.Ordinal)
+                .OrderBy(category => category, StringComparer.Ordinal).ToList();
+        }
+        else
+        {
+            totalCount = await query.CountAsync(request.CancellationToken).ConfigureAwait(false);
+            historyItems = await query.OrderByDescending(q => q.CreatedAt)
+                .Skip(request.Start).Take(request.Limit)
+                .ToArrayAsync(request.CancellationToken).ConfigureAwait(false);
+            // Browse responses retain the global category menu, including when
+            // a category filter or an empty page hides some history rows.
+            var categoryPairs = await dbClient.Ctx.HistoryItems
+                .Select(q => new { q.Category, q.SubmissionSource }).Distinct()
+                .ToArrayAsync(request.CancellationToken).ConfigureAwait(false);
+            categories = categoryPairs.Select(item => HistoryCategoryClassifier.GetDisplayCategory(
+                item.Category, item.SubmissionSource)).Distinct(StringComparer.Ordinal)
+                .OrderBy(category => category, StringComparer.Ordinal).ToList();
+        }
 
         // get download folders
-        var downloadFolderIds = historyItems.Select(x => x.DownloadDirId).ToHashSet();
-        var davItems = await dbClient.Ctx.Items
+        var downloadFolderIds = historyItems.Where(x => x.DownloadDirId.HasValue)
+            .Select(x => x.DownloadDirId!.Value).ToHashSet();
+        var davItems = downloadFolderIds.Count == 0 ? [] : await dbClient.Ctx.Items
             .Where(x => downloadFolderIds.Contains(x.Id))
             .ToArrayAsync(request.CancellationToken).ConfigureAwait(false);
         var davItemsDict = davItems
