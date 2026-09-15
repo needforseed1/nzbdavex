@@ -6,6 +6,7 @@ using NzbWebDAV.Extensions;
 using NzbWebDAV.Models;
 using NzbWebDAV.Queue.DeobfuscationSteps._3.GetFileInfos;
 using NzbWebDAV.Services;
+using NzbWebDAV.Streams;
 using NzbWebDAV.Utils;
 using Serilog;
 using SharpCompress.Common.Rar.Headers;
@@ -60,14 +61,7 @@ public class LazyRarProcessor(
         List<IRarHeader> headers;
         try
         {
-            await using var firstStream = usenetClient.GetFileStream(
-                firstInfo.NzbFile, firstFileSize, readAheadBytes: 0);
-            // Stop as soon as the first file header lands. Walking further
-            // forces SharpCompress to seek past the file data, which on
-            // NzbFileStream triggers InterpolationSearch (~7 STAT calls)
-            // and was the dominant cost of first-volume parse.
-            headers = await RarUtil.ReadHeadersUntilFirstFileAsync(firstStream, password, ct)
-                .ConfigureAwait(false);
+            headers = await ReadFirstHeadersAsync(firstInfo, firstFileSize).ConfigureAwait(false);
         }
         catch (Exception e) when (!e.IsCancellationException())
         {
@@ -199,6 +193,38 @@ public class LazyRarProcessor(
             ArchiveName = GetArchiveName(firstInfo.FileName),
             FirstHeaderFingerprint = TryCaptureWarmupFingerprint(fileHeader),
         };
+    }
+
+    private async Task<List<IRarHeader>> ReadFirstHeadersAsync(
+        GetFileInfosStep.FileInfo firstInfo, long firstFileSize)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (firstInfo.First16KB is { Length: > 0 } bytes)
+        {
+            try
+            {
+                await using var prefix = new LongSeekablePrefixStream(bytes);
+                var headers = await RarUtil.ReadHeadersUntilFirstFileAsync(prefix, password, ct)
+                    .ConfigureAwait(false);
+                // EOF can return a partial list without throwing. Only a complete
+                // archive/file header pair can replace the full-volume parse.
+                if (headers.Any(h => h.HeaderType == HeaderType.Archive)
+                    && headers.Any(h => h.HeaderType == HeaderType.File && !h.IsDirectory()))
+                    return headers;
+            }
+            catch (Exception error) when (!error.IsCancellationException())
+            {
+                Log.Debug("LazyRarProcessor: retained header prefix unavailable ({ErrorType}); opening first volume",
+                    error.GetType().Name);
+            }
+        }
+
+        ct.ThrowIfCancellationRequested();
+        await using var stream = usenetClient.GetFileStream(
+            firstInfo.NzbFile, firstFileSize, readAheadBytes: 0);
+        // Stop at the first file header; walking the payload can trigger costly
+        // article-position probes. Size and eligibility checks remain in ProcessAsync.
+        return await RarUtil.ReadHeadersUntilFirstFileAsync(stream, password, ct).ConfigureAwait(false);
     }
 
     private static CachedRarHeaderParser.HeaderFingerprint? TryCaptureWarmupFingerprint(IRarHeader header)

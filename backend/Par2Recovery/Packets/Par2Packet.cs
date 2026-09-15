@@ -1,35 +1,56 @@
-﻿using System.Runtime.InteropServices;
+using System.Buffers;
+using System.Runtime.InteropServices;
 
-namespace NzbWebDAV.Par2Recovery.Packets
+namespace NzbWebDAV.Par2Recovery.Packets;
+
+public class Par2Packet(Par2PacketHeader header)
 {
-    /// <summary>
-    /// Implements the basic Read mechanism, passing the body bytes to any child class.
-    /// </summary>
-    public class Par2Packet
+    public Par2PacketHeader Header { get; protected set; } = header;
+    protected virtual bool ParsesBody => false;
+    protected virtual int MinimumBodyLength => 0;
+
+    public async Task ReadAsync(Stream stream, CancellationToken ct = default)
     {
-        public Par2PacketHeader Header { get; protected set; }
+        ct.ThrowIfCancellationRequested();
+        var headerSize = (ulong)Marshal.SizeOf<Par2PacketHeader>();
+        if (Header.PacketLength < headerSize || Header.PacketLength % 4 != 0)
+            throw new InvalidDataException("Invalid PAR2 packet length.");
+        var bodyLength = Header.PacketLength - headerSize;
+        var remaining = stream.Length - stream.Position;
+        if (remaining < 0 || bodyLength > (ulong)remaining || bodyLength < (ulong)MinimumBodyLength)
+            throw new InvalidDataException("PAR2 packet body exceeds available bounds or is too short.");
 
-        public Par2Packet(Par2PacketHeader header)
+        if (ParsesBody)
         {
-            Header = header;
-        }
-
-        public async Task ReadAsync(Stream stream)
-        {
-            // Determine the length of the body as the given packet length, minus the length of the header.
-            var bodyLength = Header.PacketLength - (ulong)Marshal.SizeOf<Par2PacketHeader>();
-
-            // Read the calculated number of bytes from the stream.
-            var body = new byte[bodyLength];
-            await stream.ReadExactlyAsync(body.AsMemory(0, (int)bodyLength)).ConfigureAwait(false);
-
-            // Pass the body to the further implementation for parsing.
+            if (bodyLength > (ulong)Array.MaxLength)
+                throw new InvalidDataException("PAR2 descriptor is too large.");
+            var body = new byte[(int)bodyLength];
+            await stream.ReadExactlyAsync(body, ct).ConfigureAwait(false);
             ParseBody(body);
+            return;
         }
 
-        protected virtual void ParseBody(byte[] body)
+        // Only known local streams have cheap seeks. A provider-backed seek can
+        // add article-position probes, so consume those bodies sequentially with
+        // fixed memory instead of allocating the (potentially huge) packet.
+        if (stream is MemoryStream or FileStream)
         {
-            // intentionally left blank
+            stream.Seek((long)bodyLength, SeekOrigin.Current);
+            return;
         }
+        if (bodyLength == 0) return;
+        var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
+        {
+            while (bodyLength > 0)
+            {
+                var count = (int)Math.Min(bodyLength, 64 * 1024UL);
+                await stream.ReadExactlyAsync(buffer.AsMemory(0, count), ct).ConfigureAwait(false);
+                bodyLength -= (ulong)count;
+            }
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
+
+    protected virtual void ParseBody(byte[] body) { }
 }

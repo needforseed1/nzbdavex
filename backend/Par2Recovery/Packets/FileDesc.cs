@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 
 namespace NzbWebDAV.Par2Recovery.Packets
 {
@@ -15,6 +15,9 @@ namespace NzbWebDAV.Par2Recovery.Packets
         public FileDesc(Par2PacketHeader header) : base(header)
         {
         }
+
+        protected override bool ParsesBody => true;
+        protected override int MinimumBodyLength => 56;
 
         protected override void ParseBody(byte[] body)
         {

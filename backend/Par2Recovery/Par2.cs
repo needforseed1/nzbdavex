@@ -1,4 +1,6 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
+using NzbWebDAV.Extensions;
 using System.Text;
 using System.Text.RegularExpressions;
 using NzbWebDAV.Par2Recovery.Packets;
@@ -24,17 +26,19 @@ namespace NzbWebDAV.Par2Recovery
         public static async IAsyncEnumerable<FileDesc> ReadFileDescriptions
         (
             Stream stream,
-            CancellationToken ct = default
+            [EnumeratorCancellation] CancellationToken ct = default
         )
         {
+            ct.ThrowIfCancellationRequested();
             Par2Packet? packet = null;
-            while (stream.Position < stream.Length && !ct.IsCancellationRequested)
+            while (stream.Position < stream.Length)
             {
                 try
                 {
-                    packet = await ReadPacketAsync(stream).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    packet = await ReadPacketAsync(stream, ct).ConfigureAwait(false);
                 }
-                catch (Exception e)
+                catch (Exception e) when (!e.IsCancellationException())
                 {
                     Log.Warning($"Failed to read par2 packet: {e.Message}");
                     yield break;
@@ -47,10 +51,10 @@ namespace NzbWebDAV.Par2Recovery
             }
         }
 
-        private static async Task<Par2Packet> ReadPacketAsync(Stream stream)
+        private static async Task<Par2Packet> ReadPacketAsync(Stream stream, CancellationToken ct)
         {
             // Read a Packet Header.
-            var header = await ReadStructAsync<Par2PacketHeader>(stream).ConfigureAwait(false);
+            var header = await ReadStructAsync<Par2PacketHeader>(stream, ct).ConfigureAwait(false);
 
             // Test if the magic constant matches.
             var magic = Encoding.ASCII.GetString(header.Magic);
@@ -71,7 +75,7 @@ namespace NzbWebDAV.Par2Recovery
             }
 
             // Let the packet type parse more of the stream as needed.
-            await result.ReadAsync(stream).ConfigureAwait(false);
+            await result.ReadAsync(stream, ct).ConfigureAwait(false);
 
             return result;
         }
@@ -82,11 +86,11 @@ namespace NzbWebDAV.Par2Recovery
         /// <typeparam name="T">The struct to read.</typeparam>
         /// <param name="stream">The stream to read from.</param>
         /// <returns>The struct with values read from the stream.</returns>
-        private static async Task<T> ReadStructAsync<T>(Stream stream) where T : struct
+        private static async Task<T> ReadStructAsync<T>(Stream stream, CancellationToken ct) where T : struct
         {
             var size = Marshal.SizeOf<T>();
             var buffer = new byte[size];
-            await stream.ReadExactlyAsync(buffer.AsMemory(0, size)).ConfigureAwait(false);
+            await stream.ReadExactlyAsync(buffer.AsMemory(0, size), ct).ConfigureAwait(false);
             var pinnedBuffer = GCHandle.Alloc(buffer, GCHandleType.Pinned);
             try
             {
