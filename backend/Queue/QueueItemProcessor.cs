@@ -1005,7 +1005,7 @@ public class QueueItemProcessor(
             }
 
             else if (group.Key == "multipart-mkv")
-                yield return processorToken => new MultipartMkvProcessor(group.ToList(), usenetClient, processorToken);
+                yield return processorToken => new MultipartMkvProcessor(group.ToList(), usenetClient, processorToken, configManager.GetMaxQueueConnections());
 
             else if (group.Key == "other")
                 foreach (var fileInfo in group)
