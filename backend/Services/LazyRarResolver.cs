@@ -46,9 +46,8 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
         var meta = mpf.Metadata;
         if (!meta.IsLazy) return meta;
 
-        // Header-encrypted RAR volumes in one set share their KDF parameters.
-        // Scope the derived material to this archive walk: this removes repeat
-        // key derivation without retaining passwords or keys in a process cache.
+        // Reuse derived keys when consecutive header parameters match. Each walk
+        // owns its keys until all of its shared resolution work has drained.
         var rar3DerivedKeyCache = meta.ArchivePassword is null
             ? null
             : new Rar3DerivedKeyCache();
@@ -56,73 +55,85 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
             ? null
             : new Rar5DerivedKeyCache();
 
-        while (true)
+        var metrics = new LazyRarResolutionMetrics(mpf.Id, rar3DerivedKeyCache, rar5DerivedKeyCache);
+        var outcome = "failed";
+        try
         {
-            // Old MemoryPack blobs may deserialize PendingParts as null despite
-            // the property initializer; treat that as "nothing to resolve".
-            var pending = meta.PendingParts ?? [];
-            if (pending.Length == 0) return meta;
-
-            var resolvedBytes = SumResolvedBytes(meta);
-            if (resolvedBytes > targetByteOffset) return meta;
-
-            // Decide how many trailing parts to resolve based on estimates. The
-            // estimates are adjusted at import time so cumulative sums match the
-            // true file length. Real RAR continuation headers can still differ
-            // from the import-time estimate, so after committing exact ranges we
-            // loop until the exact resolved map really covers targetByteOffset.
-            var count = 0;
-            var runningTotal = resolvedBytes;
-            foreach (var p in pending)
+            while (true)
             {
-                count++;
-                runningTotal += p.EstimatedDataSize;
-                if (runningTotal > targetByteOffset) break;
-            }
+                // Old MemoryPack blobs may deserialize PendingParts as null despite
+                // the property initializer; treat that as "nothing to resolve".
+                var pending = meta.PendingParts ?? [];
+                if (pending.Length == 0) { outcome = "resolved"; return meta; }
 
-            var partsToResolve = new DavMultipartFile.PendingPart[count];
-            Array.Copy(pending, partsToResolve, count);
+                var resolvedBytes = SumResolvedBytes(meta);
+                if (resolvedBytes > targetByteOffset) { outcome = "covered"; return meta; }
 
-            // Preserve configured fan-out for ordinary RARs. Passworded RAR
-            // headers can perform CPU-heavy key derivation for every volume,
-            // so keep that path from saturating the host and provider pools.
-            var maxConcurrency = GetResolutionConcurrency(
-                configManager.GetMaxDownloadConnections(),
-                meta.ArchivePassword);
-            using var semaphore = new SemaphoreSlim(maxConcurrency);
-
-            var resolveTasks = partsToResolve.Select(async part =>
-            {
-                await semaphore.WaitAsync(ct).ConfigureAwait(false);
-                try
+                // Decide how many trailing parts to resolve based on estimates. The
+                // estimates are adjusted at import time so cumulative sums match the
+                // true file length. Real RAR continuation headers can still differ
+                // from the import-time estimate, so after committing exact ranges we
+                // loop until the exact resolved map really covers targetByteOffset.
+                var count = 0;
+                var runningTotal = resolvedBytes;
+                foreach (var p in pending)
                 {
-                    return await GetOrStartResolutionAsync(
-                        mpf,
-                        part,
-                        rar3DerivedKeyCache,
-                        rar5DerivedKeyCache,
-                        ct).ConfigureAwait(false);
+                    count++;
+                    runningTotal += p.EstimatedDataSize;
+                    if (runningTotal > targetByteOffset) break;
                 }
-                finally
+
+                var evidence = CachedRarHeaderEvidenceCache.Shared.ForArchive(meta);
+                var partsToResolve = new DavMultipartFile.PendingPart[count];
+                Array.Copy(pending, partsToResolve, count);
+
+                // Preserve configured fan-out for ordinary RARs. Passworded RAR
+                // headers can perform CPU-heavy key derivation for every volume,
+                // so keep that path from saturating the host and provider pools.
+                var maxConcurrency = GetResolutionConcurrency(
+                    configManager.GetMaxDownloadConnections(),
+                    meta.ArchivePassword);
+                using var semaphore = new SemaphoreSlim(maxConcurrency);
+
+                var resolveTasks = partsToResolve.Select(async part =>
                 {
-                    semaphore.Release();
+                    await semaphore.WaitAsync(ct).ConfigureAwait(false);
+                    try
+                    {
+                        return await GetOrStartResolutionAsync(
+                            mpf,
+                            part,
+                            rar3DerivedKeyCache,
+                            rar5DerivedKeyCache,
+                            evidence, metrics, ct).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        semaphore.Release();
+                    }
+                }).ToArray();
+
+                var beforeResolvedBytes = resolvedBytes;
+                var beforePendingCount = pending.Length;
+                var resolveds = await Task.WhenAll(resolveTasks).ConfigureAwait(false);
+                meta = CommitResolvedBatch(mpf, resolveds);
+
+                var afterPendingCount = (meta.PendingParts ?? []).Length;
+                if (SumResolvedBytes(meta) == beforeResolvedBytes && afterPendingCount == beforePendingCount)
+                {
+                    Log.Warning(
+                        "Lazy RAR resolver made no progress for {Id} while seeking to {Offset}; archive mapping may be invalid.",
+                        mpf.Id, targetByteOffset);
+                    return meta;
                 }
-            }).ToArray();
-
-            var beforeResolvedBytes = resolvedBytes;
-            var beforePendingCount = pending.Length;
-            var resolveds = await Task.WhenAll(resolveTasks).ConfigureAwait(false);
-            meta = CommitResolvedBatch(mpf, resolveds);
-
-            var afterPendingCount = (meta.PendingParts ?? []).Length;
-            if (SumResolvedBytes(meta) == beforeResolvedBytes && afterPendingCount == beforePendingCount)
-            {
-                Log.Warning(
-                    "Lazy RAR resolver made no progress for {Id} while seeking to {Offset}; archive mapping may be invalid.",
-                    mpf.Id, targetByteOffset);
-                return meta;
             }
         }
+        catch (OperationCanceledException)
+        {
+            outcome = "cancelled";
+            throw;
+        }
+        finally { metrics.Finish(outcome); }
     }
 
     internal static int GetResolutionConcurrency(
@@ -152,13 +163,23 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
         var rar5DerivedKeyCache = meta.ArchivePassword is null
             ? null
             : new Rar5DerivedKeyCache();
-        var resolved = await GetOrStartResolutionAsync(
-            mpf,
-            pending[0],
-            rar3DerivedKeyCache,
-            rar5DerivedKeyCache,
-            ct).ConfigureAwait(false);
-        return CommitResolvedBatch(mpf, [resolved]);
+        var metrics = new LazyRarResolutionMetrics(mpf.Id, rar3DerivedKeyCache, rar5DerivedKeyCache);
+        var outcome = "failed";
+        try
+        {
+            var resolved = await GetOrStartResolutionAsync(
+                mpf, pending[0], rar3DerivedKeyCache, rar5DerivedKeyCache,
+                CachedRarHeaderEvidenceCache.Shared.ForArchive(meta), metrics, ct).ConfigureAwait(false);
+            var result = CommitResolvedBatch(mpf, [resolved]);
+            outcome = "resolved";
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            outcome = "cancelled";
+            throw;
+        }
+        finally { metrics.Finish(outcome); }
     }
 
     // Coalesce by the part's first segment ID. Two concurrent readers
@@ -169,6 +190,8 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
         DavMultipartFile.PendingPart pending,
         Rar3DerivedKeyCache? rar3DerivedKeyCache,
         Rar5DerivedKeyCache? rar5DerivedKeyCache,
+        CachedRarHeaderEvidenceCache.Scope? evidence,
+        LazyRarResolutionMetrics metrics,
         CancellationToken callerCt)
     {
         var firstSeg = pending.SegmentIds.FirstOrDefault()
@@ -184,17 +207,27 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
                 pending,
                 rar3DerivedKeyCache,
                 rar5DerivedKeyCache,
-                CancellationToken.None),
+                CancellationToken.None, evidence, metrics),
             callerCt);
     }
 
-    private async Task<DavMultipartFile.FilePart> DoResolveAsync(
+    internal async Task<DavMultipartFile.FilePart> DoResolveAsync(
         DavMultipartFile mpf,
         DavMultipartFile.PendingPart pending,
         Rar3DerivedKeyCache? rar3DerivedKeyCache,
         Rar5DerivedKeyCache? rar5DerivedKeyCache,
-        CancellationToken ct)
+        CancellationToken ct,
+        CachedRarHeaderEvidenceCache.Scope? evidence = null,
+        LazyRarResolutionMetrics? metrics = null)
     {
+        using var work = metrics?.StartWork();
+        ct.ThrowIfCancellationRequested();
+        if (evidence?.TryGet(pending, out var reused) == true)
+        {
+            metrics?.RecordWarmupReuse();
+            return reused;
+        }
+
         var meta = mpf.Metadata;
         var pathInArchive = meta.PathInArchive
             ?? throw new InvalidOperationException("Lazy RAR meta missing PathInArchive.");
@@ -204,6 +237,7 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
         {
             try
             {
+                using var prefixTiming = metrics?.CachedPrefix();
                 await using var prefixStream = new MemoryStream(prefix, writable: false);
                 match = await FindContinuationHeaderAsync(
                     prefixStream,
@@ -231,6 +265,7 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
                 await _passwordedNetworkHeaderParses.WaitAsync(ct).ConfigureAwait(false);
             try
             {
+                using var networkTiming = metrics?.NetworkHeader();
                 await using var stream = usenetClient.GetFileStream(
                     pending.SegmentIds, pending.SegmentIdByteRange.Count, readAheadBytes: 0);
                 match = await FindContinuationHeaderAsync(
@@ -253,9 +288,12 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
 
         var dataStart = match.GetDataStartPosition();
         var dataSize = match.GetAdditionalDataSize();
-        var volumeSize = await RarVolumeBounds.EnsureContainsPayloadAsync(
-            pending.SegmentIds, pending.SegmentIdByteRange.Count, checked(dataStart + dataSize),
-            usenetClient, ct).ConfigureAwait(false);
+        var payloadEnd = checked(dataStart + dataSize);
+        long volumeSize;
+        using (pending.SegmentIdByteRange.Count < payloadEnd ? metrics?.BoundsRepair() : null)
+            volumeSize = await RarVolumeBounds.EnsureContainsPayloadAsync(
+                pending.SegmentIds, pending.SegmentIdByteRange.Count, payloadEnd,
+                usenetClient, ct).ConfigureAwait(false);
         return new DavMultipartFile.FilePart
         {
             SegmentIds = pending.SegmentIds,
@@ -286,7 +324,7 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
     // already moved some/all of our resolveds across, in which case we
     // skip them silently. Persists fire-and-forget — a failed write only
     // costs us a re-resolve after restart.
-    private DavMultipartFile.Meta CommitResolvedBatch(DavMultipartFile mpf, DavMultipartFile.FilePart[] resolveds)
+    internal DavMultipartFile.Meta CommitResolvedBatch(DavMultipartFile mpf, DavMultipartFile.FilePart[] resolveds)
     {
         if (resolveds.Length == 0) return mpf.Metadata;
 
@@ -331,6 +369,9 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
             var newPending = new DavMultipartFile.PendingPart[pendingParts.Length - matchedCount];
             Array.Copy(pendingParts, matchedCount, newPending, 0, newPending.Length);
 
+            if (newPending.Length == 0)
+                ValidateCompleteEncryptedMap(meta.AesParams, newParts);
+
             var newMeta = new DavMultipartFile.Meta
             {
                 AesParams = meta.AesParams,
@@ -344,6 +385,31 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
             mpf.Metadata = newMeta;
             _ = SchedulePersistAsync(mpf);
             return newMeta;
+        }
+    }
+
+    internal static void ValidateCompleteEncryptedMap(AesParams? aes, IReadOnlyList<DavMultipartFile.FilePart> parts)
+    {
+        if (aes is null) return;
+        try
+        {
+            if (aes.DecodedSize <= 0)
+                throw new InvalidDataException("Encrypted RAR has an invalid decoded length.");
+            var total = 0L;
+            foreach (var part in parts)
+            {
+                if (part.FilePartByteRange.StartInclusive < 0 || part.FilePartByteRange.Count <= 0
+                    || !part.SegmentIdByteRange.Contains(part.FilePartByteRange))
+                    throw new InvalidDataException("Encrypted RAR has an invalid payload range.");
+                total = checked(total + part.FilePartByteRange.Count);
+            }
+            var expected = checked((aes.DecodedSize + 15) / 16 * 16);
+            if (total != expected)
+                throw new InvalidDataException("Encrypted RAR packed length does not match its decoded length.");
+        }
+        catch (OverflowException error)
+        {
+            throw new InvalidDataException("Encrypted RAR length overflowed during validation.", error);
         }
     }
 

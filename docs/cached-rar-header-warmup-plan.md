@@ -4,6 +4,13 @@ Status: implemented and validated, 2026-09-06. The implementation includes
 encrypted RAR3/RAR5 headers and payloads. It does not change AIO polling or skip
 initial archive probes. Deployment status is reported separately from this plan.
 
+September 15 follow-up: individually validated encrypted-volume ranges now survive
+interrupted warmup in a bounded, two-minute process-local cache. Runtime resolution
+reuses matching evidence and reports phase timings and key derivation counts.
+Complete-map adoption and the health boundary remain unchanged. See
+[playback finding 3](playback-flow-findings.md#3-encrypted-lazy-rar-resolves-remaining-parts-after-health)
+for implementation details, regression coverage and the pending live comparison.
+
 ## Delivery notes
 
 `CachedRarHeaderParser` builds an owned complete map using read-only memory

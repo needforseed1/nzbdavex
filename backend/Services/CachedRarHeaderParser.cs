@@ -54,7 +54,9 @@ internal static class CachedRarHeaderParser
     }
 
     internal static async Task<Outcome> BuildCompleteMapAsync(
-        LazyRarProcessor.Result source, CancellationToken ct)
+        LazyRarProcessor.Result source, CancellationToken ct,
+        CachedRarHeaderEvidenceCache? evidenceCache = null,
+        IProgress<int>? validatedProgress = null)
     {
         ct.ThrowIfCancellationRequested();
         var attempted = 0;
@@ -95,6 +97,7 @@ internal static class CachedRarHeaderParser
 
         using var rar3 = new Rar3DerivedKeyCache();
         using var rar5 = new Rar5DerivedKeyCache();
+        var evidence = (evidenceCache ?? CachedRarHeaderEvidenceCache.Shared).ForArchive(source);
         var parts = new DavMultipartFile.FilePart[source.PendingParts.Length + 1];
         parts[0] = CopyPart(source.FirstPart);
         long total = parts[0].FilePartByteRange.Count;
@@ -150,6 +153,10 @@ internal static class CachedRarHeaderParser
                     FilePartByteRange = new LongRange(start, end),
                 };
                 total = checked(total + size);
+                // Preserve this fully checked volume even if health finishes
+                // before the next header. This is not a complete-map verdict.
+                evidence?.Record(pending, parts[i + 1]);
+                validatedProgress?.Report(i + 1);
             }
             catch (OverflowException) { return Decline(SkipReason.InvalidBounds); }
         }

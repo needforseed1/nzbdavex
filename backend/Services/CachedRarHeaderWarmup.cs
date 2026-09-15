@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using NzbWebDAV.Database.Models;
+using NzbWebDAV.Extensions;
 using NzbWebDAV.Queue.FileProcessors;
 using Serilog;
 
@@ -13,6 +14,7 @@ internal sealed class CachedRarHeaderWarmup : IDisposable
     private readonly object _sync = new();
     private readonly CancellationTokenSource _cancellation;
     private readonly Guid _jobId;
+    private readonly Func<int> _validatedPrefixes;
     private DavMultipartFile.FilePart[]? _ready;
     private bool _sealed;
 
@@ -26,8 +28,10 @@ internal sealed class CachedRarHeaderWarmup : IDisposable
         var enabled = Environment.GetEnvironmentVariable("NZBDAV_CACHED_RAR_HEADER_WARMUP") != "0";
         if (result is null)
             return null;
-        return TryStart(health, token => CachedRarHeaderParser.BuildCompleteMapAsync(result, token),
-            ct, jobId, enabled, GlobalWorker);
+        var validated = 0;
+        return TryStart(health, token => CachedRarHeaderParser.BuildCompleteMapAsync(result, token,
+                validatedProgress: new InlineProgress<int>(value => Volatile.Write(ref validated, value))),
+            ct, jobId, enabled, GlobalWorker, () => Volatile.Read(ref validated));
     }
 
     internal static CachedRarHeaderWarmup? TryStart(
@@ -36,7 +40,8 @@ internal sealed class CachedRarHeaderWarmup : IDisposable
         CancellationToken ct,
         Guid jobId,
         bool enabled,
-        SemaphoreSlim worker)
+        SemaphoreSlim worker,
+        Func<int>? validatedPrefixes = null)
     {
         var reason = !enabled ? "disabled"
             : ct.IsCancellationRequested ? "cancelled"
@@ -52,7 +57,7 @@ internal sealed class CachedRarHeaderWarmup : IDisposable
 
         try
         {
-            return new CachedRarHeaderWarmup(health!, build, ct, jobId, worker);
+            return new CachedRarHeaderWarmup(health!, build, ct, jobId, worker, validatedPrefixes);
         }
         catch (Exception error)
         {
@@ -68,10 +73,12 @@ internal sealed class CachedRarHeaderWarmup : IDisposable
         Func<CancellationToken, Task<CachedRarHeaderParser.Outcome>> build,
         CancellationToken ct,
         Guid jobId,
-        SemaphoreSlim worker)
+        SemaphoreSlim worker,
+        Func<int>? validatedPrefixes)
     {
         _cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _jobId = jobId;
+        _validatedPrefixes = validatedPrefixes ?? (() => 0);
         // Do not pass a scheduling token: even an already cancelled worker must
         // enter finally and release admission. Memory reads run off the queue.
         WorkerCompletion = Task.Run(async () =>
@@ -96,7 +103,8 @@ internal sealed class CachedRarHeaderWarmup : IDisposable
             }
             catch (OperationCanceledException) when (_cancellation.IsCancellationRequested)
             {
-                Log.Debug("cached-rar-warmup nzo={NzoId} cancelled ms={ElapsedMs}", jobId, timer.ElapsedMilliseconds);
+                Log.Debug("cached-rar-warmup nzo={NzoId} cancelled ms={ElapsedMs} validatedPrefixes={ValidatedPrefixes}",
+                    jobId, timer.ElapsedMilliseconds, _validatedPrefixes());
             }
             catch (Exception error)
             {
@@ -138,8 +146,8 @@ internal sealed class CachedRarHeaderWarmup : IDisposable
             // Neither their completion nor token disposal belongs on import's
             // critical path; the observer retains the source until both exit.
             CleanupCompletion = CancelAndCleanupAsync();
-            Log.Information("cached-rar-warmup nzo={NzoId} healthBoundary={Success} applied={Applied}",
-                _jobId, takeResult, result is not null);
+            Log.Information("cached-rar-warmup nzo={NzoId} healthBoundary={Success} applied={Applied} validatedPrefixes={ValidatedPrefixes}",
+                _jobId, takeResult, result is not null, _validatedPrefixes());
             return result;
         }
     }
