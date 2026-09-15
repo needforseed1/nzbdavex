@@ -1,5 +1,3 @@
-﻿using UsenetSharp.Concurrency;
-
 namespace NzbWebDAV.Clients.Usenet.Concurrency;
 
 /// <summary>
@@ -8,8 +6,8 @@ namespace NzbWebDAV.Clients.Usenet.Concurrency;
 ///   2. A low-priority queue
 ///
 /// When there are both high- and low- priority waiters in their respective queues,
-/// dice are rolled to determine which to release, using the given odds from the
-/// constructor.
+/// weighted scheduling chooses which to release, subject to playback reservation.
+/// Reservation applies only while high-priority work is active or waiting.
 ///
 /// These configurable odds prevent the high-priority queue from fully starving the
 /// low-priority queue.
@@ -22,6 +20,7 @@ public class PrioritizedSemaphore : IDisposable
     private int _maxAllowed;
     private readonly int _highPriorityReserve;
     private int _enteredCount;
+    private int _highPriorityEnteredCount;
     private bool _disposed = false;
     private readonly Lock _lock = new();
     private int _accumulatedOdds;
@@ -47,140 +46,99 @@ public class PrioritizedSemaphore : IDisposable
     {
         lock (_lock)
         {
-            if (_disposed)
-                throw new ObjectDisposedException(nameof(AsyncSemaphore));
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            cancellationToken.ThrowIfCancellationRequested();
 
-            if (_enteredCount < GetPriorityLimit(priority))
+            if (_highPriorityWaiters.Count == 0 && _lowPriorityWaiters.Count == 0
+                && GetAvailableCount(priority) > 0)
             {
                 _enteredCount++;
+                if (priority == SemaphorePriority.High) _highPriorityEnteredCount++;
                 return Task.CompletedTask;
             }
 
             var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var queue = priority == SemaphorePriority.High ? _highPriorityWaiters : _lowPriorityWaiters;
             var node = queue.AddLast(tcs);
+            DrainWaiters();
 
-            if (cancellationToken.CanBeCanceled)
+            if (cancellationToken.CanBeCanceled && !tcs.Task.IsCompleted)
             {
                 var registration = cancellationToken.Register(() =>
                 {
-                    var removed = false;
                     lock (_lock)
                     {
-                        try
-                        {
-                            queue.Remove(node);
-                            removed = true;
-                        }
-                        catch (InvalidOperationException)
-                        {
-                            // intentionally left blank
-                        }
-                    }
-
-                    if (removed)
+                        // Admission and cancellation both remove the node under this lock.
+                        if (node.List is null) return;
+                        queue.Remove(node);
                         tcs.TrySetCanceled(cancellationToken);
+                        // Cancelling the last playback waiter removes its reservation.
+                        DrainWaiters();
+                    }
                 });
-
-                tcs.Task.ContinueWith(_ => registration.Dispose(), TaskScheduler.Default);
+                _ = tcs.Task.ContinueWith(_ => registration.Dispose(), TaskScheduler.Default);
             }
 
             return tcs.Task;
         }
     }
 
-    public void Release()
+    public void Release(SemaphorePriority priority)
     {
-        TaskCompletionSource<bool>? toRelease;
         lock (_lock)
         {
-            if (_disposed)
-                throw new ObjectDisposedException(nameof(AsyncSemaphore));
-
-            if (_enteredCount > _maxAllowed)
-            {
-                // if more threads have entered than are allowed,
-                // then don't release any waiter.
-                //
-                // This can happen when the _maxAllowed gets
-                // lowered through the UpdateMaxAllowed method.
-                toRelease = null;
-            }
-            else if (_highPriorityWaiters.Count == 0)
-            {
-                // if there are no high-priority waiters,
-                // release a low-priority waiter only if doing so preserves
-                // the configured high-priority reserve.
-                toRelease = CanReplaceReleasedPermit(SemaphorePriority.Low)
-                    ? Release(_lowPriorityWaiters)
-                    : null;
-            }
-            else if (_lowPriorityWaiters.Count == 0)
-            {
-                // if there are no low-priority waiters,
-                // then release a high-priority waiter.
-                toRelease = Release(_highPriorityWaiters);
-            }
-            else if (!CanReplaceReleasedPermit(SemaphorePriority.Low))
-            {
-                // Low-priority work cannot refill this permit until enough
-                // capacity has drained to restore the high-priority reserve.
-                toRelease = Release(_highPriorityWaiters);
-            }
-            else
-            {
-                // if there are both high-priority waiters and low-priority waiters,
-                // then roll the dice to determine which to release, based on the given odds.
-                _accumulatedOdds += _priorityOdds.LowPriorityOdds;
-                var (one, two) = (_highPriorityWaiters, _lowPriorityWaiters);
-                if (_accumulatedOdds >= 100)
-                {
-                    (one, two) = (two, one);
-                    _accumulatedOdds -= 100;
-                }
-
-                toRelease = Release(one) ?? Release(two);
-            }
-
-            if (toRelease == null)
-            {
-                // if no waiters were ultimately released,
-                // then decrease the entered count.
-                _enteredCount--;
-                if (_enteredCount < 0)
-                {
-                    throw new InvalidOperationException("The semaphore cannot be further released.");
-                }
-
-                return;
-            }
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var owned = priority == SemaphorePriority.High
+                ? _highPriorityEnteredCount
+                : _enteredCount - _highPriorityEnteredCount;
+            if (owned <= 0)
+                throw new InvalidOperationException("The semaphore cannot be further released.");
+            _enteredCount--;
+            if (priority == SemaphorePriority.High) _highPriorityEnteredCount--;
+            DrainWaiters();
         }
-
-        toRelease.TrySetResult(true);
     }
 
-    private static TaskCompletionSource<bool>? Release(LinkedList<TaskCompletionSource<bool>> queue)
+    // Called with _lock held. More than one slot can become available when
+    // playback ends, a waiter cancels, or the provider's capacity increases.
+    private void DrainWaiters()
     {
-        while (queue.Count > 0)
+        while (!_disposed && _enteredCount < _maxAllowed)
         {
-            var node = queue.First!;
-            queue.RemoveFirst();
+            var highAllowed = _highPriorityWaiters.Count > 0;
+            var lowAllowed = _lowPriorityWaiters.Count > 0
+                && GetAvailableCount(SemaphorePriority.Low) > 0;
+            if (!highAllowed && !lowAllowed) return;
 
-            // Skip canceled tasks
-            if (!node.Value.Task.IsCanceled)
+            var priority = highAllowed ? SemaphorePriority.High : SemaphorePriority.Low;
+            if (highAllowed && lowAllowed)
             {
-                return node.Value;
+                _accumulatedOdds += _priorityOdds.LowPriorityOdds;
+                if (_accumulatedOdds >= 100)
+                {
+                    priority = SemaphorePriority.Low;
+                    _accumulatedOdds -= 100;
+                }
             }
-        }
 
-        return null;
+            var queue = priority == SemaphorePriority.High ? _highPriorityWaiters : _lowPriorityWaiters;
+            var waiter = queue.First!.Value;
+            queue.RemoveFirst();
+            _enteredCount++;
+            if (priority == SemaphorePriority.High) _highPriorityEnteredCount++;
+            waiter.TrySetResult(true);
+        }
     }
 
     public int GetAvailableCount(SemaphorePriority priority)
     {
         lock (_lock)
         {
-            return Math.Max(0, GetPriorityLimit(priority) - _enteredCount);
+            var free = Math.Max(0, _maxAllowed - _enteredCount);
+            return priority == SemaphorePriority.High
+                ? free
+                : Math.Min(free, Math.Max(0, GetPriorityLimit(priority)
+                    - (_enteredCount - _highPriorityEnteredCount)));
         }
     }
 
@@ -192,27 +150,26 @@ public class PrioritizedSemaphore : IDisposable
         }
     }
 
-    private bool CanReplaceReleasedPermit(SemaphorePriority priority) =>
-        _enteredCount <= GetPriorityLimit(priority);
-
     private int GetPriorityLimit(SemaphorePriority priority)
     {
-        if (priority == SemaphorePriority.High) return _maxAllowed;
+        if (priority == SemaphorePriority.High
+            || (_highPriorityEnteredCount == 0 && _highPriorityWaiters.Count == 0))
+            return _maxAllowed;
 
-        // If provider capacity is reduced at runtime, retain one slot for
-        // background work instead of allowing the configured reserve to
-        // deadlock prep and health checks.
-        var effectiveReserve = Math.Min(
-            _highPriorityReserve,
-            Math.Max(0, _maxAllowed - 1));
+        // This is the background concurrency ceiling, not a ceiling on total
+        // occupancy. Active playback therefore counts toward its reservation.
+        // Existing background leases drain normally when playback starts.
+        var effectiveReserve = Math.Min(_highPriorityReserve, Math.Max(0, _maxAllowed - 1));
         return _maxAllowed - effectiveReserve;
     }
 
     public void UpdateMaxAllowed(int newMaxAllowed)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(newMaxAllowed);
         lock (_lock)
         {
             _maxAllowed = newMaxAllowed;
+            DrainWaiters();
         }
     }
 
@@ -237,7 +194,7 @@ public class PrioritizedSemaphore : IDisposable
         }
 
         foreach (var tcs in waitersToCancel)
-            tcs.TrySetException(new ObjectDisposedException(nameof(AsyncSemaphore)));
+            tcs.TrySetException(new ObjectDisposedException(nameof(PrioritizedSemaphore)));
     }
 
 }

@@ -122,7 +122,7 @@ public class DownloadingNntpClient : WrappingNntpClient
 
         var semaphore = semaphorePriority == SemaphorePriority.High ? _streamingSemaphore : _queueSemaphore;
         await WaitForPermitAsync(semaphore, semaphorePriority, cancellationToken).ConfigureAwait(false);
-        return new DownloadPermit(semaphore);
+        return new DownloadPermit(semaphore, semaphorePriority);
     }
 
     public override async Task<UsenetExclusiveConnection> AcquireExclusiveConnectionAsync
@@ -164,7 +164,7 @@ public class DownloadingNntpClient : WrappingNntpClient
         }
         finally
         {
-            semaphore.Release();
+            semaphore.Release(priority);
         }
     }
 
@@ -183,7 +183,7 @@ public class DownloadingNntpClient : WrappingNntpClient
         }
         finally
         {
-            semaphore.Release();
+            semaphore.Release(priority);
         }
     }
 
@@ -216,8 +216,8 @@ public class DownloadingNntpClient : WrappingNntpClient
         GC.SuppressFinalize(this);
     }
 
-    private readonly struct DownloadPermit(PrioritizedSemaphore? semaphore)
+    private readonly struct DownloadPermit(PrioritizedSemaphore? semaphore, SemaphorePriority priority)
     {
-        public void Release() => semaphore?.Release();
+        public void Release() => semaphore?.Release(priority);
     }
 }

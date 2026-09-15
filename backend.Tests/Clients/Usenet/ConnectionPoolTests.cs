@@ -7,34 +7,118 @@ namespace NzbWebDAV.Tests.Clients.Usenet;
 public class ConnectionPoolTests
 {
     [Fact]
-    public async Task BackgroundWorkCannotConsumePlaybackReserve()
+    public async Task PlaybackReserveDoesNotReduceIdleBackgroundCapacity()
     {
         await using var pool = new ConnectionPool<TrackedConnection>(
             4,
             _ => ValueTask.FromResult(new TrackedConnection(1, () => { })),
             highPriorityReserve: 2);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
 
-        var firstBackground = await pool.GetConnectionLockAsync(SemaphorePriority.Low);
-        var secondBackground = await pool.GetConnectionLockAsync(SemaphorePriority.Low);
-        var waitingBackground = pool.GetConnectionLockAsync(SemaphorePriority.Low);
+        using var firstBackground = await pool.GetConnectionLockAsync(
+            SemaphorePriority.Low, timeout.Token);
+        using var secondBackground = await pool.GetConnectionLockAsync(
+            SemaphorePriority.Low, timeout.Token);
+        using var thirdBackground = await pool.GetConnectionLockAsync(
+            SemaphorePriority.Low, timeout.Token);
+        using var fourthBackground = await pool.GetConnectionLockAsync(
+            SemaphorePriority.Low, timeout.Token);
 
-        var firstPlayback = await pool.GetConnectionLockAsync(SemaphorePriority.High)
-            .WaitAsync(TimeSpan.FromSeconds(1));
-        var secondPlayback = await pool.GetConnectionLockAsync(SemaphorePriority.High)
-            .WaitAsync(TimeSpan.FromSeconds(1));
-
-        Assert.False(waitingBackground.IsCompleted);
-        Assert.Equal(0, pool.GetAvailableConnections(SemaphorePriority.High));
+        Assert.Equal(4, pool.ActiveConnections);
         Assert.Equal(0, pool.GetAvailableConnections(SemaphorePriority.Low));
+        Assert.Equal(0, pool.GetAvailableConnections(SemaphorePriority.High));
+    }
 
-        firstPlayback.Dispose();
-        secondPlayback.Dispose();
-        Assert.False(waitingBackground.IsCompleted);
+    [Fact]
+    public async Task PlaybackStartingDoesNotDoubleCountAgainstBackgroundShare()
+    {
+        await using var pool = new ConnectionPool<TrackedConnection>(
+            4,
+            _ => ValueTask.FromResult(new TrackedConnection(1, () => { })),
+            highPriorityReserve: 2);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+
+        using var firstBackground = await pool.GetConnectionLockAsync(
+            SemaphorePriority.Low, timeout.Token);
+        using var secondBackground = await pool.GetConnectionLockAsync(
+            SemaphorePriority.Low, timeout.Token);
+        using var firstPlayback = await pool.GetConnectionLockAsync(
+            SemaphorePriority.High, timeout.Token);
+        using var secondPlayback = await pool.GetConnectionLockAsync(
+            SemaphorePriority.High, timeout.Token);
 
         firstBackground.Dispose();
-        using var releasedBackground =
-            await waitingBackground.WaitAsync(TimeSpan.FromSeconds(1));
-        secondBackground.Dispose();
+        using var replacementBackground = await pool.GetConnectionLockAsync(
+            SemaphorePriority.Low, timeout.Token);
+
+        Assert.Equal(4, pool.ActiveConnections);
+        Assert.Equal(0, pool.GetAvailableConnections(SemaphorePriority.Low));
+        Assert.Equal(0, pool.GetAvailableConnections(SemaphorePriority.High));
+    }
+
+    [Fact]
+    public async Task ActivePlaybackStillLeavesNonReservedCapacityForBackgroundWork()
+    {
+        await using var pool = new ConnectionPool<TrackedConnection>(
+            6,
+            _ => ValueTask.FromResult(new TrackedConnection(1, () => { })),
+            highPriorityReserve: 2);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+
+        using var playback = await pool.GetConnectionLockAsync(
+            SemaphorePriority.High, timeout.Token);
+        using var firstBackground = await pool.GetConnectionLockAsync(
+            SemaphorePriority.Low, timeout.Token);
+        using var secondBackground = await pool.GetConnectionLockAsync(
+            SemaphorePriority.Low, timeout.Token);
+        using var thirdBackground = await pool.GetConnectionLockAsync(
+            SemaphorePriority.Low, timeout.Token);
+        using var fourthBackground = await pool.GetConnectionLockAsync(
+            SemaphorePriority.Low, timeout.Token);
+
+        Assert.Equal(5, pool.ActiveConnections);
+        Assert.Equal(0, pool.GetAvailableConnections(SemaphorePriority.Low));
+        Assert.Equal(1, pool.GetAvailableConnections(SemaphorePriority.High));
+    }
+
+    [Fact]
+    public async Task EndingPlaybackRestoresFullBackgroundCapacity()
+    {
+        await using var pool = new ConnectionPool<TrackedConnection>(
+            4,
+            _ => ValueTask.FromResult(new TrackedConnection(1, () => { })),
+            highPriorityReserve: 2);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+
+        using var firstBackground = await pool.GetConnectionLockAsync(
+            SemaphorePriority.Low, timeout.Token);
+        using var secondBackground = await pool.GetConnectionLockAsync(
+            SemaphorePriority.Low, timeout.Token);
+        using var firstPlayback = await pool.GetConnectionLockAsync(
+            SemaphorePriority.High, timeout.Token);
+        using var secondPlayback = await pool.GetConnectionLockAsync(
+            SemaphorePriority.High, timeout.Token);
+
+        var thirdBackgroundTask = pool.GetConnectionLockAsync(
+            SemaphorePriority.Low, timeout.Token);
+        var fourthBackgroundTask = pool.GetConnectionLockAsync(
+            SemaphorePriority.Low, timeout.Token);
+        await Task.Yield();
+        Assert.False(thirdBackgroundTask.IsCompleted);
+        Assert.False(fourthBackgroundTask.IsCompleted);
+
+        firstPlayback.Dispose();
+        await Task.Yield();
+        Assert.False(thirdBackgroundTask.IsCompleted);
+        Assert.False(fourthBackgroundTask.IsCompleted);
+
+        secondPlayback.Dispose();
+        using var thirdBackground = await thirdBackgroundTask;
+        using var fourthBackground = await fourthBackgroundTask;
+
+        Assert.Equal(4, pool.ActiveConnections);
+        Assert.Equal(0, pool.GetAvailableConnections(SemaphorePriority.Low));
+        Assert.Equal(0, pool.GetAvailableConnections(SemaphorePriority.High));
     }
 
     [Fact]

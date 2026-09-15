@@ -166,7 +166,8 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// Borrow a connection. Low-priority callers are admitted only through the
-    /// pool's non-reserved capacity; high-priority callers may use the full pool.
+    /// pool's non-reserved capacity while playback is active or waiting. Idle
+    /// playback capacity is available to background work.
     /// </summary>
     public async Task<ConnectionLock<T>> GetConnectionLockAsync
     (
@@ -377,15 +378,15 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
 
             ConnectionLock<T> BuildLock(T c, long? preservedLastUsedMillis = null)
                 => new(c,
-                    returned => Return(returned, preservedLastUsedMillis, lifecycleContext),
-                    (discarded, reason) => Destroy(discarded, reason, lifecycleContext));
+                    returned => Return(returned, preservedLastUsedMillis, lifecycleContext, priority),
+                    (discarded, reason) => Destroy(discarded, reason, lifecycleContext, priority));
 
             static void ThrowDisposed()
                 => throw new ObjectDisposedException(nameof(ConnectionPool<T>));
         }
         finally
         {
-            if (returnGateOnFailure) ReleaseGateIfOpen();
+            if (returnGateOnFailure) ReleaseGateIfOpen(priority);
         }
     }
 
@@ -411,7 +412,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         }
     }
 
-    private void Return(T connection, long? preservedLastUsedMillis, LifecycleContext lifecycleContext)
+    private void Return(T connection, long? preservedLastUsedMillis, LifecycleContext lifecycleContext, SemaphorePriority priority)
     {
         var destroy = false;
         TaskCompletionSource? idleAvailableSignal = null;
@@ -427,7 +428,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
                     connection,
                     preservedLastUsedMillis ?? now,
                     now));
-                _gate.Release();
+                _gate.Release(priority);
                 idleAvailableSignal = TakeNextIdleWaiterUnsafe();
                 returnedSignal = _nextConnectionReturn;
                 _nextConnectionReturn = null;
@@ -436,7 +437,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
 
         if (destroy)
         {
-            Destroy(connection, "pool-disposed", lifecycleContext);
+            Destroy(connection, "pool-disposed", lifecycleContext, priority);
             return;
         }
 
@@ -445,12 +446,12 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         TriggerConnectionPoolChangedEvent();
     }
 
-    private void Destroy(T connection, string reason, LifecycleContext lifecycleContext)
+    private void Destroy(T connection, string reason, LifecycleContext lifecycleContext, SemaphorePriority priority)
     {
         // When a lock requests replacement, we dispose the connection instead of reusing.
         DisposeConnection(connection);
         Interlocked.Decrement(ref _live);
-        ReleaseGateIfOpen();
+        ReleaseGateIfOpen(priority);
 
         ReportLifecycle("removed", reason, connection, lifecycleContext);
         TriggerConnectionPoolChangedEvent();
@@ -1090,12 +1091,12 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         TriggerConnectionPoolChangedEvent();
     }
 
-    private void ReleaseGateIfOpen()
+    private void ReleaseGateIfOpen(SemaphorePriority priority)
     {
         lock (_idleLock)
         {
             if (Volatile.Read(ref _disposed) == 0)
-                _gate.Release();
+                _gate.Release(priority);
         }
     }
 

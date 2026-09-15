@@ -944,7 +944,10 @@ function ConcurrencyAndSchedulingSettings({
                         "usenet.playback-reserved-connections": e.target.value,
                     })} />
                 <div className={styles["form-hint"]}>
-                    Keeps real provider capacity available when prep or health checks are busy. Automatic protects up to 20; the current provider setup reserves {effectivePlaybackReservation} across playback-capable providers. Reserved connections are available on demand and are not kept open unnecessarily.
+                    Protects provider capacity while playback downloads are active or waiting. Active playback
+                    counts toward this amount; prep and health checks can use the full pool when playback is idle.
+                    Automatic targets up to 20; this provider setup protects up to {effectivePlaybackReservation}{" "}
+                    across playback-capable providers. Existing background requests finish normally when playback starts.
                 </div>
             </div>
             <div className={styles["form-group"]} style={{ marginTop: 12 }}>
@@ -960,7 +963,9 @@ function ConcurrencyAndSchedulingSettings({
                     value={config["usenet.max-queue-connections"]}
                     onChange={e => setNewConfig({ ...config, "usenet.max-queue-connections": e.target.value })} />
                 <div className={styles["form-hint"]}>
-                    Leave blank for Automatic, which uses pooled Primary capacity. The playback reservation above is always protected from prep work.
+                    Leave blank for Automatic, which uses pooled Primary capacity. The playback reservation
+                    above reduces the capacity prep can use while playback is active or waiting. This also limits preparation work within
+                    an NZB; it does not set the STAT health-check connection budget.
                 </div>
             </div>
             <div className={styles["form-group"]} style={{ marginTop: 12 }}>
@@ -976,7 +981,8 @@ function ConcurrencyAndSchedulingSettings({
                     value={config["usenet.streaming-priority"]}
                     onChange={e => setNewConfig({ ...config, "usenet.streaming-priority": e.target.value })} />
                 <div className={styles["form-hint"]}>
-                    Controls which waiting work gets the next shared connection after the playback reservation has been protected.
+                    Weights which waiting work gets the next shared connection when both playback and background
+                    work can be admitted. The playback reservation takes precedence; this is not a bandwidth percentage.
                 </div>
             </div>
             <div className={styles["form-group"]} style={{ marginTop: 12 }}>
