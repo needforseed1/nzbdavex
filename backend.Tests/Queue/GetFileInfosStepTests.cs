@@ -1,4 +1,6 @@
+using System.Security.Cryptography;
 using NzbWebDAV.Models.Nzb;
+using NzbWebDAV.Par2Recovery.Packets;
 using NzbWebDAV.Queue.DeobfuscationSteps._1.FetchFirstSegment;
 using NzbWebDAV.Queue.DeobfuscationSteps._3.GetFileInfos;
 
@@ -6,6 +8,72 @@ namespace NzbWebDAV.Tests.Queue;
 
 public class GetFileInfosStepTests
 {
+    [Fact]
+    public void SharedPrefixesMatchDescriptorsBySizeRegardlessOfNzbOrder()
+    {
+        var prefix = new byte[16 * 1024];
+        var files = new List<FetchFirstSegmentsStep.NzbFileWithFirstSegment>
+        {
+            FileWithPrefix(prefix, 200_000),
+            FileWithPrefix(prefix, 100_000),
+        };
+        var descriptors = new List<FileDesc>
+        {
+            new TestFileDesc(prefix, "small.mkv", 98_000),
+            new TestFileDesc(prefix, "large.mkv", 196_000),
+        };
+
+        var results = GetFileInfosStep.GetFileInfos(files, descriptors);
+
+        Assert.Equal(["large.mkv", "small.mkv"], results.Select(file => file.FileName));
+        Assert.Equal(new long?[] { 196_000, 98_000 }, results.Select(file => file.FileSize));
+    }
+
+    [Fact]
+    public void UnmatchedSizeDoesNotConsumeDescriptorNeededByLaterFile()
+    {
+        var prefix = new byte[16 * 1024];
+        var files = new List<FetchFirstSegmentsStep.NzbFileWithFirstSegment>
+        {
+            FileWithPrefix(prefix, 400_000),
+            FileWithPrefix(prefix, 100_000),
+        };
+        var descriptors = new List<FileDesc>
+        {
+            new TestFileDesc(prefix, "small.mkv", 98_000),
+            new TestFileDesc(prefix, "large.mkv", 196_000),
+        };
+
+        var results = GetFileInfosStep.GetFileInfos(files, descriptors);
+
+        Assert.Null(results[0].FileSize);
+        Assert.Equal("small.mkv", results[1].FileName);
+        Assert.Equal(98_000, results[1].FileSize);
+    }
+
+    private static FetchFirstSegmentsStep.NzbFileWithFirstSegment FileWithPrefix(byte[] prefix, long encodedSize) => new()
+    {
+        NzbFile = new NzbFile
+        {
+            Subject = "obfuscated",
+            Segments = { new NzbSegment { MessageId = "article", Bytes = encodedSize } },
+        },
+        Header = null,
+        First16KB = prefix,
+        MissingFirstSegment = false,
+        ReleaseDate = DateTimeOffset.UnixEpoch,
+    };
+
+    private sealed class TestFileDesc : FileDesc
+    {
+        public TestFileDesc(byte[] prefix, string filename, ulong size) : base(default)
+        {
+            File16kHash = MD5.HashData(prefix);
+            FileName = filename;
+            FileLength = size;
+        }
+    }
+
     [Theory]
     [InlineData(new byte[] { 0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00 }, "rar3")]
     [InlineData(new byte[] { 0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00 }, "rar5")]

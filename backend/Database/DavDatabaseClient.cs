@@ -172,15 +172,20 @@ public sealed class DavDatabaseClient(DavDatabaseContext ctx)
         string? category,
         int start = 0,
         int limit = int.MaxValue,
-        CancellationToken ct = default
+        CancellationToken ct = default,
+        Guid? inProgressId = null
     )
     {
         var queueItems = category != null
             ? Ctx.QueueItems.Where(q => q.Category == category)
             : Ctx.QueueItems;
         return queueItems
-            .OrderByDescending(q => q.Priority)
+            // Keep the active job first before applying pagination. Adding it to
+            // an already paged result can leak categories and skip queued jobs.
+            .OrderByDescending(q => inProgressId != null && q.Id == inProgressId)
+            .ThenByDescending(q => q.Priority)
             .ThenBy(q => q.CreatedAt)
+            .ThenBy(q => q.Id)
             .Skip(start)
             .Take(limit)
             .ToArrayAsync(cancellationToken: ct);

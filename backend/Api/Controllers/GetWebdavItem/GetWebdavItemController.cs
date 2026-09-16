@@ -13,6 +13,7 @@ using NzbWebDAV.Par2Recovery;
 using NzbWebDAV.Services;
 using NzbWebDAV.Utils;
 using NzbWebDAV.WebDav;
+using NzbWebDAV.WebDav.Base;
 
 namespace NzbWebDAV.Api.Controllers.GetWebdavItem;
 
@@ -39,6 +40,8 @@ public class GetWebdavItemController(
         // handle par2 preview
         if (Path.GetExtension(item.Name).ToLower() == ".par2" && configManager.IsPreviewPar2FilesEnabled())
             return await GetPar2PreviewStream(item).ConfigureAwait(false);
+
+        if (TryApplyHeadMetadata(item, request, HttpContext)) return Stream.Null;
 
         // get the file stream and set the file-size in header
         var stream = await item.GetReadableStreamAsync(HttpContext.RequestAborted).ConfigureAwait(false);
@@ -76,6 +79,19 @@ public class GetWebdavItemController(
             await stream.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    private static bool TryApplyHeadMetadata(
+        IStoreItem item, GetWebdavItemRequest request, HttpContext context)
+    {
+        if (!HttpMethods.IsHead(context.Request.Method) || item is not BaseStoreItem file)
+            return false;
+
+        context.Response.ContentLength = file.FileSize;
+        context.Response.Headers.ContentType = GetContentType(item.Name);
+        context.Response.Headers.ContentDisposition = GetContentDisposition(item.Name, request.ShouldDownload);
+        context.Response.Headers.AcceptRanges = "bytes";
+        return true;
     }
 
     internal static Stream ApplyRange(GetWebdavItemRequest request, Stream stream, HttpContext context)

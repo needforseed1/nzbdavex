@@ -19,7 +19,7 @@ public class GetHistoryController(
     internal async Task<GetHistoryResponse> GetHistoryAsync(GetHistoryRequest request)
     {
         // get query
-        IQueryable<HistoryItem> query = dbClient.Ctx.HistoryItems;
+        IQueryable<HistoryItem> query = dbClient.Ctx.HistoryItems.AsNoTracking();
         if (request.NzoIds.Count > 0)
             query = query.Where(q => request.NzoIds.Contains(q.Id));
         var isStreamingClient = SabRequestSource.IsStreamingApiKey(
@@ -44,7 +44,7 @@ public class GetHistoryController(
         else
         {
             totalCount = await query.CountAsync(request.CancellationToken).ConfigureAwait(false);
-            historyItems = await query.OrderByDescending(q => q.CreatedAt)
+            historyItems = await query.OrderByDescending(q => q.CreatedAt).ThenBy(q => q.Id)
                 .Skip(request.Start).Take(request.Limit)
                 .ToArrayAsync(request.CancellationToken).ConfigureAwait(false);
             // Browse responses retain the global category menu, including when
@@ -60,7 +60,7 @@ public class GetHistoryController(
         // get download folders
         var downloadFolderIds = historyItems.Where(x => x.DownloadDirId.HasValue)
             .Select(x => x.DownloadDirId!.Value).ToHashSet();
-        var davItems = downloadFolderIds.Count == 0 ? [] : await dbClient.Ctx.Items
+        var davItems = downloadFolderIds.Count == 0 ? [] : await dbClient.Ctx.Items.AsNoTracking()
             .Where(x => downloadFolderIds.Contains(x.Id))
             .ToArrayAsync(request.CancellationToken).ConfigureAwait(false);
         var davItemsDict = davItems
@@ -68,7 +68,8 @@ public class GetHistoryController(
 
         // get slots (in-memory provider counts only survive until app restart)
         var providerUsages = providerUsageTracker.SnapshotMany(historyItems.Select(x => x.Id));
-        var nicknamesByHost = configManager.GetUsenetProviderConfig().Providers
+        var configuredProviders = configManager.GetUsenetProviderConfig().Providers;
+        var nicknamesByHost = configuredProviders
             .SelectMany(p => new[]
             {
                 new KeyValuePair<string, string?>(p.Id, p.Nickname ?? p.Host),
@@ -81,7 +82,7 @@ public class GetHistoryController(
             {
                 var displayUsage = ProviderUsageTracker.ToDisplayHosts(
                     providerUsages.GetValueOrDefault(x.Id) ?? new Dictionary<string, long>(),
-                    configManager.GetUsenetProviderConfig().Providers);
+                    configuredProviders);
                 return GetHistoryResponse.HistorySlot.FromHistoryItem(
                     x,
                     x.DownloadDirId != null ? davItemsDict.GetValueOrDefault(x.DownloadDirId.Value) : null,

@@ -1,6 +1,14 @@
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ActionConstraints;
+using Microsoft.AspNetCore.Mvc.Controllers;
+using Microsoft.AspNetCore.Mvc.Infrastructure;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using NzbWebDAV.Api.Controllers.GetWebdavItem;
 using NzbWebDAV.Config;
+using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
 using NWebDav.Server;
 using NWebDav.Server.Stores;
@@ -9,6 +17,7 @@ using NzbWebDAV.Services;
 using NzbWebDAV.WebDav.Base;
 using NzbWebDAV.WebDav.Requests;
 using NzbWebDAV.Middlewares;
+using NzbWebDAV.WebDav;
 
 namespace NzbWebDAV.Tests.Api;
 
@@ -144,6 +153,96 @@ public class WebdavRangeTests
         Assert.False(context.Response.Headers.ContainsKey("Content-Range"));
     }
 
+    [Theory]
+    [InlineData("HEAD", false, 200)]
+    [InlineData("HEAD", true, 304)]
+    [InlineData("GET", true, 304)]
+    public async Task MetadataOnlyMountRequestsNeverOpenTheContentStream(
+        string method, bool conditional, int expectedStatus)
+    {
+        var context = MountContext();
+        context.Request.Method = method;
+        context.Request.Headers.Range = "bytes=99-";
+        if (conditional) context.Request.Headers.IfNoneMatch = "\"test-etag\"";
+        var file = new TestFile { FailOnOpen = true };
+        var registry = new ActiveReadRegistry();
+        var handler = new GetAndHeadHandlerPatch(new TestStore(file), new ProviderUsageTracker(),
+            registry, new ConfigManager(), new PlaybackSessionStats());
+
+        Assert.True(await handler.HandleRequestAsync(context));
+
+        Assert.Equal(expectedStatus, context.Response.StatusCode);
+        Assert.Equal(0, file.OpenCalls);
+        Assert.Equal(conditional ? null : (long?)10, context.Response.ContentLength);
+        Assert.False(context.Response.Headers.ContainsKey("Content-Range"));
+    }
+
+    [Theory]
+    [InlineData(DavItem.ItemSubType.NzbFile)]
+    [InlineData(DavItem.ItemSubType.RarFile)]
+    [InlineData(DavItem.ItemSubType.MultipartFile)]
+    public async Task ViewHeadUsesStoredMetadataWithoutOpeningPlaybackOrContent(DavItem.ItemSubType subtype)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var database = new DavDatabaseContext(
+            new DbContextOptionsBuilder<DavDatabaseContext>().UseSqlite(connection).Options);
+        await database.Database.EnsureCreatedAsync();
+        var file = new DavItem
+        {
+            Id = Guid.NewGuid(), IdPrefix = "abcde", Name = "movie.mkv",
+            Path = "/content/movie.mkv", FileSize = 10,
+            Type = DavItem.ItemType.UsenetFile, SubType = subtype,
+        };
+        database.Items.AddRange(new DavItem
+        {
+            Id = DavItem.IdsFolder.Id, IdPrefix = "00000", Name = ".ids", Path = "/.ids",
+            ParentId = DavItem.Root.Id, Type = DavItem.ItemType.Directory, SubType = DavItem.ItemSubType.IdsRoot,
+        }, file);
+        await database.SaveChangesAsync();
+        // No content record or NNTP client is supplied: opening any of these
+        // file types would fail, while their stored metadata remains available.
+        var path = $".ids/a/b/c/d/e/{file.Id}";
+        var context = Context("HEAD", "bytes=99-", path);
+        var config = (ConfigManager)context.Items["configManager"]!;
+        var store = new DatabaseStore(new HttpContextAccessor { HttpContext = context },
+            new DavDatabaseClient(database), config, null!, null!, null!, null!);
+        var registry = new ActiveReadRegistry();
+        var controller = new GetWebdavItemController(store, config, new ProviderUsageTracker(),
+            registry, null!, new PlaybackSessionStats())
+        {
+            ControllerContext = new ControllerContext { HttpContext = context },
+        };
+
+        await controller.HandleHeadRequest();
+
+        Assert.Equal(200, context.Response.StatusCode);
+        Assert.Equal(10, context.Response.ContentLength);
+        Assert.Equal("bytes", context.Response.Headers.AcceptRanges.ToString());
+        Assert.Equal(0, registry.Count);
+        Assert.False(context.Items.ContainsKey("readSessionId"));
+        Assert.False(context.Response.Headers.ContainsKey("Content-Range"));
+    }
+
+    [Fact]
+    public void ViewRoutingSelectsTheDedicatedHeadAction()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddControllers().AddApplicationPart(typeof(GetWebdavItemController).Assembly);
+        using var provider = services.BuildServiceProvider();
+        var actions = provider.GetRequiredService<IActionDescriptorCollectionProvider>()
+            .ActionDescriptors.Items.OfType<ControllerActionDescriptor>()
+            .Where(action => action.ControllerTypeInfo.AsType() == typeof(GetWebdavItemController))
+            .ToArray();
+        var head = Assert.Single(actions, action => action.ActionConstraints!
+            .OfType<HttpMethodActionConstraint>().Any(constraint => constraint.HttpMethods.Contains("HEAD")));
+
+        Assert.Equal(nameof(GetWebdavItemController.HandleHeadRequest), head.MethodInfo.Name);
+        Assert.Equal("view/{*path}", head.AttributeRouteInfo!.Template);
+        Assert.Equal(["HEAD"], Assert.Single(head.ActionConstraints!.OfType<HttpMethodActionConstraint>()).HttpMethods);
+    }
+
     [Fact]
     public async Task MalformedRangeDoesNotPreventReportingAPlaybackFailure()
     {
@@ -167,9 +266,8 @@ public class WebdavRangeTests
         return context;
     }
 
-    private static DefaultHttpContext Context(string method, string range)
+    private static DefaultHttpContext Context(string method, string range, string path = ".ids/test")
     {
-        const string path = ".ids/test";
         const string key = "test-strm-key";
         var config = new ConfigManager();
         config.UpdateValues([new ConfigItem { ConfigName = "api.strm-key", ConfigValue = key }]);
@@ -182,16 +280,18 @@ public class WebdavRangeTests
         return context;
     }
 
-    private sealed class TestStore : IStore
+    private sealed class TestStore(TestFile? file = null) : IStore
     {
         public Task<IStoreItem?> GetItemAsync(Uri uri, CancellationToken cancellationToken) =>
-            Task.FromResult<IStoreItem?>(new TestFile());
+            Task.FromResult<IStoreItem?>(file ?? new TestFile());
         public Task<IStoreCollection?> GetCollectionAsync(Uri uri, CancellationToken cancellationToken) =>
             Task.FromResult<IStoreCollection?>(null);
     }
 
     private sealed class TestFile : BaseStoreItem, IStoreItem
     {
+        public bool FailOnOpen { get; init; }
+        public int OpenCalls { get; private set; }
         IPropertyManager IStoreItem.PropertyManager => new PropertyManager<TestFile>([
             new DavGetEtag<TestFile> { Getter = _ => "\"test-etag\"" },
             new DavGetLastModified<TestFile> { Getter = file => file.CreatedAt }
@@ -200,8 +300,12 @@ public class WebdavRangeTests
         public override string UniqueKey => "test-key";
         public override long FileSize => 10;
         public override DateTime CreatedAt => new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-        public override Task<Stream> GetReadableStreamAsync(CancellationToken cancellationToken) =>
-            Task.FromResult<Stream>(new MemoryStream(Enumerable.Range(0, 10).Select(i => (byte)i).ToArray()));
+        public override Task<Stream> GetReadableStreamAsync(CancellationToken cancellationToken)
+        {
+            OpenCalls++;
+            if (FailOnOpen) throw new IOException("The content is unavailable.");
+            return Task.FromResult<Stream>(new MemoryStream(Enumerable.Range(0, 10).Select(i => (byte)i).ToArray()));
+        }
         protected override Task<DavStatusCode> UploadFromStreamAsync(UploadFromStreamRequest request) => throw new NotSupportedException();
         protected override Task<StoreItemResult> CopyAsync(CopyRequest request) => throw new NotSupportedException();
     }

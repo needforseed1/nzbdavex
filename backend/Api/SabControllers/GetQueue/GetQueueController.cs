@@ -26,10 +26,9 @@ public class GetQueueController(
         var totalCount = await dbClient.GetQueueItemsCount(request.Category, ct).ConfigureAwait(false);
 
         // get queued items
-        var getQueueItemsTask = dbClient.GetQueueItems(request.Category, request.Start, request.Limit, ct);
-        var queueItems = (await getQueueItemsTask.ConfigureAwait(false))
-            .Where(x => x.Id != inProgressQueueItem?.Id)
-            .ToArray();
+        var queueItems = await dbClient.GetQueueItems(
+            request.Category, request.Start, request.Limit, ct, inProgressQueueItem?.Id)
+            .ConfigureAwait(false);
 
         var configuredProviders = configManager.GetUsenetProviderConfig().Providers;
         var nicknamesByHost = configuredProviders
@@ -43,18 +42,16 @@ public class GetQueueController(
 
         // get slots
         var slots = queueItems
-            .Prepend(request is { Start: 0, Limit: > 0 } ? inProgressQueueItem : null)
-            .Where(queueItem => queueItem != null)
             .Select((queueItem, index) =>
             {
-                var isInProgress = queueItem == inProgressQueueItem;
-                var percentage = (isInProgress ? progressPercentage : 0)!.Value;
+                var isInProgress = queueItem.Id == inProgressQueueItem?.Id;
+                var percentage = isInProgress ? progressPercentage ?? 0 : 0;
                 var status = isInProgress ? "Downloading" : "Queued";
                 var providerUsage = ProviderUsageTracker.ToDisplayHosts(
                     providerUsageTracker.Snapshot(queueItem!.Id), configuredProviders);
                 var recoveryNotice = providerUsageTracker.SnapshotRecoveryNotice(queueItem.Id);
                 return GetQueueResponse.QueueSlot.FromQueueItem(
-                    queueItem, index, percentage, status, providerUsage, nicknamesByHost,
+                    queueItem, request.Start + index, percentage, status, providerUsage, nicknamesByHost,
                     recoveryNotice,
                     isInProgress ? healthProgressPercentage : null);
             })

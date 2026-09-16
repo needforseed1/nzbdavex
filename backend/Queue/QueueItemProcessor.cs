@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using NzbWebDAV.Api.SabControllers.GetHistory;
 using NzbWebDAV.Clients.RadarrSonarr;
@@ -995,7 +996,8 @@ public class QueueItemProcessor(
         foreach (var group in groups)
         {
             if (group.Key == "7z")
-                yield return processorToken => new SevenZipProcessor(group.ToList(), usenetClient, configManager, archivePassword, processorToken);
+                foreach (var archive in GroupMultipartFiles(group))
+                    yield return processorToken => new SevenZipProcessor(archive, usenetClient, configManager, archivePassword, processorToken);
 
             else if (group.Key == "rar")
             {
@@ -1005,7 +1007,8 @@ public class QueueItemProcessor(
             }
 
             else if (group.Key == "multipart-mkv")
-                yield return processorToken => new MultipartMkvProcessor(group.ToList(), usenetClient, processorToken, configManager.GetMaxQueueConnections());
+                foreach (var video in GroupMultipartFiles(group))
+                    yield return processorToken => new MultipartMkvProcessor(video, usenetClient, processorToken, configManager.GetMaxQueueConnections());
 
             else if (group.Key == "other")
                 foreach (var fileInfo in group)
@@ -1013,6 +1016,11 @@ public class QueueItemProcessor(
                         yield return processorToken => new FileProcessor(fileInfo, usenetClient, processorToken);
         }
     }
+
+    internal static IEnumerable<List<GetFileInfosStep.FileInfo>> GroupMultipartFiles(
+        IEnumerable<GetFileInfosStep.FileInfo> fileInfos) => fileInfos
+        .GroupBy(file => Regex.Replace(file.FileName, @"\.\d+$", ""), StringComparer.OrdinalIgnoreCase)
+        .Select(group => group.ToList());
 
     internal static bool ShouldProcessNonArchiveFile(
         string fileName,

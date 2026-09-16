@@ -20,12 +20,38 @@
     align-items: center;
 }
 
+.workflow {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
 .run-button {
     flex-shrink: 0;
 }
 
 .dryrun-button {
     padding: 0 5px;
+}
+
+.auditSummary {
+    font-size: 12px;
+}
+
+.audit {
+    max-height: 320px;
+    margin: 0;
+    padding: 10px;
+    overflow: auto;
+    color: var(--text-secondary);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    white-space: pre-wrap;
+}
+
+.deleteButton {
+    margin-top: 8px;
 }
 
 .task-progress {

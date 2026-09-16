@@ -128,11 +128,35 @@ public class ReleaseMigrationTests
         Assert.True((await db.HealthRecoveries.FindAsync(firstEpisode.DavItemId))!.Automatic);
         Assert.False((await db.HealthRecoveries.FindAsync(secondEpisode.DavItemId))!.Automatic);
 
+        var cleanupRunId = Guid.NewGuid();
+        db.UnlinkedCleanupRuns.Add(new UnlinkedCleanupRun
+        {
+            Id = cleanupRunId,
+            CreatedAt = checkedAt,
+            Status = UnlinkedCleanupRunStatus.Ready,
+            CandidateCount = 1,
+            RawLinkCount = 5,
+            UniqueLinkedFileCount = 5,
+        });
+        db.Set<UnlinkedCleanupCandidate>().Add(new UnlinkedCleanupCandidate
+        {
+            RunId = cleanupRunId,
+            DavItemId = itemId,
+            Path = path,
+            CapturedType = (int)DavItem.ItemType.UsenetFile,
+            CapturedSubType = (int)DavItem.ItemSubType.NzbFile,
+            CapturedCreatedAt = checkedAt.UtcDateTime,
+            Outcome = UnlinkedCleanupCandidateOutcome.Pending,
+        });
+        await db.SaveChangesAsync();
+
         // Preserve the released cleanup triggers as well as its rows.
         db.Items.Remove(file);
         await db.SaveChangesAsync();
         Assert.True(await db.BlobCleanupItems.AnyAsync(x => x.Id == blobId));
         Assert.True(await db.NzbBlobCleanupItems.AnyAsync(x => x.Id == sourceId));
         Assert.True(await db.HealthCheckResults.AnyAsync(x => x.Id == resultId));
+        Assert.True(await db.Set<UnlinkedCleanupCandidate>()
+            .AnyAsync(x => x.RunId == cleanupRunId && x.DavItemId == itemId));
     }
 }

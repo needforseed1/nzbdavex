@@ -1,4 +1,5 @@
-﻿using Microsoft.AspNetCore.Mvc;
+﻿using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Tasks;
@@ -13,10 +14,28 @@ public class RemoveUnlinkedFilesController(
     WebsocketManager websocketManager
 ) : BaseApiController
 {
+    protected override IReadOnlySet<string>? AllowedMethods =>
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "POST" };
+
     protected override async Task<IActionResult> HandleRequest()
     {
-        var task = new RemoveUnlinkedFilesTask(configManager, websocketManager, isDryRun: false);
+        if (!Guid.TryParse(Request.Query["runId"], out var runId))
+            throw new BadHttpRequestException("A valid reviewed dry-run ID is required.");
+
+        var task = new RemoveUnlinkedFilesTask(
+            configManager, websocketManager, RemoveUnlinkedFilesMode.ManualDeleteReviewed, runId);
         var executed = await task.Execute().ConfigureAwait(false);
-        return Ok(executed);
+        if (!executed)
+            return StatusCode(StatusCodes.Status409Conflict,
+                new { status = false, error = "Another maintenance task is already running." });
+        if (!task.Succeeded)
+            return StatusCode(StatusCodes.Status409Conflict, new
+            {
+                status = false,
+                error = task.ErrorMessage ?? "The reviewed dry-run could not be processed.",
+                run = task.SnapshotReport is null ? null : UnlinkedCleanupRunResponse.From(task.SnapshotReport),
+            });
+
+        return Ok(new { status = true, run = UnlinkedCleanupRunResponse.From(task.SnapshotReport!) });
     }
 }

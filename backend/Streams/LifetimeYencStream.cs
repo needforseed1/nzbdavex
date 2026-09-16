@@ -60,6 +60,12 @@ internal sealed class LifetimeYencStream : YencStream
         Memory<byte> buffer,
         CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        // A zero-length probe says nothing about EOF. Releasing the lifetime
+        // here would detach caller cancellation from a body still in progress.
+        if (buffer.IsEmpty) return 0;
+
         int read;
         try
         {

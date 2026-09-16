@@ -6,6 +6,7 @@ using NzbWebDAV.Exceptions;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Models.Nzb;
 using NzbWebDAV.Streams;
+using UsenetSharp.Exceptions;
 using UsenetSharp.Models;
 
 namespace NzbWebDAV.Clients.Usenet;
@@ -138,6 +139,8 @@ public abstract class NntpClient : INntpClient
             progress?.Report(++processed);
             if (task.Result.ResponseType == UsenetResponseType.ArticleExists) continue;
             await childCt.CancelAsync().ConfigureAwait(false);
+            // An operational response cannot establish that the article is absent.
+            GetStatArticleExists(task.Result);
             throw new UsenetArticleNotFoundException(task.SegmentId);
         }
     }
@@ -155,10 +158,19 @@ public abstract class NntpClient : INntpClient
             yield return new PipelinedStatResult
             {
                 SegmentId = segmentId,
-                Exists = response.ResponseType == UsenetResponseType.ArticleExists,
+                Exists = GetStatArticleExists(response),
             };
         }
     }
+
+    protected static bool GetStatArticleExists(UsenetStatResponse response) =>
+        response.ResponseType switch
+        {
+            UsenetResponseType.ArticleExists => true,
+            UsenetResponseType.NoArticleWithThatMessageId => false,
+            _ => throw new UsenetProtocolException(
+                $"Unexpected STAT response code {response.ResponseCode}; article availability is unknown."),
+        };
 
     public virtual async IAsyncEnumerable<PipelinedBodyResult> DecodedBodiesPipelinedAsync
     (
@@ -233,7 +245,9 @@ public abstract class NntpClient : INntpClient
             var processedCount = 0;
             var nextSegment = 0;
             var schedulerLock = new object();
-            var batchDepth = Math.Clamp(depth, 1, UsenetProviderConfig.MaximumPipeliningDepth);
+            var pipelineDepth = Math.Clamp(depth, 1, UsenetProviderConfig.MaximumPipeliningDepth);
+            var batchSize = Math.Clamp(GetPipelinedStatBatchSize(pipelineDepth, cancellationToken),
+                1, UsenetProviderConfig.MaximumPipeliningDepth);
             var indeterminateSegments = new System.Collections.Concurrent.ConcurrentQueue<string>();
 
             IReadOnlyList<string>? TakeNextBatch()
@@ -247,7 +261,7 @@ public abstract class NntpClient : INntpClient
                     // dominate the run, then shrink near completion so fast lanes can
                     // absorb work from slow providers instead of waiting on stragglers.
                     var targetBatchSize = Math.Max(1, (remaining + lanes * 2 - 1) / (lanes * 2));
-                    var count = Math.Min(remaining, Math.Min(batchDepth, targetBatchSize));
+                    var count = Math.Min(remaining, Math.Min(batchSize, targetBatchSize));
                     var batch = new string[count];
                     for (var i = 0; i < count; i++) batch[i] = segmentIds[nextSegment + i];
                     nextSegment += count;
@@ -270,7 +284,7 @@ public abstract class NntpClient : INntpClient
                     var laneIndex = laneTasks.Count;
                     laneTasks.Add(CheckPipelinedStatLaneAsync(
                         TakeNextBatch,
-                        batchDepth,
+                        pipelineDepth,
                         laneIndex,
                         lanes,
                         HasUnclaimedWork,
@@ -444,6 +458,12 @@ public abstract class NntpClient : INntpClient
     /// while work remains; lanes above a reduced target pause between batches.
     /// </summary>
     protected virtual int GetPipelinedStatLaneTarget(int requestedLanes) => requestedLanes;
+
+    // Supply enough IDs for a provider's override without changing the default
+    // wire depth used by providers that have no override. Individual transports
+    // still bound their outstanding requests to their own configured depth.
+    protected virtual int GetPipelinedStatBatchSize(int defaultDepth, CancellationToken cancellationToken) =>
+        defaultDepth;
 
     private static int ResolvePipelinedStatLanes(int segmentCount, int fallbackConcurrency)
     {

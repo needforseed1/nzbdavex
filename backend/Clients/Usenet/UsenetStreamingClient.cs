@@ -31,6 +31,7 @@ public class UsenetStreamingClient : WrappingNntpClient
     [
         "usenet.providers",
         "usenet.playback-reserved-connections",
+        "usenet.ready-connections.enabled",
         "usenet.ready-connections.primary",
         "usenet.ready-connections.health",
     ];

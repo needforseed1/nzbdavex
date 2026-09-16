@@ -67,16 +67,16 @@ public class ConfigManagerTests
     }
 
     [Fact]
-    public void HealthProviderQualificationDefaultsOnAndAllowsOverride()
+    public void HealthProviderQualificationIsEnabledEvenWithRetiredOffValue()
     {
         Assert.True(new ConfigManager().IsHealthProviderQualificationEnabled());
-        Assert.False(WithValues(
+        Assert.True(WithValues(
             ("usenet.pipelining.health.provider-qualification.enabled", "false"))
             .IsHealthProviderQualificationEnabled());
     }
 
     [Fact]
-    public void WarmValidationBudgetUsesProviderCapacityAndAllowsOverride()
+    public void WarmValidationBudgetUsesProviderCapacityAndIgnoresRetiredOverrides()
     {
         Assert.Equal(360, ConfigManager.CalculateAvailableHealthWarmConnections(
             ProviderConfig(providerCount: 4, connectionsPerProvider: 100)));
@@ -87,14 +87,31 @@ public class ConfigManagerTests
         Assert.Equal(1080, ConfigManager.CalculateAutomaticWarmValidationConnectionBudget(
             ProviderConfig(providerCount: 12, connectionsPerProvider: 100)));
 
-        var overridden = WithValues(("usenet.warm-validation-concurrency", "1024"));
-        Assert.Equal(1024, overridden.GetWarmValidationConnectionBudget());
+        var providers = JsonSerializer.Serialize(ProviderConfig(providerCount: 4, connectionsPerProvider: 100));
+        var overridden = WithValues(
+            ("usenet.providers", providers),
+            ("usenet.warm-validation-concurrency", "1024"),
+            ("usenet.max-queue-connections", "7"));
+        Assert.Equal(360, overridden.GetWarmValidationConnectionBudget());
+        Assert.Equal(400, overridden.GetMaxQueueConnections());
+    }
+
+    [Fact]
+    public void QueueArticleChecksUseAllEligibleProviderConnections()
+    {
+        var providers = JsonSerializer.Serialize(ProviderConfig(providerCount: 4, connectionsPerProvider: 100));
+        var config = WithValues(
+            ("usenet.providers", providers),
+            ("usenet.pipelining.health.lanes", "16"));
+
+        Assert.Equal(400, config.GetHealthPipeliningLanes());
     }
 
     [Fact]
     public void ReadyConnectionFloorsUseSafeDefaultsAndClampOverrides()
     {
         var defaults = new ConfigManager();
+        Assert.True(defaults.IsReadyConnectionPrewarmingEnabled());
         Assert.Equal(5, defaults.GetPrimaryReadyConnections());
         Assert.Equal(10, defaults.GetHealthReadyConnections());
 
@@ -103,6 +120,26 @@ public class ConfigManagerTests
             ("usenet.ready-connections.health", "999"));
         Assert.Equal(0, overridden.GetPrimaryReadyConnections());
         Assert.Equal(999, overridden.GetHealthReadyConnections());
+    }
+
+    [Fact]
+    public void DisablingReadyConnectionPrewarmingUsesZeroEffectiveFloors()
+    {
+        var disabled = WithValues(
+            ("usenet.ready-connections.enabled", "false"),
+            ("usenet.ready-connections.primary", "7"),
+            ("usenet.ready-connections.health", "12"));
+
+        Assert.False(disabled.IsReadyConnectionPrewarmingEnabled());
+        Assert.Equal(0, disabled.GetPrimaryReadyConnections());
+        Assert.Equal(0, disabled.GetHealthReadyConnections());
+
+        var restored = WithValues(
+            ("usenet.ready-connections.enabled", "true"),
+            ("usenet.ready-connections.primary", "7"),
+            ("usenet.ready-connections.health", "12"));
+        Assert.Equal(7, restored.GetPrimaryReadyConnections());
+        Assert.Equal(12, restored.GetHealthReadyConnections());
     }
 
     [Fact]
@@ -262,6 +299,13 @@ public class ConfigManagerTests
         Assert.NotEqual(
             UsenetStreamingClient.GetPoolConfigFingerprint(firstConfig),
             UsenetStreamingClient.GetPoolConfigFingerprint(changedReadyFloor));
+
+        var disabledReadyFloors = WithValues(
+            ("usenet.providers", first),
+            ("usenet.ready-connections.enabled", "false"));
+        Assert.NotEqual(
+            UsenetStreamingClient.GetPoolConfigFingerprint(firstConfig),
+            UsenetStreamingClient.GetPoolConfigFingerprint(disabledReadyFloors));
 
         const string playbackProvider =
             """{"Providers":[{"Type":1,"Host":"news.example","Port":563,"UseSsl":true,"User":"user","Pass":"pass","MaxConnections":10}]}""";

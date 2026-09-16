@@ -1,4 +1,4 @@
-using System.Text.RegularExpressions;
+﻿using System.Text.RegularExpressions;
 using NzbWebDAV.Clients.Usenet;
 using NzbWebDAV.Database.Models;
 using NzbWebDAV.Extensions;
@@ -32,7 +32,7 @@ public class MultipartMkvProcessor : BaseProcessor
 
     public override async Task<BaseProcessor.Result?> ProcessAsync()
     {
-        var sortedFileInfos = _fileInfos.OrderBy(f => GetPartNumber(f.FileName)).ToList();
+        var sortedFileInfos = MultipartVolumeOrder.SortAndValidate(_fileInfos, GetPartNumber);
         // Preserve numerical volume order even when size probes finish out of order.
         // The group owns cancellation and drains in-flight probes before returning.
         var fileParts = await BoundedTaskGroup.RunAsync(
@@ -63,7 +63,7 @@ public class MultipartMkvProcessor : BaseProcessor
 
     private static string GetBaseName(string filename)
     {
-        var extensionIndex = filename.LastIndexOf(".mkv", StringComparison.Ordinal);
+        var extensionIndex = filename.LastIndexOf(".mkv", StringComparison.OrdinalIgnoreCase);
         return filename[..(extensionIndex + 4)];
     }
 

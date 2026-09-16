@@ -78,7 +78,9 @@ public class SevenZipProcessor : BaseProcessor
 
     private async Task<MultipartFile> GetMultipartFile(IProgress<int> progress)
     {
-        var fileInfos = await PopulateMissingFileSizes(_fileInfos, progress).ConfigureAwait(false);
+        // Reject definite gaps/duplicates before spending provider work on sizes.
+        var ordered = MultipartVolumeOrder.SortAndValidate(_fileInfos, GetPartNumber);
+        var fileInfos = await PopulateMissingFileSizes(ordered, progress).ConfigureAwait(false);
         var sortedFileInfos = fileInfos.OrderBy(f => GetPartNumber(f.FileName)).ToList();
         var fileParts = new List<MultipartFile.FilePart>();
         long startInclusive = 0;

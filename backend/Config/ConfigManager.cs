@@ -28,6 +28,19 @@ public class ConfigManager
     {
         await using var dbContext = new DavDatabaseContext();
         var configItems = await dbContext.ConfigItems.ToListAsync().ConfigureAwait(false);
+        foreach (var item in configItems)
+        {
+            if ((item.ConfigName is "usenet.max-queue-connections"
+                    or "usenet.warm-validation-concurrency"
+                    or "usenet.pipelining.health.lanes")
+                && item.ConfigValue.Length > 0)
+                item.ConfigValue = "";
+            else if (item.ConfigName == "usenet.pipelining.health.provider-qualification.enabled"
+                     && item.ConfigValue != "true")
+                item.ConfigValue = "true";
+        }
+        if (dbContext.ChangeTracker.HasChanges())
+            await dbContext.SaveChangesAsync().ConfigureAwait(false);
         lock (_config)
         {
             _config.Clear();
@@ -237,33 +250,31 @@ public class ConfigManager
 
     public int GetMaxQueueConnections()
     {
-        var pool = Math.Max(1, GetUsenetProviderConfig().TotalPooledConnections);
-        var configured = StringUtil.EmptyToNull(GetConfigValue("usenet.max-queue-connections"));
-        if (configured is null || !int.TryParse(configured, out var value))
-            return pool;
-        return Math.Clamp(value, 1, pool);
+        return Math.Max(1, GetUsenetProviderConfig().TotalPooledConnections);
     }
 
     public int GetWarmValidationConnectionBudget()
     {
-        var configured = StringUtil.EmptyToNull(
-            GetConfigValue("usenet.warm-validation-concurrency"));
-        if (configured != null
-            && int.TryParse(configured, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value))
-            return Math.Max(value, 1);
         return CalculateAutomaticWarmValidationConnectionBudget(GetUsenetProviderConfig());
+    }
+
+    public bool IsReadyConnectionPrewarmingEnabled()
+    {
+        return GetBoolean("usenet.ready-connections.enabled", true);
     }
 
     public int GetPrimaryReadyConnections()
     {
-        return GetInteger("usenet.ready-connections.primary", 5, 0,
-            int.MaxValue);
+        return IsReadyConnectionPrewarmingEnabled()
+            ? GetInteger("usenet.ready-connections.primary", 5, 0, int.MaxValue)
+            : 0;
     }
 
     public int GetHealthReadyConnections()
     {
-        return GetInteger("usenet.ready-connections.health", 10, 0,
-            int.MaxValue);
+        return IsReadyConnectionPrewarmingEnabled()
+            ? GetInteger("usenet.ready-connections.health", 10, 0, int.MaxValue)
+            : 0;
     }
 
     internal static int CalculateAvailableHealthWarmConnections(UsenetProviderConfig config)
@@ -292,7 +303,7 @@ public class ConfigManager
 
     public bool IsHealthProviderQualificationEnabled()
     {
-        return GetBoolean("usenet.pipelining.health.provider-qualification.enabled", true);
+        return true;
     }
 
     public bool IsCascadeEnabled()
@@ -316,10 +327,7 @@ public class ConfigManager
 
     public int GetHealthPipeliningLanes()
     {
-        var configured = StringUtil.EmptyToNull(GetConfigValue("usenet.pipelining.health.lanes"));
-        if (configured is null || !int.TryParse(configured, out var value)) return 64;
-        var availableConnections = GetHealthCheckConnections();
-        return Math.Clamp(value, 1, availableConnections);
+        return GetHealthCheckConnections();
     }
 
     public int GetHealthCheckConnections()

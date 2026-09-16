@@ -49,6 +49,23 @@ public class GetSettingsMetadataTests
             "usenet.read-ahead-mb", "96", config));
     }
 
+    [Theory]
+    [InlineData("usenet.max-queue-connections")]
+    [InlineData("usenet.warm-validation-concurrency")]
+    [InlineData("usenet.pipelining.health.lanes")]
+    public void RetiredConnectionLimitsAppearAutomaticEvenWhenStoredWithOverrides(string key)
+    {
+        Assert.Equal("", GetSettingsMetadataController.ResolveEffectiveValue(
+            key, "25", new ConfigManager()));
+    }
+
+    [Fact]
+    public void RetiredProviderQualificationOffValueAppearsEnabled()
+    {
+        Assert.Equal("true", GetSettingsMetadataController.ResolveEffectiveValue(
+            "usenet.pipelining.health.provider-qualification.enabled", "false", new ConfigManager()));
+    }
+
     private static ConfigManager WithValues(params (string Key, string Value)[] values)
     {
         var config = new ConfigManager();

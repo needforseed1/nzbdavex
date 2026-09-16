@@ -63,7 +63,7 @@ public partial class UsenetClient
                 // Buffer the complete batch before yielding. This removes an
                 // async-iterator hop per STAT response and means a caller can
                 // stop after any healthy result without leaving unread replies
-                // behind. On a stalled batch, expose the valid prefix before
+                // behind. On a failed batch, expose the valid prefix before
                 // reporting the failure so fallback retries only the unread tail.
                 foreach (var response in batch.Responses)
                     yield return response;
@@ -119,6 +119,10 @@ public partial class UsenetClient
                         "Connection closed while reading pipelined STAT responses.");
 
                 var responseCode = ParseResponseCode(response);
+                if (responseCode != (int)UsenetResponseType.ArticleExists &&
+                    responseCode != (int)UsenetResponseType.NoArticleWithThatMessageId)
+                    throw new UsenetProtocolException(
+                        $"Unexpected NNTP response code {responseCode} to pipelined STAT.");
                 var articleExists = responseCode == (int)UsenetResponseType.ArticleExists;
                 if (articleExists && !ResponseEchoesSegmentId(
                         response, segmentIds[offset + received]))
@@ -147,6 +151,15 @@ public partial class UsenetClient
             return new BulkStatBatchResult(
                 responses.AsSpan(0, received).ToArray(),
                 ExceptionDispatchInfo.Capture(failure));
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // Operational errors do not establish article absence. Preserve
+            // only the verified prefix; the caller marks this connection
+            // unhealthy before exposing it and retries the unresolved tail.
+            return new BulkStatBatchResult(
+                responses.AsSpan(0, received).ToArray(),
+                ExceptionDispatchInfo.Capture(e));
         }
     }
 

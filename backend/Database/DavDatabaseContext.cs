@@ -49,6 +49,8 @@ public sealed class DavDatabaseContext : DbContext
     public DbSet<NzbBlobCleanupItem> NzbBlobCleanupItems => Set<NzbBlobCleanupItem>();
     public DbSet<WatchdogEntry> WatchdogEntries => Set<WatchdogEntry>();
     public DbSet<IndexerApiHit> IndexerApiHits => Set<IndexerApiHit>();
+    public DbSet<UnlinkedCleanupRun> UnlinkedCleanupRuns => Set<UnlinkedCleanupRun>();
+    public DbSet<UnlinkedCleanupCandidate> UnlinkedCleanupCandidates => Set<UnlinkedCleanupCandidate>();
 
     // blob items
     public List<DavNzbFile> BlobNzbFiles = [];
@@ -61,6 +63,8 @@ public sealed class DavDatabaseContext : DbContext
         HealthCheckJob.Configure(b);
         HealthRecovery.Configure(b);
         HealthRecoveryDownloadVerification.Configure(b);
+        UnlinkedCleanupRun.Configure(b);
+        UnlinkedCleanupCandidate.Configure(b);
         // Account
         b.Entity<Account>(e =>
         {

@@ -12,6 +12,7 @@ public class UpdateConfigController(DavDatabaseClient dbClient, ConfigManager co
 {
     private async Task<UpdateConfigResponse> UpdateConfig(UpdateConfigRequest request)
     {
+        NormalizeAutomaticUsenetSettings(request.ConfigItems);
         ConfigUpdateValidator.Validate(request.ConfigItems);
         var healthSettings = request.ConfigItems.ToDictionary(x => x.ConfigName, x => x.ConfigValue);
         string HealthValue(string key, string fallback) => healthSettings.GetValueOrDefault(key)
@@ -64,6 +65,19 @@ public class UpdateConfigController(DavDatabaseClient dbClient, ConfigManager co
         ConfigManager configManager,
         List<ConfigItem> acceptedItems) =>
         configManager.UpdateValues(acceptedItems);
+
+    internal static void NormalizeAutomaticUsenetSettings(List<ConfigItem> items)
+    {
+        foreach (var item in items)
+        {
+            if (item.ConfigName is "usenet.max-queue-connections"
+                    or "usenet.warm-validation-concurrency"
+                    or "usenet.pipelining.health.lanes")
+                item.ConfigValue = "";
+            else if (item.ConfigName == "usenet.pipelining.health.provider-qualification.enabled")
+                item.ConfigValue = "true";
+        }
+    }
 
     protected override async Task<IActionResult> HandleRequest()
     {

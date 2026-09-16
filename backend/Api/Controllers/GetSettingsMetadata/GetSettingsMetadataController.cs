@@ -42,6 +42,10 @@ public class GetSettingsMetadataController(DavDatabaseClient dbClient, ConfigMan
 
     internal static string ResolveEffectiveValue(string key, string? storedValue, ConfigManager config)
     {
+        if (key is "usenet.max-queue-connections"
+            or "usenet.warm-validation-concurrency"
+            or "usenet.pipelining.health.lanes") return "";
+        if (key == "usenet.pipelining.health.provider-qualification.enabled") return "true";
         if (key is "webdav.pass" or "rclone.pass" or "plex.token") return "";
         if (storedValue is not null
             && (!string.IsNullOrWhiteSpace(storedValue) || MeaningfulBlankValues.Contains(key)))

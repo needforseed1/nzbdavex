@@ -120,11 +120,21 @@ public static class GetFileInfosStep
     {
         var hash = !file.MissingFirstSegment ? BitConverter.ToString(md5.ComputeHash(file.First16KB!)) : "";
         if (!hashToFiledescMap.TryGetValue(hash, out var fileDescs)) return null;
-        var fileDesc = fileDescs.First!.Value;
-        if (fileDescs.Count > 1) fileDescs.RemoveFirst();
-        return IsCloseToYencodedSize((long)fileDesc.FileLength, file.NzbFile.GetTotalYencodedSize())
-            ? fileDesc
-            : null;
+        var totalYencodedSize = file.NzbFile.GetTotalYencodedSize();
+        for (var candidate = fileDescs.First; candidate is not null; candidate = candidate.Next)
+        {
+            var fileDesc = candidate.Value;
+            if (fileDesc.FileLength > long.MaxValue ||
+                !IsCloseToYencodedSize((long)fileDesc.FileLength, totalYencodedSize)) continue;
+
+            // Different files can share an identical prefix. Only consume a
+            // descriptor once its size matches too; an NZB may order those files
+            // differently from the PAR2 index.
+            if (fileDescs.Count > 1) fileDescs.Remove(candidate);
+            return fileDesc;
+        }
+
+        return null;
     }
 
     private static bool IsCloseToYencodedSize(long fileSize, long totalYencodedSize)

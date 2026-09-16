@@ -251,7 +251,8 @@ public sealed class HealthRecoveryArrClient(string host, string apiKey, string k
         catch (JsonException) { return false; }
     }
 
-    public async Task<JsonElement[]> HistoryAsync(Target target, string? downloadId, CancellationToken ct)
+    public async Task<JsonElement[]> HistoryAsync(Target target, string? downloadId, CancellationToken ct,
+        int afterId = 0)
     {
         var query = downloadId is not null ? "downloadId=" + Uri.EscapeDataString(downloadId)
             : Kind == "Radarr" ? $"movieIds={target.MediaId}" : $"seriesIds={target.MediaId}";
@@ -265,11 +266,17 @@ public sealed class HealthRecoveryArrClient(string host, string apiKey, string k
                 if (records.TryAdd(Number(record, "id"), record)) added++;
             if (batch.Length > 0 && added == 0)
                 throw new InvalidOperationException("Arr history could not be read completely. Recovery will retry monitoring.");
+            // Monitoring only uses events newer than its durable submission
+            // baseline. Descending IDs let us stop before paging through the
+            // entire lifetime of a movie or series on every poll.
+            if (afterId > 0 && batch.Any(record => Number(record, "id") is var id && id > 0 && id <= afterId)) break;
             if (batch.Length == 0 || page * 1000 >= Number(history, "totalRecords")) break;
             if (page >= 100)
                 throw new InvalidOperationException("Arr history could not be read completely. Recovery will retry monitoring.");
         }
-        return records.Values.ToArray();
+        return afterId > 0
+            ? records.Values.Where(record => Number(record, "id") > afterId).ToArray()
+            : records.Values.ToArray();
     }
 
     public async Task<bool> StillOwnsFileAsync(Target target, CancellationToken ct, bool requireAll = false)

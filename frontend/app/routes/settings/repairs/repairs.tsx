@@ -13,11 +13,11 @@ export function RepairsSettings({ config, setNewConfig }: RepairsSettingsProps) 
     const automaticRepairs = config["repair.auto-recovery-enabled"] === "true";
     const windowEnabled = config["repair.window.enabled"] === "true";
     return <div className={styles.container}>
-        <Form.Check type="switch" id="health-enabled" label="Enable automatic health checks"
+        <Form.Check type="switch" id="health-enabled" label="Enable background library scans"
             checked={config["repair.enable"] === "true"}
             onChange={e => set("repair.enable", String(e.target.checked))} />
         <Form.Group className="mt-3" controlId="health-connections">
-            <Form.Label>Maximum background health connections</Form.Label>
+            <Form.Label>Maximum scan connections</Form.Label>
             <Form.Control className={styles.input} type="number" min={1} max={64}
                 value={config["repair.connections"] ?? "2"}
                 onChange={e => set("repair.connections", e.target.value)} />

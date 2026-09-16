@@ -198,14 +198,28 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
             await foreach (var result in _usenetClient.DecodedBodiesPipelinedAsync(segmentIds, depth, cancellationToken)
                                .WithCancellation(cancellationToken).ConfigureAwait(false))
             {
-                await _streamTasks.Writer.WaitToWriteAsync(cancellationToken).ConfigureAwait(false);
-                var isFirstSegment = index == 0;
-                index++;
-                var streamTask = MaterializeSegmentTracked(result, isFirstSegment, cancellationToken);
-                if (_streamTasks.Writer.TryWrite(streamTask)) continue;
+                var transferred = false;
+                try
+                {
+                    if (!await _streamTasks.Writer.WaitToWriteAsync(cancellationToken).ConfigureAwait(false))
+                        break;
+                    var isFirstSegment = index == 0;
+                    index++;
+                    var streamTask = MaterializeSegmentTracked(result, isFirstSegment, cancellationToken);
+                    transferred = true;
+                    if (_streamTasks.Writer.TryWrite(streamTask)) continue;
 
-                _ = DisposeBufferedTaskAsync(streamTask);
-                break;
+                    _ = DisposeBufferedTaskAsync(streamTask);
+                    break;
+                }
+                finally
+                {
+                    // A cached pipeline result already owns an open file. If
+                    // backpressure ends through cancellation or channel closure,
+                    // no materializer has taken responsibility for closing it.
+                    if (!transferred && result.Stream is not null)
+                        await result.Stream.DisposeAsync().ConfigureAwait(false);
+                }
             }
         }
         catch (Exception e) when (!e.IsCancellationException())

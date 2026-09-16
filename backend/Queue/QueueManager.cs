@@ -187,53 +187,73 @@ public class QueueManager : IDisposable
                 // get the next queue-item from the database
                 await using var dbContext = new DavDatabaseContext();
                 var dbClient = new DavDatabaseClient(dbContext);
-                var topItem = await LockAsync(() => dbClient.GetTopQueueItem(ct)).ConfigureAwait(false);
-                if (topItem.queueItem is null)
-                {
-                    // An item paused for a retry backoff is not eligible yet, but the
-                    // queue must resume at its advertised `PauseUntil` rather than on
-                    // the next full poll interval.
-                    var nextPauseUntil = await dbClient
-                        .GetNextQueueItemPauseUntilAsync(ct).ConfigureAwait(false);
-                    if (nextPauseUntil.HasValue) AwakenQueue(nextPauseUntil);
-
-                    // if we're done with the queue, wait a minute before checking again.
-                    // or wait until awoken through the sleeping-queue signal.
-                    await _sleepingQueueSignal
-                        .WaitAsync(TimeSpan.FromMinutes(1), ct).ConfigureAwait(false);
-                    continue;
-                }
-
-                // create an article-caching nntp-client.
-                // the cache will be scoped only to this single queue-item.
-                using var cachingUsenetClient = new ArticleCachingNntpClient(_usenetClient);
-
-                // process the queue-item
+                ArticleCachingNntpClient? cachingUsenetClient = null;
+                CancellationTokenSource? queueItemCancellationTokenSource = null;
+                Stream? queueNzbStream = null;
                 try
                 {
-                    using var queueItemCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    await LockAsync(() =>
+                    var topItem = await GetAndStartQueueItemAsync(_semaphore,
+                        () => dbClient.GetTopQueueItem(ct),
+                        (item, stream) =>
+                        {
+                            queueNzbStream = stream;
+                            // Cache and cancellation remain scoped to this job.
+                            cachingUsenetClient = new ArticleCachingNntpClient(_usenetClient);
+                            queueItemCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            _inProgressQueueItem = BeginProcessingQueueItem(dbClient, cachingUsenetClient,
+                                item, stream, queueItemCancellationTokenSource);
+                        }, ct).ConfigureAwait(false);
+                    if (topItem.queueItem is null)
                     {
-                        // ReSharper disable twice AccessToDisposedClosure
-                        _inProgressQueueItem = BeginProcessingQueueItem(dbClient, cachingUsenetClient,
-                            topItem.queueItem, topItem.queueNzbStream, queueItemCancellationTokenSource);
-                    }).ConfigureAwait(false);
+                        // Wake at the advertised retry deadline, or when new work arrives.
+                        var nextPauseUntil = await dbClient
+                            .GetNextQueueItemPauseUntilAsync(ct).ConfigureAwait(false);
+                        if (nextPauseUntil.HasValue) AwakenQueue(nextPauseUntil);
+                        await _sleepingQueueSignal
+                            .WaitAsync(TimeSpan.FromMinutes(1), ct).ConfigureAwait(false);
+                        continue;
+                    }
+
                     await (_inProgressQueueItem?.ProcessingTask ?? Task.CompletedTask).ConfigureAwait(false);
                 }
                 finally
                 {
-                    if (topItem.queueNzbStream is not null)
-                        await topItem.queueNzbStream!.DisposeAsync();
+                    // Unpublish under the removal lock before disposing the CTS;
+                    // a concurrent removal must never cancel a disposed job.
+                    await LockAsync(() => { _inProgressQueueItem = null; }).ConfigureAwait(false);
+                    queueItemCancellationTokenSource?.Dispose();
+                    cachingUsenetClient?.Dispose();
+                    if (queueNzbStream is not null)
+                        await queueNzbStream.DisposeAsync().ConfigureAwait(false);
                 }
             }
             catch (Exception e)
             {
                 Log.Error($"An unexpected error occured while processing the queue: {e.Message}");
             }
-            finally
-            {
-                await LockAsync(() => { _inProgressQueueItem = null; }).ConfigureAwait(false);
-            }
+        }
+    }
+
+    internal static async Task<(QueueItem? queueItem, Stream? queueNzbStream)> GetAndStartQueueItemAsync(
+        SemaphoreSlim semaphore,
+        Func<Task<(QueueItem? queueItem, Stream? queueNzbStream)>> getNextItem,
+        Action<QueueItem, Stream?> startItem,
+        CancellationToken ct)
+    {
+        // Removal uses this same semaphore. It must either remove a queued item
+        // before selection, or see and cancel its published processing task.
+        // Releasing between those operations lets a deleted job begin afterward.
+        await semaphore.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var next = await getNextItem().ConfigureAwait(false);
+            if (next.queueItem is not null)
+                startItem(next.queueItem, next.queueNzbStream);
+            return next;
+        }
+        finally
+        {
+            semaphore.Release();
         }
     }
 
@@ -315,7 +335,7 @@ public class QueueManager : IDisposable
                     ? null
                     : progress.Value == QueueItemProcessor.HealthQualificationProgress
                         ? QueueItemProcessor.HealthQualificationProgress
-                        : Math.Clamp(progress.Value, 0, 100);
+                        : Math.Max(Math.Max(0, latestHealthProgress ?? 0), Math.Clamp(progress.Value, 0, 100));
                 inProgressQueueItem.HealthProgressPercentage = latestHealthProgress;
             }
 
@@ -348,19 +368,6 @@ public class QueueManager : IDisposable
         try
         {
             await actionAsync().ConfigureAwait(false);
-        }
-        finally
-        {
-            _semaphore.Release();
-        }
-    }
-
-    private async Task<T> LockAsync<T>(Func<Task<T>> actionAsync)
-    {
-        await _semaphore.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            return await actionAsync().ConfigureAwait(false);
         }
         finally
         {

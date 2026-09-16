@@ -171,7 +171,7 @@ function Body(props: BodyProps) {
                 className={styles.tabs}
             >
                 <Tab eventKey="usenet" title={usenetTitle}>
-                    <UsenetSettings config={newConfig} setNewConfig={setNewConfig} />
+                    <UsenetSettings savedConfig={config} config={newConfig} setNewConfig={setNewConfig} />
                 </Tab>
                 <Tab eventKey="indexers" title={indexersTitle}>
                     <IndexersSettings config={newConfig} setNewConfig={setNewConfig} />
@@ -220,8 +220,8 @@ function Body(props: BodyProps) {
                             </AdvancedItem>
                             <AdvancedItem
                                 eventKey="repairs"
-                                title="Health checks"
-                                description="File availability checks, connection limits, and allowed checking hours."
+                                title="Library health"
+                                description="Background availability scans, optional repairs, and allowed checking hours."
                                 isUpdated={isRepairsUpdated}>
                                 <RepairsSettings config={newConfig} setNewConfig={setNewConfig} />
                             </AdvancedItem>

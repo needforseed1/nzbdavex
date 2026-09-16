@@ -24,12 +24,24 @@ import {
     getProviderConnectionSignature,
     requiresProviderConnectionTest,
 } from "./provider-connection-test";
+import {
+    MAX_INT32,
+    getSettingsDisclosureState,
+    isIntegerInRange,
+    isOptionalIntegerInRange,
+    isPositiveInteger,
+    isValidMaxDownloadConnections,
+    isValidReadAheadMiB,
+    isValidSegmentCacheSize,
+    isValidStreamingPriority,
+    normalizeOptionalIntegerInput,
+} from "./settings-validation";
+export { isPositiveInteger } from "./settings-validation";
+import { getPlaybackReservableConnections } from "./capacity-policy";
 
 const usenetConnectionsTopic = {'cxs': 'state'};
 const benchmarkTopic = {'bench': 'state'};
 const USAGE_POLL_INTERVAL_MS = 10_000;
-const MAX_INT32 = 2_147_483_647;
-const MAX_READ_AHEAD_MIB = 1024;
 
 // Mirrors the camelCase JSON the backend benchmark endpoint + websocket emit.
 type BenchmarkLatency = { minMs: number; avgMs: number; samples: number };
@@ -92,6 +104,7 @@ type BenchmarkIntensity = "quick" | "thorough";
 type BenchmarkMode = "speed" | "startup" | "health";
 
 type UsenetSettingsProps = {
+    savedConfig: Record<string, string>
     config: Record<string, string>
     setNewConfig: Dispatch<SetStateAction<Record<string, string>>>
 };
@@ -212,19 +225,42 @@ type UsenetProviderConfig = {
     Providers: ConnectionDetails[];
 };
 
+type ProviderSaveOptions = {
+    enablePlaybackPipelining?: boolean;
+    enableArticleCheckPipelining?: boolean;
+};
+
 type ProviderRole = "primary" | "prep" | "backup-health" | "backup" | "health" | "disabled";
 
 type ProviderOverviewGroupKey = "primary" | "backup-health" | "backup" | "prep" | "disabled";
 
 const PROVIDER_OVERVIEW_GROUPS: Array<{ key: ProviderOverviewGroupKey; label: string }> = [
     { key: "primary", label: "Primary" },
-    { key: "backup-health", label: "Backup + health checks" },
+    { key: "backup-health", label: "Backup + article checks" },
     { key: "backup", label: "Backup" },
     { key: "prep", label: "Prep only" },
     { key: "disabled", label: "Disabled" },
 ];
 
 const MAX_PIPELINING_DEPTH = 64;
+
+const ADVANCED_SETTING_KEYS = [
+    "usenet.cascade.enabled",
+    "usenet.max-download-connections",
+    "usenet.playback-reserved-connections",
+    "usenet.streaming-priority",
+    "usenet.ready-connections.enabled",
+    "usenet.ready-connections.primary",
+    "usenet.ready-connections.health",
+    "usenet.read-ahead-mb",
+    "usenet.segment-cache.enabled",
+    "usenet.segment-cache.path",
+    "usenet.segment-cache.max-gb",
+    "usenet.pipelining.health.enabled",
+    "usenet.pipelining.playback.enabled",
+    "usenet.pipelining.depth",
+    "usenet.pipelining.health.depth",
+] as const;
 
 function getProviderRole(provider: Pick<ConnectionDetails, "Type" | "PrepOnly">): ProviderRole {
     if (provider.Type === ProviderType.Disabled) return "disabled";
@@ -237,6 +273,23 @@ function getProviderRole(provider: Pick<ConnectionDetails, "Type" | "PrepOnly">)
 function getProviderOverviewGroup(provider: Pick<ConnectionDetails, "Type" | "PrepOnly">): ProviderOverviewGroupKey {
     const role = getProviderRole(provider);
     return role === "health" ? "backup-health" : role;
+}
+
+function getProviderRoleHint(role: ProviderRole): string {
+    switch (role) {
+        case "primary":
+            return "Handles preparation, playback and article checks.";
+        case "prep":
+            return "Handles preparation and article checks, but never playback.";
+        case "backup-health":
+            return "Handles article checks and recovers articles missing from Primary providers.";
+        case "backup":
+            return "Used only when playback or preparation cannot retrieve an article elsewhere.";
+        case "health":
+            return "Legacy article-check-only role; use Backup + article checks for new providers.";
+        case "disabled":
+            return "Saved but excluded from all work until enabled again.";
+    }
 }
 
 function parseProviderConfig(jsonString: string): UsenetProviderConfig {
@@ -310,7 +363,7 @@ function SortableItem({ id, disabled, children }: { id: string; disabled: boolea
     return <>{children({ setNodeRef, setActivatorNodeRef, attributes, listeners, style, isDragging })}</>;
 }
 
-export function UsenetSettings({ config, setNewConfig }: UsenetSettingsProps) {
+export function UsenetSettings({ savedConfig, config, setNewConfig }: UsenetSettingsProps) {
     // state
     const [showModal, setShowModal] = useState(false);
     const [editingIndex, setEditingIndex] = useState<number | null>(null);
@@ -319,6 +372,9 @@ export function UsenetSettings({ config, setNewConfig }: UsenetSettingsProps) {
     const providerConfig = useMemo(() => parseProviderConfig(config["usenet.providers"]), [config]);
     const providerConfigJsonValid = isProviderConfigJsonValid(config["usenet.providers"]);
     const cascadeEnabled = config["usenet.cascade.enabled"] === "true";
+    const invalidSettingKeys = getInvalidUsenetSettingKeys(config);
+    const advancedState = getSettingsDisclosureState(savedConfig, config, ADVANCED_SETTING_KEYS, invalidSettingKeys);
+    const [advancedOpen, setAdvancedOpen] = useState(false);
     const providerGroups = useMemo(() => {
         const entries = providerConfig.Providers.map((provider, index) => ({
             provider,
@@ -337,13 +393,14 @@ export function UsenetSettings({ config, setNewConfig }: UsenetSettingsProps) {
         () => providerGroups.flatMap(group => group.entries),
         [providerGroups],
     );
-    const pooledConnections = Math.max(1, providerConfig.Providers
-        .filter(provider => provider.Type === ProviderType.Pooled)
-        .reduce((sum, provider) => sum + provider.MaxConnections, 0));
     const providersRef = useRef(providerConfig.Providers);
     const showModalRef = useRef(showModal);
     providersRef.current = providerConfig.Providers;
     showModalRef.current = showModal;
+
+    useEffect(() => {
+        if (advancedState.invalid) setAdvancedOpen(true);
+    }, [advancedState.invalid]);
 
     // handlers
     const handleAddProvider = useCallback(() => {
@@ -394,19 +451,28 @@ export function UsenetSettings({ config, setNewConfig }: UsenetSettingsProps) {
         setEditingIndex(null);
     }, []);
 
-    const handleSaveProvider = useCallback((provider: ConnectionDetails) => {
-        const providers = [...providerConfig.Providers];
-        if (editingIndex !== null) {
-            providers[editingIndex] = provider;
-        } else {
-            providers.push({ ...provider, Priority: providers.length });
-        }
-        setNewConfig(prev => ({
-            ...prev,
-            "usenet.providers": serializeProviderConfig({ ...providerConfig, Providers: providers }),
-        }));
+    const handleSaveProvider = useCallback((provider: ConnectionDetails, options: ProviderSaveOptions = {}) => {
+        setNewConfig(prev => {
+            const currentProviderConfig = parseProviderConfig(prev["usenet.providers"]);
+            const providers = [...currentProviderConfig.Providers];
+            if (editingIndex !== null) {
+                providers[editingIndex] = provider;
+            } else {
+                providers.push({ ...provider, Priority: providers.length });
+            }
+            return {
+                ...prev,
+                "usenet.providers": serializeProviderConfig({ ...currentProviderConfig, Providers: providers }),
+                ...(options.enablePlaybackPipelining
+                    ? { "usenet.pipelining.playback.enabled": "true" }
+                    : {}),
+                ...(options.enableArticleCheckPipelining
+                    ? { "usenet.pipelining.health.enabled": "true" }
+                    : {}),
+            };
+        });
         handleCloseModal();
-    }, [providerConfig, editingIndex, setNewConfig, handleCloseModal]);
+    }, [editingIndex, setNewConfig, handleCloseModal]);
 
     const handleReorder = useCallback((from: number, to: number) => {
         if (from === to) return;
@@ -536,7 +602,7 @@ export function UsenetSettings({ config, setNewConfig }: UsenetSettingsProps) {
                                                 ? `Playback ${provider.PipeliningDepth}`
                                                 : null,
                                             provider.HealthPipeliningDepth != null
-                                                ? `Health ${provider.HealthPipeliningDepth}`
+                                                ? `Article checks ${provider.HealthPipeliningDepth}`
                                                 : null,
                                         ].filter((value): value is string => value !== null);
                                         return (
@@ -628,30 +694,28 @@ export function UsenetSettings({ config, setNewConfig }: UsenetSettingsProps) {
                                                                 </span>
                                                             </div>
                                                         </div>
-                                                        <div
-                                                            className={styles["provider-detail-item"]}
-                                                            title={pipelineOverrides.length > 0
-                                                                ? "Provider-specific pipeline depths override the global defaults."
-                                                                : "This provider inherits the global playback and health pipeline depths."}
-                                                        >
-                                                            <div className={styles["provider-detail-icon"]}>
-                                                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                                                                    <path d="M4 6h9" />
-                                                                    <path d="M4 12h16" />
-                                                                    <path d="M4 18h6" />
-                                                                    <circle cx="16" cy="6" r="2" />
-                                                                    <circle cx="13" cy="18" r="2" />
-                                                                </svg>
+                                                        {pipelineOverrides.length > 0 && (
+                                                            <div
+                                                                className={styles["provider-detail-item"]}
+                                                                title="Provider-specific pipeline depths override the global defaults."
+                                                            >
+                                                                <div className={styles["provider-detail-icon"]}>
+                                                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                                                        <path d="M4 6h9" />
+                                                                        <path d="M4 12h16" />
+                                                                        <path d="M4 18h6" />
+                                                                        <circle cx="16" cy="6" r="2" />
+                                                                        <circle cx="13" cy="18" r="2" />
+                                                                    </svg>
+                                                                </div>
+                                                                <div className={styles["provider-detail-content"]}>
+                                                                    <span className={styles["provider-detail-label"]}>Pipeline overrides</span>
+                                                                    <span className={styles["provider-detail-value"]}>
+                                                                        {pipelineOverrides.join(" · ")}
+                                                                    </span>
+                                                                </div>
                                                             </div>
-                                                            <div className={styles["provider-detail-content"]}>
-                                                                <span className={styles["provider-detail-label"]}>Pipeline overrides</span>
-                                                                <span className={styles["provider-detail-value"]}>
-                                                                    {pipelineOverrides.length > 0
-                                                                        ? pipelineOverrides.join(" · ")
-                                                                        : "Global defaults"}
-                                                                </span>
-                                                            </div>
-                                                        </div>
+                                                        )}
                                                     </div>
 
                                                     <UsageRow
@@ -675,7 +739,11 @@ export function UsenetSettings({ config, setNewConfig }: UsenetSettingsProps) {
                 )}
             </div>
 
-            <details className={styles["advanced-panel"]}>
+            <details
+                className={styles["advanced-panel"]}
+                open={advancedOpen}
+                onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}
+            >
                 <summary>
                     <span className={styles["advanced-summary-title"]}>
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
@@ -684,169 +752,59 @@ export function UsenetSettings({ config, setNewConfig }: UsenetSettingsProps) {
                         Advanced Usenet settings
                     </span>
                     <span className={styles["advanced-summary-note"]}>
-                        Connection budgets, cache, routing &amp; pipelining
+                        {advancedState.invalid && <span className={styles["status-invalid"]}>Needs attention</span>}
+                        {!advancedState.invalid && advancedState.dirty && <span className={styles["status-dirty"]}>Unsaved</span>}
+                        {!advancedState.invalid && !advancedState.dirty && "Routing, performance, storage & pipelining"}
                     </span>
                 </summary>
                 <div className={styles["advanced-panel-content"]}>
-            <ConcurrencyAndSchedulingSettings
-                config={config}
-                setNewConfig={setNewConfig}
-                pooledConnections={pooledConnections}
-                providers={providerConfig.Providers} />
-
-            <StreamingAndCacheSettings config={config} setNewConfig={setNewConfig} />
-
-            <div className={`${styles.section} ${styles["advanced-subsection"]}`}>
-                <div className={styles.sectionHeader}>
-                    <div>Provider routing</div>
-                </div>
-                <div className={styles["form-group"]} style={{ marginTop: 12 }}>
-                    <label htmlFor="provider-routing" className={styles["form-label"]}>Strategy</label>
-                    <select
-                        id="provider-routing"
-                        className={styles["form-select"]}
-                        value={cascadeEnabled ? "ordered" : "balanced"}
-                        onChange={(e) => {
-                                const enabling = e.target.value === "ordered";
-                                const needsSeed = enabling && providerConfig.Providers.every(p => !p.Priority);
-                                const providers = needsSeed
-                                    ? providerConfig.Providers.map((p, i) => ({ ...p, Priority: i }))
-                                    : providerConfig.Providers;
-                                setNewConfig({
-                                    ...config,
-                                    "usenet.cascade.enabled": enabling ? "true" : "false",
-                                    "usenet.providers": serializeProviderConfig({ ...providerConfig, Providers: providers }),
-                                });
-                        }}
-                    >
-                        <option value="balanced">Balanced</option>
-                        <option value="ordered">Ordered failover</option>
-                    </select>
-                    <div className={styles["form-hint"]}>
-                        Balanced uses available providers together. Ordered failover follows the card order.
+                    <div className={`${styles.section} ${styles["advanced-subsection"]}`}>
+                        <div className={styles.sectionHeader}>
+                            <div>Provider routing</div>
+                        </div>
+                        <div className={styles["form-group"]}>
+                            <label htmlFor="provider-routing" className={styles["form-label"]}>How primary providers are used</label>
+                            <select
+                                id="provider-routing"
+                                className={styles["form-select"]}
+                                value={cascadeEnabled ? "ordered" : "balanced"}
+                                onChange={(event) => {
+                                    const enabling = event.target.value === "ordered";
+                                    setNewConfig(prev => {
+                                        const currentProviderConfig = parseProviderConfig(prev["usenet.providers"]);
+                                        const needsSeed = enabling && currentProviderConfig.Providers.every(provider => !provider.Priority);
+                                        const providers = needsSeed
+                                            ? currentProviderConfig.Providers.map((provider, index) => ({ ...provider, Priority: index }))
+                                            : currentProviderConfig.Providers;
+                                        return {
+                                            ...prev,
+                                            "usenet.cascade.enabled": enabling ? "true" : "false",
+                                            "usenet.providers": serializeProviderConfig({ ...currentProviderConfig, Providers: providers }),
+                                        };
+                                    });
+                                }}
+                            >
+                                <option value="balanced">Spread load across providers</option>
+                                <option value="ordered">Prefer provider order</option>
+                            </select>
+                            <div className={styles["form-hint"]}>
+                                Prefer provider order uses the cards in the order shown when providers are equally ready; drag cards within a group to reorder them.
+                            </div>
+                        </div>
                     </div>
-                </div>
-            </div>
-
-            <div className={`${styles.section} ${styles["advanced-subsection"]}`}>
-                <div className={styles.sectionHeader}>
-                    <div>Pipelining</div>
-                </div>
-                <div className={styles["form-group"]} style={{ marginTop: 12 }}>
-                    <div className={styles["form-checkbox-wrapper"]}>
-                        <input
-                            type="checkbox"
-                            id="health-pipelining-enabled"
-                            className={`${styles["form-checkbox"]} toggle-switch`}
-                            checked={config["usenet.pipelining.health.enabled"] !== "false"}
-                            onChange={(e) => setNewConfig({
-                                ...config,
-                                "usenet.pipelining.health.enabled": e.target.checked ? "true" : "false",
-                            })}
-                        />
-                        <label htmlFor="health-pipelining-enabled" className={styles["form-checkbox-label"]}>
-                            Enable health-check STAT pipelining
-                        </label>
+                    <div className={`${styles.section} ${styles["advanced-subsection"]}`}>
+                        <div className={styles.sectionHeader}>
+                            <div>Performance &amp; storage</div>
+                        </div>
+                        <div className={styles["form-hint"]}>Optional disk reuse. Automatic settings are recommended.</div>
+                        <CacheSettings config={config} setNewConfig={setNewConfig} />
                     </div>
-                    <div className={styles["form-hint"]}>
-                        Uses pipelined NNTP STAT checks for SAB article health checks. STAT responses are tiny, so this is the safest pipelining mode.
-                    </div>
-                </div>
-                <div className={styles["form-group"]} style={{ marginTop: 12 }}>
-                    <div className={styles["form-checkbox-wrapper"]}>
-                        <input
-                            type="checkbox"
-                            id="health-provider-qualification-enabled"
-                            className={`${styles["form-checkbox"]} toggle-switch`}
-                            checked={config["usenet.pipelining.health.provider-qualification.enabled"] !== "false"}
-                            onChange={(e) => setNewConfig({
-                                ...config,
-                                "usenet.pipelining.health.provider-qualification.enabled": e.target.checked ? "true" : "false",
-                            })}
-                        />
-                        <label htmlFor="health-provider-qualification-enabled" className={styles["form-checkbox-label"]}>
-                            Qualify providers before bulk health checks
-                        </label>
-                    </div>
-                    <div className={styles["form-hint"]}>
-                        Samples 32 articles per eligible provider to prioritize providers that carry the release.
-                        Disable this to skip sampling while still distributing the bulk check across all
-                        health-capable providers.
-                    </div>
-                </div>
-                <div className={styles["form-group"]} style={{ marginTop: 12 }}>
-                    <div className={styles["form-checkbox-wrapper"]}>
-                        <input
-                            type="checkbox"
-                            id="playback-pipelining-enabled"
-                            className={`${styles["form-checkbox"]} toggle-switch`}
-                            checked={config["usenet.pipelining.playback.enabled"] === "true"}
-                            onChange={(e) => setNewConfig({
-                                ...config,
-                                "usenet.pipelining.playback.enabled": e.target.checked ? "true" : "false",
-                            })}
-                        />
-                        <label htmlFor="playback-pipelining-enabled" className={styles["form-checkbox-label"]}>
-                            Enable playback pipelining
-                        </label>
-                    </div>
-                    <div className={styles["form-hint"]}>
-                        Uses pipelining while filling the playback buffer. Keep this off unless the startup
-                        benchmark or real playback tests show a clear win.
-                    </div>
-                </div>
-                <div className={styles["form-group"]} style={{ marginTop: 12 }}>
-                    <label htmlFor="pipelining-depth" className={styles["form-label"]}>
-                        Default pipeline depth
-                    </label>
-                    <input
-                        type="text"
-                        id="pipelining-depth"
-                        className={`${styles["form-input"]} ${!isIntegerInRange(config["usenet.pipelining.depth"] ?? "", 1, MAX_PIPELINING_DEPTH) ? styles.error : ""}`}
-                        placeholder="8"
-                        value={config["usenet.pipelining.depth"] ?? ""}
-                        onChange={(e) => setNewConfig({ ...config, "usenet.pipelining.depth": e.target.value })}
-                    />
-                    <div className={styles["form-hint"]}>
-                        Requests kept in flight per connection (1–64). 8 is a good default. Each
-                        provider can override this in its own settings.
-                    </div>
-                </div>
-                <div className={styles["form-group"]} style={{ marginTop: 12 }}>
-                    <label htmlFor="health-pipelining-depth" className={styles["form-label"]}>
-                        Health-check pipeline depth
-                    </label>
-                    <input
-                        type="text"
-                        id="health-pipelining-depth"
-                        className={`${styles["form-input"]} ${!isIntegerInRange(config["usenet.pipelining.health.depth"] ?? "", 1, MAX_PIPELINING_DEPTH) ? styles.error : ""}`}
-                        placeholder="32"
-                        value={config["usenet.pipelining.health.depth"] ?? ""}
-                        onChange={(e) => setNewConfig({ ...config, "usenet.pipelining.health.depth": e.target.value })}
-                    />
-                    <div className={styles["form-hint"]}>
-                        STAT requests kept in flight per connection for article health checks (1–64). 32 is the default.
-                    </div>
-                </div>
-                <div className={styles["form-group"]} style={{ marginTop: 12 }}>
-                    <label htmlFor="health-pipelining-lanes" className={styles["form-label"]}>
-                        Health-check pipeline lanes
-                    </label>
-                    <input
-                        type="text"
-                        id="health-pipelining-lanes"
-                        className={`${styles["form-input"]} ${!isIntegerInRange(config["usenet.pipelining.health.lanes"] ?? "", 1, 1024) ? styles.error : ""}`}
-                        placeholder="64"
-                        value={config["usenet.pipelining.health.lanes"] ?? ""}
-                        onChange={(e) => setNewConfig({ ...config, "usenet.pipelining.health.lanes": e.target.value })}
-                    />
-                    <div className={styles["form-hint"]}>
-                        Parallel pipelined STAT connections for article health checks (1–1024). 64 is the default;
-                        the backend also caps this to the available provider connections.
-                    </div>
-                </div>
-            </div>
-
+                    <ConcurrencyAndSchedulingSettings
+                        config={config}
+                        setNewConfig={setNewConfig}
+                        providers={providerConfig.Providers} />
+                    <ReadAheadSettings config={config} setNewConfig={setNewConfig} />
+                    <PipeliningSettings config={config} setNewConfig={setNewConfig} />
                 </div>
             </details>
 
@@ -855,8 +813,8 @@ export function UsenetSettings({ config, setNewConfig }: UsenetSettingsProps) {
                 provider={editingIndex !== null ? providerConfig.Providers[editingIndex] : null}
                 onClose={handleCloseModal}
                 onSave={handleSaveProvider}
-                defaultPipeliningDepth={config["usenet.pipelining.depth"] || "8"}
-                defaultHealthPipeliningDepth={config["usenet.pipelining.health.depth"] || "32"}
+                defaultPipeliningDepth={config["usenet.pipelining.depth"] ?? ""}
+                defaultHealthPipeliningDepth={config["usenet.pipelining.health.depth"] ?? ""}
                 playbackConnectionLimit={config["usenet.max-download-connections"] || "15"}
                 playbackPipeliningEnabled={config["usenet.pipelining.playback.enabled"] === "true"}
                 healthPipeliningEnabled={config["usenet.pipelining.health.enabled"] !== "false"}
@@ -873,10 +831,8 @@ type PerformanceSettingsProps = {
 function ConcurrencyAndSchedulingSettings({
     config,
     setNewConfig,
-    pooledConnections,
     providers,
-}: PerformanceSettingsProps & { pooledConnections: number; providers: ConnectionDetails[] }) {
-    const warmValidationCapacity = getWarmValidationCapacity(providers);
+}: PerformanceSettingsProps & { providers: ConnectionDetails[] }) {
     const playbackReservableConnections = getPlaybackReservableConnections(providers);
     const playbackReservedConnections = config["usenet.playback-reserved-connections"] ?? "";
     const requestedPlaybackReservation = playbackReservedConnections.trim() === ""
@@ -887,34 +843,17 @@ function ConcurrencyAndSchedulingSettings({
             ? Math.max(0, requestedPlaybackReservation)
             : 0,
         playbackReservableConnections);
-    const automaticWarmValidationConnections = warmValidationCapacity.total;
-    const warmValidationConcurrency = config["usenet.warm-validation-concurrency"] ?? "";
-    const configuredWarmValidationConnections = Number.parseInt(warmValidationConcurrency, 10);
-    const effectiveWarmValidationConnections = warmValidationConcurrency.trim() === ""
-        ? automaticWarmValidationConnections
-        : Math.min(
-            Number.isFinite(configuredWarmValidationConnections)
-                ? configuredWarmValidationConnections
-                : 0,
-            warmValidationCapacity.total);
+    const readyConnectionPrewarmingEnabled = config["usenet.ready-connections.enabled"] !== "false";
     const primaryReadyConnections = config["usenet.ready-connections.primary"] ?? "5";
     const healthReadyConnections = config["usenet.ready-connections.health"] ?? "10";
-    const readyConnectionImpact = getReadyConnectionImpact(
-        providers,
-        isIntegerInRange(primaryReadyConnections, 0, MAX_INT32)
-            ? Number(primaryReadyConnections)
-            : 0,
-        isIntegerInRange(healthReadyConnections, 0, MAX_INT32)
-            ? Number(healthReadyConnections)
-            : 0);
     return (
         <div className={`${styles.section} ${styles["advanced-subsection"]}`}>
             <div className={styles.sectionHeader}>
-                <div>Concurrency &amp; scheduling</div>
+                <div>Connection budgets &amp; readiness</div>
             </div>
             <div className={styles["form-group"]} style={{ marginTop: 12 }}>
                 <label htmlFor="max-download-connections-input" className={styles["form-label"]}>
-                    Playback concurrency limit
+                    Max playback connections
                 </label>
                 <input
                     type="text"
@@ -923,10 +862,8 @@ function ConcurrencyAndSchedulingSettings({
                     className={`${styles["form-input"]} ${!isValidMaxDownloadConnections(config["usenet.max-download-connections"]) ? styles.error : ""}`}
                     placeholder="15"
                     value={config["usenet.max-download-connections"]}
-                    onChange={e => setNewConfig({ ...config, "usenet.max-download-connections": e.target.value })} />
-                <div className={styles["form-hint"]}>
-                    Maximum simultaneous playback downloads. This limits playback work; it does not reserve provider capacity.
-                </div>
+                    onChange={event => setNewConfig(prev => ({ ...prev, "usenet.max-download-connections": event.target.value }))} />
+                <div className={styles["form-hint"]}>Maximum simultaneous connections used to fetch playback articles, shared by all viewers.</div>
             </div>
             <div className={styles["form-group"]} style={{ marginTop: 12 }}>
                 <label htmlFor="playback-reserved-connections-input" className={styles["form-label"]}>
@@ -939,38 +876,17 @@ function ConcurrencyAndSchedulingSettings({
                     className={`${styles["form-input"]} ${!isOptionalIntegerInRange(playbackReservedConnections, 0, MAX_INT32) ? styles.error : ""}`}
                     placeholder="Automatic (20)"
                     value={playbackReservedConnections}
-                    onChange={e => setNewConfig({
-                        ...config,
-                        "usenet.playback-reserved-connections": e.target.value,
-                    })} />
+                    onChange={event => setNewConfig(prev => ({
+                        ...prev,
+                        "usenet.playback-reserved-connections": normalizeOptionalIntegerInput(event.target.value),
+                    }))} />
                 <div className={styles["form-hint"]}>
-                    Protects provider capacity while playback downloads are active or waiting. Active playback
-                    counts toward this amount; prep and health checks can use the full pool when playback is idle.
-                    Automatic targets up to 20; this provider setup protects up to {effectivePlaybackReservation}{" "}
-                    across playback-capable providers. Existing background requests finish normally when playback starts.
-                </div>
-            </div>
-            <div className={styles["form-group"]} style={{ marginTop: 12 }}>
-                <label htmlFor="max-queue-connections-input" className={styles["form-label"]}>
-                    Prep connection limit
-                </label>
-                <input
-                    type="text"
-                    inputMode="numeric"
-                    id="max-queue-connections-input"
-                    className={`${styles["form-input"]} ${!isValidMaxQueueConnections(config["usenet.max-queue-connections"], pooledConnections) ? styles.error : ""}`}
-                    placeholder="Automatic"
-                    value={config["usenet.max-queue-connections"]}
-                    onChange={e => setNewConfig({ ...config, "usenet.max-queue-connections": e.target.value })} />
-                <div className={styles["form-hint"]}>
-                    Leave blank for Automatic, which uses pooled Primary capacity. The playback reservation
-                    above reduces the capacity prep can use while playback is active or waiting. This also limits preparation work within
-                    an NZB; it does not set the STAT health-check connection budget.
+                    Protects up to {effectivePlaybackReservation} connections while playback is active or waiting; blank uses Automatic.
                 </div>
             </div>
             <div className={styles["form-group"]} style={{ marginTop: 12 }}>
                 <label htmlFor="streaming-priority-input" className={styles["form-label"]}>
-                    Playback priority versus background work (%)
+                    Playback scheduling weight
                 </label>
                 <input
                     type="text"
@@ -979,93 +895,71 @@ function ConcurrencyAndSchedulingSettings({
                     className={`${styles["form-input"]} ${!isValidStreamingPriority(config["usenet.streaming-priority"]) ? styles.error : ""}`}
                     placeholder="80"
                     value={config["usenet.streaming-priority"]}
-                    onChange={e => setNewConfig({ ...config, "usenet.streaming-priority": e.target.value })} />
-                <div className={styles["form-hint"]}>
-                    Weights which waiting work gets the next shared connection when both playback and background
-                    work can be admitted. The playback reservation takes precedence; this is not a bandwidth percentage.
-                </div>
+                    onChange={event => setNewConfig(prev => ({ ...prev, "usenet.streaming-priority": event.target.value }))} />
+                <div className={styles["form-hint"]}>Controls which waiting workload gets the next shared connection; this is not a bandwidth percentage.</div>
             </div>
             <div className={styles["form-group"]} style={{ marginTop: 12 }}>
-                <label htmlFor="warm-validation-concurrency-input" className={styles["form-label"]}>
-                    Warm validation connections
-                </label>
-                <input
-                    type="text"
-                    inputMode="numeric"
-                    id="warm-validation-concurrency-input"
-                    className={`${styles["form-input"]} ${!isOptionalIntegerInRange(warmValidationConcurrency, 1, MAX_INT32) ? styles.error : ""}`}
-                    placeholder={`Automatic (${automaticWarmValidationConnections})`}
-                    value={warmValidationConcurrency}
-                    onChange={e => setNewConfig({
-                        ...config,
-                        "usenet.warm-validation-concurrency": e.target.value,
-                    })} />
+                <div className={styles["form-checkbox-wrapper"]}>
+                    <input
+                        type="checkbox"
+                        id="ready-connections-enabled"
+                        className={`${styles["form-checkbox"]} toggle-switch`}
+                        checked={readyConnectionPrewarmingEnabled}
+                        onChange={event => setNewConfig(prev => ({
+                            ...prev,
+                            "usenet.ready-connections.enabled": event.target.checked ? "true" : "false",
+                        }))} />
+                    <label htmlFor="ready-connections-enabled" className={styles["form-checkbox-label"]}>
+                        Pre-warm connections
+                    </label>
+                </div>
                 <div className={styles["form-hint"]}>
-                    {warmValidationCapacity.total} health-check connections are currently available across {warmValidationCapacity.providers} eligible {warmValidationCapacity.providers === 1 ? "provider" : "providers"}; this setting will use {effectiveWarmValidationConnections}. Leave blank for Automatic ({automaticWarmValidationConnections}). This is one global budget distributed proportionally between providers. It validates already-connected sockets and does not change connection creation, playback, or health-check lane limits.
+                    Keep authenticated connections ready per provider. These count against provider limits.
                 </div>
             </div>
             <div className={styles["form-group"]} style={{ marginTop: 12 }}>
                 <label htmlFor="primary-ready-connections-input" className={styles["form-label"]}>
-                    Ready Primary connections (per provider)
+                    Primary connections per provider
                 </label>
                 <input
                     type="text"
                     inputMode="numeric"
                     id="primary-ready-connections-input"
+                    disabled={!readyConnectionPrewarmingEnabled}
                     className={`${styles["form-input"]} ${!isIntegerInRange(primaryReadyConnections, 0, MAX_INT32) ? styles.error : ""}`}
                     placeholder="5"
                     value={primaryReadyConnections}
-                    onChange={e => setNewConfig({
-                        ...config,
-                        "usenet.ready-connections.primary": e.target.value,
-                    })} />
-                <div className={styles["form-hint"]}>
-                    Keeps this many connections authenticated and recently validated on every Primary
-                    provider. The safe default is 5; each provider&apos;s configured connection limit
-                    remains the ceiling. Set 0 to disable the ready floor for Primary providers.
-                </div>
+                    onChange={event => setNewConfig(prev => ({
+                        ...prev,
+                        "usenet.ready-connections.primary": event.target.value,
+                    }))} />
             </div>
             <div className={styles["form-group"]} style={{ marginTop: 12 }}>
                 <label htmlFor="health-ready-connections-input" className={styles["form-label"]}>
-                    Ready Backup + Health connections (per provider)
+                    Backup + health-check connections per provider
                 </label>
                 <input
                     type="text"
                     inputMode="numeric"
                     id="health-ready-connections-input"
+                    disabled={!readyConnectionPrewarmingEnabled}
                     className={`${styles["form-input"]} ${!isIntegerInRange(healthReadyConnections, 0, MAX_INT32) ? styles.error : ""}`}
                     placeholder="10"
                     value={healthReadyConnections}
-                    onChange={e => setNewConfig({
-                        ...config,
-                        "usenet.ready-connections.health": e.target.value,
-                    })} />
-                <div className={styles["form-hint"]}>
-                    Keeps this many connections authenticated and recently validated on every
-                    Backup + Health provider so health checks can start quickly. The safe default
-                    is 10. Plain Backup providers remain recovery-only and are not kept ready.
-                </div>
-            </div>
-            <div className={styles["ready-connections-warning"]}>
-                These connections stay logged in and count against each provider account&apos;s
-                connection allowance while idle. Higher values use more sockets and memory, and can
-                leave fewer connections for other download clients using the same accounts. The
-                current values target up to {readyConnectionImpact.connections} ready connections
-                across {readyConnectionImpact.providers} eligible {readyConnectionImpact.providers === 1 ? "provider" : "providers"}.
-                Validation refresh remains fixed at 30 seconds.
+                    onChange={event => setNewConfig(prev => ({
+                        ...prev,
+                        "usenet.ready-connections.health": event.target.value,
+                    }))} />
             </div>
         </div>
     );
 }
 
-function StreamingAndCacheSettings({ config, setNewConfig }: PerformanceSettingsProps) {
-    const cacheEnabled = config["usenet.segment-cache.enabled"] === "true";
+function ReadAheadSettings({ config, setNewConfig }: PerformanceSettingsProps) {
     return (
         <div className={`${styles.section} ${styles["advanced-subsection"]}`}>
-            <div className={styles.sectionHeader}>
-                <div>Streaming &amp; cache</div>
-            </div>
-            <div className={styles["form-group"]} style={{ marginTop: 12 }}>
+            <div className={styles.sectionHeader}><div>Playback buffering</div></div>
+            <div className={styles["form-group"]}>
                 <label htmlFor="read-ahead-mib-input" className={styles["form-label"]}>
                     Read-ahead per stream (MiB)
                 </label>
@@ -1074,38 +968,59 @@ function StreamingAndCacheSettings({ config, setNewConfig }: PerformanceSettings
                     inputMode="numeric"
                     id="read-ahead-mib-input"
                     className={`${styles["form-input"]} ${!isValidReadAheadMiB(config["usenet.read-ahead-mb"] ?? "") ? styles.error : ""}`}
-                    placeholder="64"
+                    placeholder="32"
                     value={config["usenet.read-ahead-mb"] ?? ""}
-                    onChange={e => setNewConfig({ ...config, "usenet.read-ahead-mb": e.target.value })} />
+                    onChange={event => setNewConfig(prev => ({ ...prev, "usenet.read-ahead-mb": event.target.value }))} />
                 <div className={styles["form-hint"]}>
-                    Approximate decoded data kept ahead of each active stream. The internal article count
-                    adapts to each NZB, so the memory target stays consistent when article sizes differ.
+                    Approximate decoded data buffered for each open stream; higher values multiply memory use across concurrent streams.
                 </div>
             </div>
-            <div className={styles["form-group"]} style={{ marginTop: 12 }}>
+        </div>
+    );
+}
+
+function CacheSettings({ config, setNewConfig }: PerformanceSettingsProps) {
+    const cacheEnabled = config["usenet.segment-cache.enabled"] === "true";
+    return (
+        <div className={styles["cache-settings"]}>
+            <div className={styles["form-group"]}>
                 <div className={styles["form-checkbox-wrapper"]}>
                     <input
                         type="checkbox"
                         id="segment-cache-enabled-checkbox"
                         className={`${styles["form-checkbox"]} toggle-switch`}
                         checked={cacheEnabled}
-                        onChange={e => setNewConfig({
-                            ...config,
-                            "usenet.segment-cache.enabled": e.target.checked ? "true" : "false",
-                        })} />
+                        onChange={event => setNewConfig(prev => ({
+                            ...prev,
+                            "usenet.segment-cache.enabled": event.target.checked ? "true" : "false",
+                        }))} />
                     <label htmlFor="segment-cache-enabled-checkbox" className={styles["form-checkbox-label"]}>
-                        Enable decoded segment cache
+                        Reuse downloaded segments on disk
                     </label>
                 </div>
                 <div className={styles["form-hint"]}>
-                    Recommended for Nuvio and similar streaming clients when the cache is on fast local SSD/NVMe: seeks, probes, retries, and reopened streams can reuse decoded segments instead of downloading them again. Changes require a restart.
+                    Helps seeks, retries and reopened streams when stored on fast local SSD/NVMe. Changes require a restart.
                 </div>
             </div>
             {cacheEnabled && (
-                <>
-                    <div className={styles["form-group"]} style={{ marginTop: 12 }}>
+                <div className={styles["cache-grid"]}>
+                    <div className={styles["form-group"]}>
+                        <label htmlFor="segment-cache-max-gb-input" className={styles["form-label"]}>
+                            Maximum cached data (GiB)
+                        </label>
+                        <input
+                            type="text"
+                            inputMode="numeric"
+                            id="segment-cache-max-gb-input"
+                            className={`${styles["form-input"]} ${!isValidSegmentCacheSize(config["usenet.segment-cache.max-gb"]) ? styles.error : ""}`}
+                            placeholder="10"
+                            value={config["usenet.segment-cache.max-gb"]}
+                            onChange={event => setNewConfig(prev => ({ ...prev, "usenet.segment-cache.max-gb": event.target.value }))} />
+                        <div className={styles["form-hint"]}>Completed segments are evicted least-recently-used above this soft limit.</div>
+                    </div>
+                    <div className={styles["form-group"]}>
                         <label htmlFor="segment-cache-path-input" className={styles["form-label"]}>
-                            Segment cache path
+                            Storage location
                         </label>
                         <input
                             type="text"
@@ -1113,28 +1028,88 @@ function StreamingAndCacheSettings({ config, setNewConfig }: PerformanceSettings
                             className={`${styles["form-input"]} ${!isValidSegmentCachePath(config["usenet.segment-cache.path"]) ? styles.error : ""}`}
                             placeholder="/config/segment-cache"
                             value={config["usenet.segment-cache.path"]}
-                            onChange={e => setNewConfig({ ...config, "usenet.segment-cache.path": e.target.value })} />
-                        <div className={styles["form-hint"]}>Use a fast local disk with enough free space.</div>
+                            onChange={event => setNewConfig(prev => ({ ...prev, "usenet.segment-cache.path": event.target.value }))} />
+                        <div className={styles["form-hint"]}>Use a dedicated directory on fast local storage.</div>
                     </div>
-                    <div className={styles["form-group"]} style={{ marginTop: 12 }}>
-                        <label htmlFor="segment-cache-max-gb-input" className={styles["form-label"]}>
-                            Maximum cache size (GB)
-                        </label>
-                        <input
-                            type="text"
-                            inputMode="numeric"
-                            id="segment-cache-max-gb-input"
-                            className={`${styles["form-input"]} ${!isPositiveInteger(config["usenet.segment-cache.max-gb"]) ? styles.error : ""}`}
-                            placeholder="10"
-                            value={config["usenet.segment-cache.max-gb"]}
-                            onChange={e => setNewConfig({ ...config, "usenet.segment-cache.max-gb": e.target.value })} />
-                        <div className={styles["form-hint"]}>
-                            Least-recently-used segments are evicted after this limit is reached.
-                        </div>
-                    </div>
-                </>
+                </div>
             )}
         </div>
+    );
+}
+
+function PipeliningSettings({ config, setNewConfig }: PerformanceSettingsProps) {
+    const playbackEnabled = config["usenet.pipelining.playback.enabled"] === "true";
+    const articleChecksEnabled = config["usenet.pipelining.health.enabled"] !== "false";
+    return (
+        <>
+            <div className={`${styles.section} ${styles["advanced-subsection"]}`}>
+                <div className={styles.sectionHeader}><div>Playback pipelining</div></div>
+                <div className={styles["form-group"]}>
+                    <div className={styles["form-checkbox-wrapper"]}>
+                        <input
+                            type="checkbox"
+                            id="playback-pipelining-enabled"
+                            className={`${styles["form-checkbox"]} toggle-switch`}
+                            checked={playbackEnabled}
+                            onChange={event => setNewConfig(prev => ({
+                                ...prev,
+                                "usenet.pipelining.playback.enabled": event.target.checked ? "true" : "false",
+                            }))} />
+                        <label htmlFor="playback-pipelining-enabled" className={styles["form-checkbox-label"]}>
+                            Enable playback pipelining
+                        </label>
+                    </div>
+                    <div className={styles["form-hint"]}>Keep off unless the provider optimizer or playback testing shows a clear startup improvement.</div>
+                </div>
+                <div className={styles["form-group"]} style={{ marginTop: 12 }}>
+                    <label htmlFor="pipelining-depth" className={styles["form-label"]}>Default playback pipeline depth</label>
+                    <input
+                        type="text"
+                        inputMode="numeric"
+                        id="pipelining-depth"
+                        disabled={!playbackEnabled && isIntegerInRange(config["usenet.pipelining.depth"], 1, MAX_PIPELINING_DEPTH)}
+                        className={`${styles["form-input"]} ${!isIntegerInRange(config["usenet.pipelining.depth"] ?? "", 1, MAX_PIPELINING_DEPTH) ? styles.error : ""}`}
+                        placeholder="8"
+                        value={config["usenet.pipelining.depth"] ?? ""}
+                        onChange={event => setNewConfig(prev => ({ ...prev, "usenet.pipelining.depth": event.target.value }))} />
+                    <div className={styles["form-hint"]}>Requests kept in flight per connection (1–64); providers can override this value.</div>
+                </div>
+            </div>
+
+            <div className={`${styles.section} ${styles["advanced-subsection"]}`}>
+                <div className={styles.sectionHeader}><div>Article checks</div></div>
+                <div className={styles["form-group"]}>
+                    <div className={styles["form-checkbox-wrapper"]}>
+                        <input
+                            type="checkbox"
+                            id="health-pipelining-enabled"
+                            className={`${styles["form-checkbox"]} toggle-switch`}
+                            checked={articleChecksEnabled}
+                            onChange={event => setNewConfig(prev => ({
+                                ...prev,
+                                "usenet.pipelining.health.enabled": event.target.checked ? "true" : "false",
+                            }))} />
+                        <label htmlFor="health-pipelining-enabled" className={styles["form-checkbox-label"]}>
+                            STAT pipelining for article checks
+                        </label>
+                    </div>
+                    <div className={styles["form-hint"]}>When article checks run, send multiple existence requests per connection. This may make checks faster.</div>
+                </div>
+                <div className={styles["form-group"]} style={{ marginTop: 12 }}>
+                    <label htmlFor="health-pipelining-depth" className={styles["form-label"]}>Article-check pipeline depth</label>
+                    <input
+                        type="text"
+                        inputMode="numeric"
+                        id="health-pipelining-depth"
+                        disabled={!articleChecksEnabled && isIntegerInRange(config["usenet.pipelining.health.depth"], 1, MAX_PIPELINING_DEPTH)}
+                        className={`${styles["form-input"]} ${!isIntegerInRange(config["usenet.pipelining.health.depth"] ?? "", 1, MAX_PIPELINING_DEPTH) ? styles.error : ""}`}
+                        placeholder="32"
+                        value={config["usenet.pipelining.health.depth"] ?? ""}
+                        onChange={event => setNewConfig(prev => ({ ...prev, "usenet.pipelining.health.depth": event.target.value }))} />
+                    <div className={styles["form-hint"]}>STAT requests kept in flight per connection (1–64); Library health scans use at most 32.</div>
+                </div>
+            </div>
+        </>
     );
 }
 
@@ -1205,7 +1180,7 @@ type ProviderModalProps = {
     show: boolean;
     provider: ConnectionDetails | null;
     onClose: () => void;
-    onSave: (provider: ConnectionDetails) => void;
+    onSave: (provider: ConnectionDetails, options?: ProviderSaveOptions) => void;
     defaultPipeliningDepth: string;
     defaultHealthPipeliningDepth: string;
     playbackConnectionLimit: string;
@@ -1246,6 +1221,12 @@ function ProviderModal({
     const [benchmarkResult, setBenchmarkResult] = useState<BenchmarkResult | null>(null);
     const [benchmarkError, setBenchmarkError] = useState<string | null>(null);
     const [benchmarkMode, setBenchmarkMode] = useState<BenchmarkMode>("speed");
+    const [expertOverridesOpen, setExpertOverridesOpen] = useState(
+        provider?.PipeliningDepth != null || provider?.HealthPipeliningDepth != null,
+    );
+    const [optimizerOpen, setOptimizerOpen] = useState(false);
+    const [enablePlaybackPipeliningOnSave, setEnablePlaybackPipeliningOnSave] = useState(false);
+    const [enableArticleCheckPipeliningOnSave, setEnableArticleCheckPipeliningOnSave] = useState(false);
     const benchmarkAbortRef = useRef<AbortController | null>(null);
     const currentConnectionDetails = { host, port, useSsl, user, pass };
     const savedConnectionDetails = provider === null ? null : {
@@ -1255,6 +1236,14 @@ function ProviderModal({
         user: provider.User,
         pass: provider.Pass,
     };
+    const role = getProviderRole({ Type: type, PrepOnly: prepOnly });
+    const canServePlayback = !prepOnly
+        && (type === ProviderType.Pooled
+            || type === ProviderType.BackupAndStats
+            || type === ProviderType.BackupOnly);
+    const canServeArticleChecks = type === ProviderType.Pooled
+        || type === ProviderType.BackupAndStats
+        || type === ProviderType.HealthChecksOnly;
     const connectionSignature = getProviderConnectionSignature(currentConnectionDetails);
     const connectionTestRequired = requiresProviderConnectionTest(
         savedConnectionDetails,
@@ -1295,6 +1284,10 @@ function ProviderModal({
             setBenchmarkResult(null);
             setBenchmarkError(null);
             setBenchmarkMode("speed");
+            setExpertOverridesOpen(provider?.PipeliningDepth != null || provider?.HealthPipeliningDepth != null);
+            setOptimizerOpen(false);
+            setEnablePlaybackPipeliningOnSave(false);
+            setEnableArticleCheckPipeliningOnSave(false);
         }
     }, [show, provider]);
 
@@ -1446,15 +1439,20 @@ function ProviderModal({
             return;
         }
 
-        if (benchmarkMode === "startup") {
-            if (benchmarkResult.startup?.recommendPlaybackPipelining)
-                setPipeliningDepth(String(benchmarkResult.startup.recommendedDepth));
+        if (benchmarkMode === "startup" && canServePlayback && benchmarkResult.startup?.recommendPlaybackPipelining) {
+            setPipeliningDepth(String(benchmarkResult.startup.recommendedDepth));
+            setExpertOverridesOpen(true);
+            if (!playbackPipeliningEnabled) setEnablePlaybackPipeliningOnSave(true);
             return;
         }
 
-        if (benchmarkMode === "health" && benchmarkResult.healthPipelining?.reliable)
+        if (benchmarkMode === "health" && canServeArticleChecks && benchmarkResult.healthPipelining?.reliable) {
             setHealthPipeliningDepth(String(benchmarkResult.healthPipelining.recommendedDepth));
-    }, [benchmarkResult, benchmarkMode]);
+            setExpertOverridesOpen(true);
+            if (!healthPipeliningEnabled) setEnableArticleCheckPipeliningOnSave(true);
+        }
+    }, [benchmarkResult, benchmarkMode, canServePlayback, canServeArticleChecks,
+        playbackPipeliningEnabled, healthPipeliningEnabled]);
 
     const handleCancelBenchmark = useCallback(() => {
         benchmarkAbortRef.current?.abort();
@@ -1506,12 +1504,19 @@ function ProviderModal({
             ByteLimit: byteLimit,
             BytesUsedOffset: offsetToPersist,
             BytesUsedResetAt: resetAtToPersist,
+        }, {
+            enablePlaybackPipelining: enablePlaybackPipeliningOnSave && canServePlayback,
+            enableArticleCheckPipelining: enableArticleCheckPipeliningOnSave && canServeArticleChecks,
         });
     }, [type, host, port, useSsl, user, pass, maxConnections, pipeliningDepth, healthPipeliningDepth,
         prepOnly, nickname, provider, isEditing, limitValue, limitUnit, initialUsedValue, initialUsedUnit,
-        onSave]);
+        enablePlaybackPipeliningOnSave, enableArticleCheckPipeliningOnSave,
+        canServePlayback, canServeArticleChecks, onSave]);
 
-    const role = getProviderRole({ Type: type, PrepOnly: prepOnly });
+    useEffect(() => {
+        if (!canServePlayback) setEnablePlaybackPipeliningOnSave(false);
+        if (!canServeArticleChecks) setEnableArticleCheckPipeliningOnSave(false);
+    }, [canServePlayback, canServeArticleChecks]);
 
     const handleRoleChange = useCallback((nextRole: ProviderRole) => {
         switch (nextRole) {
@@ -1555,6 +1560,11 @@ function ProviderModal({
             && Number(healthPipeliningDepth) <= MAX_PIPELINING_DEPTH);
     const isByteLimitValid = isOptionalByteValueValid(limitValue, limitUnit);
     const isInitialUsedValid = isEditing || isOptionalByteValueValid(initialUsedValue, initialUsedUnit);
+
+    useEffect(() => {
+        if (!isPipeliningDepthValid || !isHealthPipeliningDepthValid)
+            setExpertOverridesOpen(true);
+    }, [isPipeliningDepthValid, isHealthPipeliningDepthValid]);
 
     const isConnectionFormValid = host.trim() !== ""
         && isPositiveInteger(port) && Number(port) <= 65_535
@@ -1727,58 +1737,73 @@ function ProviderModal({
                                 id="provider-role"
                                 className={styles["form-select"]}
                                 value={role}
+                                disabled={isBenchmarking}
                                 onChange={(e) => handleRoleChange(e.target.value as ProviderRole)}
                             >
                                 <option value="primary">Primary</option>
                                 <option value="prep">Prep only</option>
-                                <option value="backup-health">Backup + health checks</option>
+                                <option value="backup-health">Backup + article checks</option>
                                 <option value="backup">Backup</option>
                                 {role === "health" && (
-                                    <option value="health" disabled>Health checks only (legacy)</option>
+                                    <option value="health" disabled>Article checks only (legacy)</option>
                                 )}
                                 <option value="disabled">Disabled</option>
                             </select>
-                            <div className={styles["form-hint"]}>
-                                {role === "health"
-                                    ? "Health checks only is a legacy role. Choose Backup + health checks to keep this provider active for health checks and missing-article recovery."
-                                    : "Primary providers handle prep, playback, and health checks. Health-check traffic is shared across all eligible providers by measured speed and available capacity."}
-                            </div>
+                            <div className={styles["form-hint"]}>{getProviderRoleHint(role)}</div>
                         </div>
 
-                        <div className={styles["form-group"]}>
-                            <label htmlFor="provider-pipelining-depth" className={styles["form-label"]}>
-                                Playback pipeline depth
-                            </label>
-                            <input
-                                type="text"
-                                id="provider-pipelining-depth"
-                                className={`${styles["form-input"]} ${!isPipeliningDepthValid ? styles.error : ""}`}
-                                placeholder={defaultPipeliningDepth || "8"}
-                                value={pipeliningDepth}
-                                onChange={(e) => setPipeliningDepth(e.target.value)}
-                            />
-                            <div className={styles["form-hint"]}>
-                                Leave blank to use the global playback depth. Global playback pipelining is currently
-                                {playbackPipeliningEnabled ? " enabled" : " disabled"}; this provider setting will not change it.
+                        <details
+                            className={`${styles["advanced-disclosure"]} ${styles["full-width"]}`}
+                            open={expertOverridesOpen}
+                            onToggle={event => setExpertOverridesOpen(event.currentTarget.open)}
+                        >
+                            <summary>
+                                <span>Expert overrides</span>
+                                {(pipeliningDepth.trim() !== "" || healthPipeliningDepth.trim() !== "") && (
+                                    <span className={styles["disclosure-status"]}>Configured</span>
+                                )}
+                            </summary>
+                            <div className={styles["advanced-disclosure-content"]}>
+                                <div className={styles["form-grid"]}>
+                                    <div className={styles["form-group"]}>
+                                        <label htmlFor="provider-pipelining-depth" className={styles["form-label"]}>
+                                            Playback pipeline depth
+                                        </label>
+                                        <input
+                                            type="text"
+                                            inputMode="numeric"
+                                            id="provider-pipelining-depth"
+                                            className={`${styles["form-input"]} ${!isPipeliningDepthValid ? styles.error : ""}`}
+                                            placeholder={defaultPipeliningDepth || "8"}
+                                            value={pipeliningDepth}
+                                            onChange={event => {
+                                                setPipeliningDepth(event.target.value);
+                                                setEnablePlaybackPipeliningOnSave(false);
+                                            }}
+                                        />
+                                        <div className={styles["form-hint"]}>Blank inherits the global playback depth.</div>
+                                    </div>
+                                    <div className={styles["form-group"]}>
+                                        <label htmlFor="provider-health-pipelining-depth" className={styles["form-label"]}>
+                                            Article-check pipeline depth
+                                        </label>
+                                        <input
+                                            type="text"
+                                            inputMode="numeric"
+                                            id="provider-health-pipelining-depth"
+                                            className={`${styles["form-input"]} ${!isHealthPipeliningDepthValid ? styles.error : ""}`}
+                                            placeholder={defaultHealthPipeliningDepth || "32"}
+                                            value={healthPipeliningDepth}
+                                            onChange={event => {
+                                                setHealthPipeliningDepth(event.target.value);
+                                                setEnableArticleCheckPipeliningOnSave(false);
+                                            }}
+                                        />
+                                        <div className={styles["form-hint"]}>Blank inherits the global article-check depth.</div>
+                                    </div>
+                                </div>
                             </div>
-                        </div>
-                        <div className={styles["form-group"]}>
-                            <label htmlFor="provider-health-pipelining-depth" className={styles["form-label"]}>
-                                Health pipeline depth
-                            </label>
-                            <input
-                                type="text"
-                                id="provider-health-pipelining-depth"
-                                className={`${styles["form-input"]} ${!isHealthPipeliningDepthValid ? styles.error : ""}`}
-                                placeholder={defaultHealthPipeliningDepth || "32"}
-                                value={healthPipeliningDepth}
-                                onChange={(e) => setHealthPipeliningDepth(e.target.value)}
-                            />
-                            <div className={styles["form-hint"]}>
-                                Leave blank to use the global health depth. Global health pipelining is currently
-                                {healthPipeliningEnabled ? " enabled" : " disabled"}; this provider setting will not change it.
-                            </div>
-                        </div>
+                        </details>
 
                         <div className={`${styles["form-group"]} ${styles["compact-toggle-group"]}`}>
                             <div className={styles["form-checkbox-wrapper"]}>
@@ -1862,23 +1887,62 @@ function ProviderModal({
 
                     </div>
 
-                    <BenchmarkPanel
-                        canBenchmark={canBenchmark}
-                        isBenchmarking={isBenchmarking}
-                        intensity={intensity}
-                        setIntensity={setIntensity}
-                        mode={benchmarkMode}
-                        setMode={handleBenchmarkModeChange}
-                        progress={benchmarkProgress}
-                        result={benchmarkResult}
-                        error={benchmarkError}
-                        playbackBenchmarkConnections={getPlaybackBenchmarkConnections(maxConnections, playbackConnectionLimit)}
-                        playbackPipeliningEnabled={playbackPipeliningEnabled}
-                        healthPipeliningEnabled={healthPipeliningEnabled}
-                        onRun={handleAutoTune}
-                        onCancel={handleCancelBenchmark}
-                        onApply={handleApplyRecommendation}
-                    />
+                    <details
+                        className={`${styles["advanced-disclosure"]} ${styles["provider-optimizer-disclosure"]}`}
+                        open={optimizerOpen}
+                        onToggle={event => setOptimizerOpen(event.currentTarget.open)}
+                    >
+                        <summary>
+                            <span>Provider optimizer</span>
+                            {(enablePlaybackPipeliningOnSave || enableArticleCheckPipeliningOnSave) && (
+                                <span className={styles["disclosure-status"]}>Change selected</span>
+                            )}
+                        </summary>
+                        <div className={styles["advanced-disclosure-content"]}>
+                            <BenchmarkPanel
+                                canBenchmark={canBenchmark}
+                                canServePlayback={canServePlayback}
+                                canServeArticleChecks={canServeArticleChecks}
+                                isBenchmarking={isBenchmarking}
+                                intensity={intensity}
+                                setIntensity={setIntensity}
+                                mode={benchmarkMode}
+                                setMode={handleBenchmarkModeChange}
+                                progress={benchmarkProgress}
+                                result={benchmarkResult}
+                                error={benchmarkError}
+                                playbackBenchmarkConnections={getPlaybackBenchmarkConnections(maxConnections, playbackConnectionLimit)}
+                                playbackPipeliningEnabled={playbackPipeliningEnabled}
+                                healthPipeliningEnabled={healthPipeliningEnabled}
+                                onRun={handleAutoTune}
+                                onCancel={handleCancelBenchmark}
+                                onApply={handleApplyRecommendation}
+                            />
+                        </div>
+                    </details>
+
+                    {enablePlaybackPipeliningOnSave && (
+                        <div className={styles["pending-change"]}>
+                            <span>
+                                Saving this provider will enable playback pipelining for all playback providers.
+                                {isIntegerInRange(defaultPipeliningDepth, 1, MAX_PIPELINING_DEPTH)
+                                    ? ` Providers without an override use depth ${defaultPipeliningDepth}.`
+                                    : " The global depth needs attention."}
+                            </span>
+                            <button type="button" onClick={() => setEnablePlaybackPipeliningOnSave(false)}>Undo</button>
+                        </div>
+                    )}
+                    {enableArticleCheckPipeliningOnSave && (
+                        <div className={styles["pending-change"]}>
+                            <span>
+                                Saving this provider will enable STAT pipelining for queue article checks and Library health scans.
+                                {isIntegerInRange(defaultHealthPipeliningDepth, 1, MAX_PIPELINING_DEPTH)
+                                    ? ` Providers without an override use depth ${defaultHealthPipeliningDepth}.`
+                                    : " The global depth needs attention."}
+                            </span>
+                            <button type="button" onClick={() => setEnableArticleCheckPipeliningOnSave(false)}>Undo</button>
+                        </div>
+                    )}
 
                     {testError && (
                         <div className={`${styles.alert} ${styles["alert-danger"]}`} style={{ marginTop: '16px' }}>
@@ -1917,6 +1981,8 @@ function ProviderModal({
 
 type BenchmarkPanelProps = {
     canBenchmark: boolean;
+    canServePlayback: boolean;
+    canServeArticleChecks: boolean;
     isBenchmarking: boolean;
     intensity: BenchmarkIntensity;
     setIntensity: (value: BenchmarkIntensity) => void;
@@ -1935,16 +2001,19 @@ type BenchmarkPanelProps = {
 
 function BenchmarkPanel(props: BenchmarkPanelProps) {
     const {
-        canBenchmark, isBenchmarking, intensity, setIntensity,
+        canBenchmark, canServePlayback, canServeArticleChecks, isBenchmarking, intensity, setIntensity,
         mode, setMode, progress, result, error, playbackBenchmarkConnections,
         playbackPipeliningEnabled, healthPipeliningEnabled,
         onRun, onCancel, onApply,
     } = props;
     const startupOnly = mode === "startup";
     const healthOnly = mode === "health";
-    const [applied, setApplied] = useState(false);
-    // A fresh result means the previous "Applied" state no longer holds.
-    useEffect(() => { setApplied(false); }, [result]);
+
+    useEffect(() => {
+        if ((mode === "startup" && !canServePlayback)
+            || (mode === "health" && !canServeArticleChecks))
+            setMode("speed");
+    }, [mode, canServePlayback, canServeArticleChecks, setMode]);
 
     const recommended = result?.recommendedConnections ?? null;
     const livePoints = isBenchmarking ? (progress?.sweep ?? []) : (result?.sweep ?? []);
@@ -1956,22 +2025,34 @@ function BenchmarkPanel(props: BenchmarkPanelProps) {
     const startupRecommended = startup ? getStartupPoint(startup, startup.recommendedDepth) : null;
     const startupFirstGain = startup && startupRecommended ? percentImprovement(startup.nonPipelinedFirstMs, startupRecommended.firstMs) : null;
     const startupReadyGain = startup && startupRecommended ? percentImprovement(startup.nonPipelinedReadyMs, startupRecommended.readyMs) : null;
+    const canUseSelectedTest = mode === "speed"
+        || (mode === "startup" && canServePlayback)
+        || (mode === "health" && canServeArticleChecks);
     const canApply = !!result && (
         (mode === "speed" && result.throughputTested && recommended != null)
-        || (mode === "startup" && startup?.recommendPlaybackPipelining === true)
-        || (mode === "health" && health?.reliable === true)
+        || (mode === "startup" && canServePlayback && startup?.recommendPlaybackPipelining === true)
+        || (mode === "health" && canServeArticleChecks && health?.reliable === true)
     );
-    const testOptions: Array<{ value: BenchmarkMode; label: string; description: string }> = [
+    const testOptions: Array<{ value: BenchmarkMode; label: string; description: string; disabled?: boolean }> = [
         { value: "speed", label: "Connections", description: "Find the fastest stable connection count." },
-        { value: "startup", label: "Playback pipeline", description: "Compare normal startup with pipelined playback." },
-        { value: "health", label: "Health checks", description: "Find a fast, reliable STAT pipeline depth." },
+        { value: "startup", label: "Playback pipeline", description: "Compare normal startup with pipelined playback.", disabled: !canServePlayback },
+        { value: "health", label: "Article checks", description: "Find a fast, reliable STAT pipeline depth.", disabled: !canServeArticleChecks },
     ];
+    const applyLabel = result?.healthOnly
+        ? healthPipeliningEnabled
+            ? `Use depth ${health?.recommendedDepth ?? ""}`
+            : `Use depth ${health?.recommendedDepth ?? ""} and enable STAT pipelining`
+        : result?.startupOnly
+            ? playbackPipeliningEnabled
+                ? `Use depth ${startup?.recommendedDepth ?? ""}`
+                : `Use depth ${startup?.recommendedDepth ?? ""} and enable playback pipelining`
+            : "Use recommended connection count";
 
     return (
         <div className={styles["bench-panel"]}>
             <div className={styles["bench-head"]}>
                 <div className={styles["bench-heading"]}>
-                    <div className={styles["bench-title"]}>Provider optimizer</div>
+                    <div className={styles["bench-title"]}>Focused tests</div>
                     <div className={styles["form-hint"]} style={{ marginTop: 0 }}>
                         Run one focused test at a time, then apply its recommendation to this provider.
                     </div>
@@ -1987,7 +2068,7 @@ function BenchmarkPanel(props: BenchmarkPanelProps) {
                         className={`${styles["benchmark-test-option"]} ${mode === option.value ? styles["benchmark-test-option-selected"] : ""}`}
                         aria-pressed={mode === option.value}
                         onClick={() => setMode(option.value)}
-                        disabled={isBenchmarking}
+                        disabled={isBenchmarking || option.disabled}
                     >
                         <span className={styles["benchmark-test-name"]}>{option.label}</span>
                         <span className={styles["benchmark-test-description"]}>{option.description}</span>
@@ -2008,7 +2089,7 @@ function BenchmarkPanel(props: BenchmarkPanelProps) {
                     </div>
                 </div>
                 <div className={styles["bench-controls"]}>
-                    <Button variant="primary" onClick={onRun} disabled={!canBenchmark || isBenchmarking}>
+                    <Button variant="primary" onClick={onRun} disabled={!canBenchmark || !canUseSelectedTest || isBenchmarking}>
                         {isBenchmarking ? "Testing…" : "Run test"}
                     </Button>
                     {isBenchmarking && <Button variant="secondary" onClick={onCancel}>Cancel</Button>}
@@ -2017,7 +2098,7 @@ function BenchmarkPanel(props: BenchmarkPanelProps) {
 
             <div className={styles["benchmark-test-hint"]}>
                 {startupOnly
-                        ? `Compares normal playback using up to ${playbackBenchmarkConnections} connections with one pipelined playback lane. The global setting is not changed.`
+                        ? `Compares normal playback using up to ${playbackBenchmarkConnections} connections with one pipelined playback lane.`
                     : healthOnly
                         ? "Runs repeated mixed present/missing STAT batches at depths 1, 4, 8, 16, 32 and 64. No article bodies are downloaded."
                         : (intensity === "quick"
@@ -2083,12 +2164,12 @@ function BenchmarkPanel(props: BenchmarkPanelProps) {
                                 </div>
                                 <div className={styles["bench-pipe"]}>
                                     {health.reliable
-                                        ? <>Use provider health depth <strong>{health.recommendedDepth}</strong>. Every repeated batch completed and matched the reference results. The global health toggle remains {healthPipeliningEnabled ? "enabled" : "disabled"}.</>
-                                        : <>Health STAT pipelining was not reliable on this provider. Leave its health-depth override blank and consider disabling it for health checks.</>}
+                                        ? <>Use provider article-check depth <strong>{health.recommendedDepth}</strong>. Every repeated batch completed and matched the reference results.{healthPipeliningEnabled ? "" : " Applying this recommendation will enable STAT pipelining for queue article checks and Library health scans."}</>
+                                        : <>Article-check STAT pipelining was not reliable on this provider. Leave its override blank.</>}
                                 </div>
                             </>
                         ) : (
-                            <div className={styles["bench-note"]}>Couldn’t measure health STAT pipelining. Try again when idle.</div>
+                            <div className={styles["bench-note"]}>Couldn’t measure article-check STAT pipelining. Try again when idle.</div>
                         )
                     ) : result.startupOnly ? (
                         startup ? (
@@ -2142,8 +2223,8 @@ function BenchmarkPanel(props: BenchmarkPanelProps) {
 	                                <StartupChart startup={startup} />
 	                                <div className={styles["bench-pipe"]}>
 	                                    {startup.recommendPlaybackPipelining
-	                                        ? <>Use provider playback depth <strong>{startup.recommendedDepth}</strong>. The global playback toggle remains {playbackPipeliningEnabled ? "enabled" : "disabled"}{playbackPipeliningEnabled ? "." : "; this depth will remain inactive until you enable it in Advanced settings."}</>
-	                                        : <>Playback pipelining did not improve startup enough without delaying the first segment. No provider or global setting will be changed.</>}
+	                                        ? <>Use provider playback depth <strong>{startup.recommendedDepth}</strong>.{playbackPipeliningEnabled ? "" : " Applying this recommendation will enable playback pipelining for all playback providers."}</>
+	                                        : <>Playback pipelining did not improve startup enough without delaying the first segment. No setting will be changed.</>}
 	                                </div>
 	                            </>
                         ) : (
@@ -2193,13 +2274,7 @@ function BenchmarkPanel(props: BenchmarkPanelProps) {
 
                     {canApply && (
                         <div className={styles["bench-actions"]}>
-                            <Button variant={applied ? "secondary" : "primary"} onClick={() => { onApply(); setApplied(true); }}>
-                                {applied ? "Applied ✓ — review & save" : (
-                                    result.healthOnly ? "Apply health depth"
-                                        : result.startupOnly ? "Apply playback depth"
-                                            : "Apply recommendation"
-                                )}
-                            </Button>
+                            <Button variant="primary" onClick={onApply}>{applyLabel}</Button>
                         </div>
                     )}
                 </>
@@ -2326,134 +2401,46 @@ function SweepChart({ points, recommended }: { points: BenchmarkSweepPoint[]; re
     );
 }
 
+export function getInvalidUsenetSettingKeys(config: Record<string, string>): ReadonlySet<string> {
+    const invalid = new Set<string>();
+    const require = (key: string, valid: boolean) => {
+        if (!valid) invalid.add(key);
+    };
+
+    require("usenet.providers", isProviderConfigJsonValid(config["usenet.providers"]));
+    require("usenet.max-download-connections", isValidMaxDownloadConnections(config["usenet.max-download-connections"]));
+    require("usenet.playback-reserved-connections", isOptionalIntegerInRange(
+        config["usenet.playback-reserved-connections"] ?? "", 0, MAX_INT32));
+    require("usenet.ready-connections.primary", isIntegerInRange(
+        config["usenet.ready-connections.primary"] ?? "", 0, MAX_INT32));
+    require("usenet.ready-connections.health", isIntegerInRange(
+        config["usenet.ready-connections.health"] ?? "", 0, MAX_INT32));
+    require("usenet.streaming-priority", isValidStreamingPriority(config["usenet.streaming-priority"]));
+    require("usenet.read-ahead-mb", isValidReadAheadMiB(config["usenet.read-ahead-mb"] ?? ""));
+    require("usenet.pipelining.depth", isIntegerInRange(
+        config["usenet.pipelining.depth"] ?? "", 1, MAX_PIPELINING_DEPTH));
+    require("usenet.pipelining.health.depth", isIntegerInRange(
+        config["usenet.pipelining.health.depth"] ?? "", 1, MAX_PIPELINING_DEPTH));
+
+    if (config["usenet.segment-cache.enabled"] === "true") {
+        require("usenet.segment-cache.path", isValidSegmentCachePath(config["usenet.segment-cache.path"]));
+        require("usenet.segment-cache.max-gb", isValidSegmentCacheSize(config["usenet.segment-cache.max-gb"]));
+    }
+    return invalid;
+}
+
 export function isUsenetSettingsValid(config: Record<string, string>) {
-    const segmentCacheValid = config["usenet.segment-cache.enabled"] !== "true"
-        || (isValidSegmentCachePath(config["usenet.segment-cache.path"])
-            && isPositiveInteger(config["usenet.segment-cache.max-gb"]));
-    return isProviderConfigJsonValid(config["usenet.providers"])
-        && isValidMaxDownloadConnections(config["usenet.max-download-connections"])
-        && isOptionalIntegerInRange(
-            config["usenet.playback-reserved-connections"] ?? "",
-            0,
-            MAX_INT32)
-        && isValidMaxQueueConnections(
-            config["usenet.max-queue-connections"], getTotalPooledConnections(config))
-        && isOptionalIntegerInRange(
-            config["usenet.warm-validation-concurrency"] ?? "", 1, MAX_INT32)
-        && isIntegerInRange(
-            config["usenet.ready-connections.primary"] ?? "", 0, MAX_INT32)
-        && isIntegerInRange(
-            config["usenet.ready-connections.health"] ?? "", 0, MAX_INT32)
-        && isValidStreamingPriority(config["usenet.streaming-priority"])
-        && isValidReadAheadMiB(config["usenet.read-ahead-mb"] ?? "")
-        && segmentCacheValid
-        && isIntegerInRange(config["usenet.pipelining.depth"] ?? "", 1, MAX_PIPELINING_DEPTH)
-        && isIntegerInRange(config["usenet.pipelining.health.depth"] ?? "", 1, MAX_PIPELINING_DEPTH)
-        && isIntegerInRange(config["usenet.pipelining.health.lanes"] ?? "", 1, 1024);
+    return getInvalidUsenetSettingKeys(config).size === 0;
 }
 
-function isValidSegmentCachePath(value: string): boolean {
-    return value.trim().length > 0;
-}
-
-function isValidMaxDownloadConnections(value: string): boolean {
-    return isPositiveInteger(value);
+function isValidSegmentCachePath(value: string | undefined): boolean {
+    return (value?.trim().length ?? 0) > 0;
 }
 
 function getPlaybackBenchmarkConnections(providerMax: string, playbackLimit: string): number {
     const parsedProviderMax = isPositiveInteger(providerMax) ? Number(providerMax) : 10;
     const parsedPlaybackLimit = isPositiveInteger(playbackLimit) ? Number(playbackLimit) : 15;
     return Math.max(1, Math.min(parsedProviderMax, parsedPlaybackLimit));
-}
-
-function isValidMaxQueueConnections(value: string, pooledConnections: number): boolean {
-    return value.trim() === ""
-        || (isPositiveInteger(value) && Number(value) <= pooledConnections);
-}
-
-function getTotalPooledConnections(config: Record<string, string>): number {
-    try {
-        const parsed = JSON.parse(config["usenet.providers"] || "{}");
-        const total = (Array.isArray(parsed.Providers) ? parsed.Providers : [])
-            .filter((provider: any) => provider?.Type === ProviderType.Pooled)
-            .reduce((sum: number, provider: any) =>
-                sum + (Number.isInteger(provider?.MaxConnections) && provider.MaxConnections > 0
-                    ? provider.MaxConnections
-                    : 0), 0);
-        return Math.max(1, total);
-    } catch {
-        return 1;
-    }
-}
-
-function getPlaybackReservableConnections(providers: ConnectionDetails[]): number {
-    const reservable = providers
-        .filter(provider =>
-            !provider.PrepOnly
-            && provider.Type !== ProviderType.Disabled
-            && provider.Type !== ProviderType.HealthChecksOnly)
-        .reduce((sum, provider) => sum + Math.max(0, provider.MaxConnections - 1), 0);
-    return reservable;
-}
-
-function getWarmValidationCapacity(providers: ConnectionDetails[]): { total: number; providers: number } {
-    const eligible = providers.filter(provider =>
-        provider.MaxConnections > 0
-        && (provider.Type === ProviderType.Pooled
-            || provider.Type === ProviderType.BackupAndStats
-            || provider.Type === ProviderType.HealthChecksOnly));
-    const totalHealthWarmTarget = eligible.reduce((sum, provider) =>
-        sum + provider.MaxConnections - Math.floor(provider.MaxConnections / 10), 0);
-    return {
-        total: totalHealthWarmTarget,
-        providers: eligible.length,
-    };
-}
-
-function getReadyConnectionImpact(
-    providers: ConnectionDetails[],
-    primaryTarget: number,
-    healthTarget: number,
-): { connections: number; providers: number } {
-    const eligible = providers.filter(provider =>
-        provider.MaxConnections > 0
-        && (provider.Type === ProviderType.Pooled
-            || provider.Type === ProviderType.BackupAndStats
-            || provider.Type === ProviderType.HealthChecksOnly));
-    const connections = eligible.reduce((sum, provider) => {
-        const target = provider.Type === ProviderType.Pooled
-            ? primaryTarget
-            : healthTarget;
-        return sum + Math.min(target, provider.MaxConnections);
-    }, 0);
-    return { connections, providers: eligible.length };
-}
-
-function isValidStreamingPriority(value: string): boolean {
-    if (value.trim() === "") return false;
-    const num = Number(value);
-    return Number.isInteger(num) && num >= 0 && num <= 100;
-}
-
-function isValidReadAheadMiB(value: string): boolean {
-    return isIntegerInRange(value, 1, MAX_READ_AHEAD_MIB);
-}
-
-function isIntegerInRange(value: string, min: number, max: number) {
-    const num = Number(value);
-    return Number.isInteger(num)
-        && num >= min
-        && num <= max
-        && value.trim() === num.toString();
-}
-
-function isOptionalIntegerInRange(value: string, min: number, max: number) {
-    return value.trim() === "" || isIntegerInRange(value, min, max);
-}
-
-export function isPositiveInteger(value: string) {
-    const num = Number(value);
-    return Number.isInteger(num) && num > 0 && value.trim() === num.toString();
 }
 
 function isUuid(value: string): boolean {

@@ -90,6 +90,31 @@ public class LifetimeYencStreamTests
     }
 
     [Fact]
+    public async Task EmptyReadsKeepTheLiveBodyAndItsCancellationLifetimeOpen()
+    {
+        var releases = 0;
+        var completed = 0;
+        var source = new MemoryStream(Article(dataLines: 2));
+        await using var stream = new LifetimeYencStream(
+            new YencStream(source),
+            new Releaser(() => releases++),
+            onCompleted: () => completed++);
+
+        Assert.Equal(0, await stream.ReadAsync(Memory<byte>.Empty));
+        Assert.Equal(0, source.Position);
+        Assert.Equal(0, completed);
+        Assert.Equal(0, releases);
+
+        using var decoded = new MemoryStream();
+        await stream.CopyToAsync(decoded);
+        Assert.Equal(2 * LineLength, decoded.Length);
+        Assert.Equal(1, completed);
+        Assert.Equal(1, releases);
+        await stream.DisposeAsync();
+        Assert.Equal(1, releases);
+    }
+
+    [Fact]
     public async Task ReportsProviderSuccessOnlyAfterTheBodyReachesEof()
     {
         var completed = 0;

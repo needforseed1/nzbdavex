@@ -294,7 +294,7 @@
 
 .provider-detail-row {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
     gap: 8px;
 }
 
@@ -592,6 +592,84 @@
 
 .advanced-disclosure {
     background: var(--bg-surface);
+}
+
+.cache-settings {
+    margin: 16px 0;
+    padding: 14px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    background: var(--bg-elevated);
+}
+
+.cache-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 14px;
+}
+
+.disclosure-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+    font-size: 10px;
+    font-weight: 650;
+}
+
+.status-dirty,
+.status-invalid {
+    padding: 2px 7px;
+    border: 1px solid var(--border-default);
+    border-radius: 999px;
+}
+
+.status-dirty {
+    color: var(--text-secondary);
+    background: var(--bg-surface-2);
+}
+
+.status-invalid {
+    color: #f59e0b;
+    border-color: rgba(245, 158, 11, 0.35);
+    background: rgba(245, 158, 11, 0.08);
+}
+
+.provider-optimizer-disclosure {
+    margin-top: 16px;
+}
+
+.provider-optimizer-disclosure .bench-panel {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+}
+
+.pending-change {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 12px;
+    padding: 10px 12px;
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    border-radius: 6px;
+    background: rgba(245, 158, 11, 0.07);
+    color: var(--text-secondary);
+    font-size: 11px;
+    line-height: 1.45;
+}
+
+.pending-change button {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 11px;
+    font-weight: 650;
+    cursor: pointer;
 }
 
 .advanced-disclosure > summary,
@@ -892,17 +970,6 @@
     line-height: 1.4;
 }
 
-.ready-connections-warning {
-    margin-top: 12px;
-    padding: 10px 12px;
-    border: 1px solid rgba(245, 158, 11, 0.25);
-    border-radius: var(--radius-sm);
-    background: rgba(245, 158, 11, 0.06);
-    color: var(--text-muted);
-    font-size: 11px;
-    line-height: 1.45;
-}
-
 .usage-hint {
     font-size: 10px;
     color: var(--text-muted);
@@ -959,10 +1026,12 @@
         gap: 14px;
     }
 
-    .provider-detail-row {
+    .provider-detail-row,
+    .cache-grid {
         grid-template-columns: 1fr;
         gap: 10px;
     }
+
 }
 
 /* ── Auto-tune / speed-test panel ──────────────────────────────────── */

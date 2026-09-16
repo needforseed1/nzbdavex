@@ -12,12 +12,12 @@ public static class SettingsRegistry
       "api.import-strategy":"symlinks","api.completed-downloads-dir":"/data/completed-downloads","api.user-agent":"","api.search-user-agent":"",
       "usenet.providers":"","usenet.max-download-connections":"15","usenet.playback-reserved-connections":"",
       "usenet.max-queue-connections":"","usenet.warm-validation-concurrency":"",
-      "usenet.ready-connections.primary":"5","usenet.ready-connections.health":"10","usenet.streaming-priority":"80",
+      "usenet.ready-connections.enabled":"true","usenet.ready-connections.primary":"5",
+      "usenet.ready-connections.health":"10","usenet.streaming-priority":"80",
       "usenet.read-ahead-mb":"32","usenet.segment-cache.enabled":"false","usenet.segment-cache.path":"/config/segment-cache",
       "usenet.segment-cache.max-gb":"10","usenet.pipelining.playback.enabled":"false","usenet.pipelining.health.enabled":"true",
       "usenet.pipelining.health.provider-qualification.enabled":"true",
-      "usenet.pipelining.health.depth":"32","usenet.pipelining.health.lanes":"64",
-      "usenet.pipelining.depth":"8","usenet.cascade.enabled":"false",
+      "usenet.pipelining.health.depth":"32","usenet.pipelining.depth":"8","usenet.cascade.enabled":"false",
       "webdav.user":"admin","webdav.pass":"",
       "webdav.show-hidden-files":"false","webdav.enforce-readonly":"true","webdav.preview-par2-files":"false",
       "rclone.rc-enabled":"false","rclone.host":"","rclone.user":"","rclone.pass":"","rclone.mount-dir":"/mnt/nzbdav",
@@ -47,6 +47,8 @@ public static class SettingsRegistry
         {
             ["api.strm-key"] = "",
             ["api.lazy-rar-parsing"] = "true",
+            // Retired automatic setting retained only for older clients.
+            ["usenet.pipelining.health.lanes"] = "",
             // Accepted for older clients and used as a runtime fallback until
             // the replacement MiB setting has been saved.
             ["usenet.article-buffer-size"] = "40",

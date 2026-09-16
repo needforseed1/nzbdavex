@@ -6,6 +6,7 @@ declare const styles: {
   readonly "explore-icon": string;
   readonly "footer": string;
   readonly "health-icon": string;
+  readonly "health-attention": string;
   readonly "item": string;
   readonly "logout-icon": string;
   readonly "logs-icon": string;

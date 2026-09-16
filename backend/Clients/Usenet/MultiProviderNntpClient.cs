@@ -1985,6 +1985,12 @@ public class MultiProviderNntpClient(
             : fallbackDepth;
     }
 
+    protected override int GetPipelinedStatBatchSize(int defaultDepth, CancellationToken cancellationToken) =>
+        SelectStatEligibleProviders(cancellationToken)
+            .Select(provider => ResolveHealthDepth(provider, defaultDepth))
+            .DefaultIfEmpty(defaultDepth)
+            .Max();
+
     private MultiConnectionNntpClient SelectReplacementPipelinedProvider(
         MultiConnectionNntpClient failedProvider,
         HashSet<MultiConnectionNntpClient> failedProviders,
@@ -2963,7 +2969,7 @@ public class MultiProviderNntpClient(
                             var response = await provider
                                 .StatRecoveryOnceAsync(segmentId, budgetCts.Token)
                                 .ConfigureAwait(false);
-                            if (response.ResponseType == UsenetResponseType.ArticleExists)
+                            if (GetStatArticleExists(response))
                             {
                                 foundSegments.TryAdd(segmentId, 0);
                                 Interlocked.Increment(ref found);

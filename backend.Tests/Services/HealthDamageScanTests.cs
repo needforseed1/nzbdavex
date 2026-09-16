@@ -48,6 +48,33 @@ public class HealthDamageScanTests
     }
 
     [Fact]
+    public async Task ResumedSuccessfulBatchClearsOnlyMissingEvidenceItRechecks()
+    {
+        // An interrupted run saved the prefix through "earlier-missing", while
+        // a later lane had already reported "now-available" missing.
+        var resumed = new HealthDamageScan(["earlier-missing", "now-available"]);
+        await resumed.CheckBatchAsync(["now-available", "still-missing"], (batch, _) =>
+        {
+            if (batch.Contains("still-missing")) throw new UsenetArticleNotFoundException("still-missing");
+            return Task.CompletedTask;
+        }, default);
+
+        Assert.Equal(["earlier-missing", "still-missing"], resumed.MissingArticles);
+        Assert.Equal(2, resumed.CheckedCount);
+    }
+
+    [Fact]
+    public async Task ResumedTimeoutPreservesMissingEvidence()
+    {
+        var resumed = new HealthDamageScan(["missing"]);
+        await Assert.ThrowsAsync<TimeoutException>(() => resumed.CheckBatchAsync(
+            ["missing"], (_, _) => throw new TimeoutException(), default));
+
+        Assert.Equal(["missing"], resumed.MissingArticles);
+        Assert.Equal(0, resumed.CheckedCount);
+    }
+
+    [Fact]
     public async Task TimeoutDoesNotBecomeAMissingArticleOrCompletedBatch()
     {
         var scan = new HealthDamageScan();
@@ -146,8 +173,9 @@ public class HealthDamageScanTests
         cancelled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => scan.CheckBatchAsync(
             ["article"], (_, _) => Task.CompletedTask, cancelled.Token));
-        await Assert.ThrowsAsync<UsenetArticleNotFoundException>(() => scan.CheckBatchAsync(
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => scan.CheckBatchAsync(
             ["article"], (_, _) => throw new UsenetArticleNotFoundException("unknown"), default));
+        Assert.IsType<UsenetArticleNotFoundException>(error.InnerException);
         Assert.Empty(scan.MissingArticles);
     }
 }

@@ -304,6 +304,34 @@ public class HealthStatVerdictTests
                 : StatAnswer.Found;
     }
 
+    [Theory]
+    [InlineData(480)]
+    [InlineData(500)]
+    [InlineData(502)]
+    public async Task TinyBackupSequentialRecoveryErrorResponseRemainsUnverifiable(int responseCode)
+    {
+        var primary = new VerdictStatClient((id, _) =>
+            id == "recovery" ? StatAnswer.Missing : StatAnswer.Found);
+        var backup = new VerdictStatClient(
+            (_, _) => StatAnswer.TransportStall,
+            sequentialResponseCode: responseCode);
+        using var client = CreateClient([
+            Provider(primary, "primary", maxConnections: 8),
+            Provider(backup, "backup", ProviderType.BackupOnly, maxConnections: 1),
+        ]);
+        var segments = Enumerable.Range(0, 300).Select(i => $"s{i}").ToArray();
+        segments[1] = "recovery";
+
+        var error = await Assert.ThrowsAsync<UsenetArticleUnverifiableException>(() =>
+            client.CheckAllSegmentsPipelinedAsync(
+                segments, 16, 8, null, CancellationToken.None, qualifyProviders: false)
+                .WaitAsync(TestTimeout));
+
+        Assert.Contains("backup", error.UnavailableProviders);
+        Assert.Equal(2, backup.Calls);
+        Assert.Equal(1, backup.SequentialCalls);
+    }
+
     [Fact]
     public async Task ZeroCoverageFastFailStopsAfterBackupFreshSocketRetry()
     {
@@ -583,7 +611,8 @@ public class HealthStatVerdictTests
     private sealed class VerdictStatClient(
         Func<string, int, StatAnswer> script,
         TimeSpan? resultDelay = null,
-        Func<string, int, StatAnswer>? sequentialScript = null) : NntpClient
+        Func<string, int, StatAnswer>? sequentialScript = null,
+        int? sequentialResponseCode = null) : NntpClient
     {
         private int _calls;
         private int _sequentialCalls;
@@ -649,8 +678,15 @@ public class HealthStatVerdictTests
         public override async Task<UsenetStatResponse> StatAsync(
             SegmentId segmentId, CancellationToken cancellationToken)
         {
-            var answer = sequentialScript?.Invoke(
-                segmentId, Interlocked.Increment(ref _sequentialCalls))
+            var call = Interlocked.Increment(ref _sequentialCalls);
+            if (sequentialResponseCode is { } code)
+                return new UsenetStatResponse
+                {
+                    ResponseCode = code,
+                    ResponseMessage = $"{code} scripted operational error",
+                    ArticleExists = false,
+                };
+            var answer = sequentialScript?.Invoke(segmentId, call)
                 ?? throw new NotSupportedException();
             switch (answer)
             {

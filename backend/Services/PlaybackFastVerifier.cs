@@ -1,4 +1,5 @@
 using NzbWebDAV.Clients.Usenet;
+using NzbWebDAV.Exceptions;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Models.Nzb;
 using Serilog;
@@ -10,9 +11,13 @@ public class PlaybackFastVerifier
 {
     private static readonly TimeSpan DefaultSegmentTimeout = TimeSpan.FromSeconds(15);
 
-    private readonly UsenetStreamingClient _usenetClient;
+    private readonly INntpClient _usenetClient;
 
-    public PlaybackFastVerifier(UsenetStreamingClient usenetClient)
+    public PlaybackFastVerifier(UsenetStreamingClient usenetClient) : this((INntpClient)usenetClient)
+    {
+    }
+
+    internal PlaybackFastVerifier(INntpClient usenetClient)
     {
         _usenetClient = usenetClient;
     }
@@ -40,20 +45,40 @@ public class PlaybackFastVerifier
         MultiProviderNntpClient.AttributionContext.Value = attribution;
 
         var timeout = segmentTimeout ?? DefaultSegmentTimeout;
-        var tasks = samples.Select(s => CheckSegmentAsync(s, mode, timeout, ct)).ToList();
-        Verdict[] results;
+        using var checks = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var tasks = samples.Select(s => CheckSegmentAsync(s, mode, timeout, checks.Token)).ToList();
+        var pending = tasks.ToList();
+        var timedOut = false;
         try
         {
-            results = await Task.WhenAll(tasks).ConfigureAwait(false);
+            while (pending.Count > 0)
+            {
+                var finished = await Task.WhenAny(pending).ConfigureAwait(false);
+                pending.Remove(finished);
+                var verdict = await finished.ConfigureAwait(false);
+                if (verdict == Verdict.Dead)
+                {
+                    // A confirmed miss decides this candidate. Release its other
+                    // sample checks so the next candidate can use those connections.
+                    await checks.CancelAsync().ConfigureAwait(false);
+                    return new VerifyOutcome(Verdict.Dead, attribution.Host);
+                }
+                timedOut |= verdict == Verdict.Timeout;
+            }
         }
         catch (OperationCanceledException)
         {
             return new VerifyOutcome(Verdict.Timeout, attribution.Host);
         }
+        finally
+        {
+            // CheckSegmentAsync observes cancellation even if an underlying
+            // transport is slow to stop, and owns its eventual cleanup.
+            try { await Task.WhenAll(tasks).ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+        }
 
-        if (results.Any(r => r == Verdict.Dead))
-            return new VerifyOutcome(Verdict.Dead, attribution.Host);
-        if (results.All(r => r == Verdict.Timeout))
+        if (timedOut)
             return new VerifyOutcome(Verdict.Timeout, attribution.Host);
         return new VerifyOutcome(Verdict.Available, attribution.Host);
     }
@@ -82,6 +107,10 @@ public class PlaybackFastVerifier
         {
             Log.Debug("Fast-verify timed out after {Timeout:n0}s on {Segment}", timeout.TotalSeconds, messageId);
             return Verdict.Timeout;
+        }
+        catch (UsenetArticleNotFoundException e) when (e.SegmentId == messageId)
+        {
+            return Verdict.Dead;
         }
         catch (Exception e) when (!e.IsCancellationException())
         {

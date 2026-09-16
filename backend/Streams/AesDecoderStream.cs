@@ -24,7 +24,6 @@ namespace NzbWebDAV.Streams
 
         private const int BlockSize = 16;
         private const int DefaultPlainBufferSize = 4 << 10; // 4096
-        private const int DefaultCipherBufferBlocks = 8; // read up to 8 blocks at once
 
         public AesDecoderStream(Stream input, AesParams aesParams)
         {
@@ -51,7 +50,9 @@ namespace NzbWebDAV.Streams
             if (psize < BlockSize) psize = BlockSize;
             _plainBuffer = new byte[psize];
 
-            _cipherBuffer = new byte[BlockSize * DefaultCipherBufferBlocks];
+            // Match the plaintext capacity so a normal playback read decrypts
+            // 4 KB at a time instead of issuing 32 separate 128-byte reads.
+            _cipherBuffer = new byte[psize];
 
             _plainStart = _plainEnd = 0;
             _mWritten = 0;
@@ -96,19 +97,20 @@ namespace NzbWebDAV.Streams
 
         public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct)
         {
+            ObjectDisposedException.ThrowIf(_isDisposed, this);
             if (buffer == null) throw new ArgumentNullException(nameof(buffer));
-            if (offset < 0 || count < 0 || offset + count > buffer.Length) throw new ArgumentOutOfRangeException();
+            if (offset < 0 || count < 0 || offset > buffer.Length || count > buffer.Length - offset)
+                throw new ArgumentOutOfRangeException();
+            ct.ThrowIfCancellationRequested();
+            if (count == 0 || Position == _mLimit) return 0;
 
             // Perform pending seek (deferred heavy work)
             if (_pendingSeekPosition != null)
             {
                 var pos = _pendingSeekPosition.Value;
-                _pendingSeekPosition = null;
                 await SeekInternalAsync(pos, ct).ConfigureAwait(false);
+                _pendingSeekPosition = null;
             }
-
-            if (count == 0 || _mWritten == _mLimit)
-                return 0;
 
             // Cap to remaining logical decoded bytes
             int toReturnAllowed = (int)Math.Min(count, _mLimit - _mWritten);
@@ -144,8 +146,7 @@ namespace NzbWebDAV.Streams
                     .ConfigureAwait(false);
                 if (firstRead == 0)
                 {
-                    // underlying stream EOF
-                    return totalCopied;
+                    throw new EndOfStreamException("Ciphertext ended before the declared decoded length.");
                 }
 
                 cipherRead = firstRead;
@@ -224,6 +225,7 @@ namespace NzbWebDAV.Streams
 
         public override long Seek(long offset, SeekOrigin origin)
         {
+            ObjectDisposedException.ThrowIf(_isDisposed, this);
             long target;
             switch (origin)
             {
@@ -231,10 +233,10 @@ namespace NzbWebDAV.Streams
                     target = offset;
                     break;
                 case SeekOrigin.Current:
-                    target = _mWritten + offset;
+                    target = checked(Position + offset);
                     break;
                 case SeekOrigin.End:
-                    target = _mLimit + offset;
+                    target = checked(_mLimit + offset);
                     break;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(origin), origin, null);

@@ -170,7 +170,7 @@ export function SabnzbdSettings({ config, setNewConfig }: SabnzbdSettingsProps) 
                     type="switch"
                     id="ensure-article-existence-checkbox"
                     aria-describedby="ensure-article-existence-help"
-                    label={`Perform article health check during downloads`}
+                    label={`Check article availability before completing`}
                     ref={ensureArticleExistanceSetting.masterCheckboxRef}
                     checked={!ensureArticleExistanceSetting.areNoneSelected}
                     onChange={e => ensureArticleExistanceSetting.onMasterCheckboxChange(e.target.checked)} />

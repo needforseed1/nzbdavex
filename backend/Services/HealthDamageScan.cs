@@ -32,13 +32,17 @@ internal sealed class HealthDamageScan(IEnumerable<string>? missing = null, Acti
         try
         {
             await check(batch, ct).ConfigureAwait(false);
+            // A checkpoint can contain misses from lanes beyond its contiguous
+            // resume position. Their new successful checks supersede that evidence.
+            foreach (var id in batch) missingArticles.TryRemove(id, out _);
             ReportChecked(batch);
         }
         catch (UsenetArticleNotFoundException error)
         {
             // Only accept a miss belonging to this batch. Unknown IDs are not evidence
             // that the requested batch was checked.
-            if (!batch.Contains(error.SegmentId, StringComparer.Ordinal)) throw;
+            if (!batch.Contains(error.SegmentId, StringComparer.Ordinal))
+                throw new InvalidDataException("Article availability returned missing evidence for an unexpected article.", error);
             missingArticles.TryAdd(error.SegmentId, 0);
             ReportChecked([error.SegmentId]);
             var remaining = batch.Where(x => x != error.SegmentId).ToArray();

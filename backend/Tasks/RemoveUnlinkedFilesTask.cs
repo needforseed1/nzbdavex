@@ -1,5 +1,4 @@
-﻿using System.Collections.Concurrent;
-using NzbWebDAV.Config;
+﻿using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
 using NzbWebDAV.Utils;
@@ -8,63 +7,222 @@ using Serilog;
 
 namespace NzbWebDAV.Tasks;
 
+public enum RemoveUnlinkedFilesMode
+{
+    ManualDryRun,
+    ManualDeleteReviewed,
+    ScheduledLiveCleanup,
+}
+
 public class RemoveUnlinkedFilesTask(
     ConfigManager configManager,
     WebsocketManager websocketManager,
-    bool isDryRun
+    RemoveUnlinkedFilesMode mode,
+    Guid? reviewedRunId = null
 ) : BaseTask
 {
-    private static ConcurrentQueue<string> _allRemovedPaths = new();
     private readonly object _reportLock = new();
     private Task _reportQueue = Task.CompletedTask;
+    private bool _snapshotClaimed;
+
+    internal Guid? SnapshotId { get; private set; }
+    internal UnlinkedFileCleanup.SnapshotReport? SnapshotReport { get; private set; }
+    internal bool Succeeded { get; private set; }
+    internal string? ErrorMessage { get; private set; }
 
     protected override async Task ExecuteInternal()
     {
-        _allRemovedPaths = new();
         try
         {
-            await RemoveUnlinkedFiles().ConfigureAwait(false);
+            switch (mode)
+            {
+                case RemoveUnlinkedFilesMode.ManualDryRun:
+                    await CreateManualSnapshotAsync().ConfigureAwait(false);
+                    break;
+                case RemoveUnlinkedFilesMode.ManualDeleteReviewed:
+                    await DeleteReviewedSnapshotAsync().ConfigureAwait(false);
+                    break;
+                case RemoveUnlinkedFilesMode.ScheduledLiveCleanup:
+                    await RunScheduledLiveCleanupAsync().ConfigureAwait(false);
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(mode), mode, null);
+            }
         }
         catch (Exception e)
         {
+            ErrorMessage = e.Message;
+            if (_snapshotClaimed && reviewedRunId.HasValue)
+            {
+                try
+                {
+                    await using var dbContext = new DavDatabaseContext();
+                    await UnlinkedFileCleanup.CompleteSnapshotAsync(
+                        dbContext,
+                        reviewedRunId.Value,
+                        UnlinkedCleanupRunStatus.Failed,
+                        DateTimeOffset.UtcNow,
+                        e.Message,
+                        CancellationToken).ConfigureAwait(false);
+                    SnapshotReport = await UnlinkedFileCleanup.GetSnapshotReportAsync(
+                        dbContext, reviewedRunId.Value, CancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception auditException)
+                {
+                    Log.Error(auditException, "Failed to record reviewed cleanup run failure.");
+                }
+            }
+
             await Report($"Failed: {e.Message}").ConfigureAwait(false);
             Log.Error(e, "Failed to remove unlinked files.");
         }
     }
 
-    private async Task RemoveUnlinkedFiles()
+    private async Task CreateManualSnapshotAsync()
     {
-        // get linked file paths
-        await Report("Scanning all linked files...").ConfigureAwait(false);
-        var startTime = DateTime.Now;
-        var linkedIdCount = await WriteLinkedIdsToTable();
-        if (linkedIdCount < 5)
+        var cutoff = DateTime.Now;
+        var scan = await ScanLibraryAsync().ConfigureAwait(false);
+        if (!await ValidateLinkedFileGuardAsync(scan).ConfigureAwait(false)) return;
+
+        await using var dbContext = new DavDatabaseContext();
+        await UnlinkedFileCleanup.StageLinkedIdsAsync(dbContext, scan.UniqueDavItemIds, CancellationToken)
+            .ConfigureAwait(false);
+
+        await Report("Searching for unlinked webdav items...").ConfigureAwait(false);
+        var count = await UnlinkedFileCleanup.CountAsync(dbContext, cutoff, CancellationToken).ConfigureAwait(false);
+        await Report($"Found {count} webdav items to review.").ConfigureAwait(false);
+
+        SnapshotId = Guid.NewGuid();
+        SnapshotReport = await UnlinkedFileCleanup.CreateSnapshotAsync(
+            dbContext,
+            SnapshotId.Value,
+            DateTimeOffset.UtcNow,
+            cutoff,
+            scan.RawLinkCount,
+            scan.UniqueDavItemIds.Count,
+            CancellationToken).ConfigureAwait(false);
+        Succeeded = true;
+        await Report($"Done. Captured {SnapshotReport.CandidateCount} reviewed candidates in dry-run {SnapshotId}.")
+            .ConfigureAwait(false);
+    }
+
+    private async Task DeleteReviewedSnapshotAsync()
+    {
+        if (!reviewedRunId.HasValue)
         {
-            await Report($"Aborted: " +
-                         $"There are less than five unique linked files found in your library. " +
-                         $"Cancelling operation to prevent accidental bulk deletion.").ConfigureAwait(false);
+            ErrorMessage = "A reviewed dry-run ID is required.";
+            await Report($"Aborted: {ErrorMessage}").ConfigureAwait(false);
             return;
         }
 
-        await Report("Searching for unlinked webdav items...").ConfigureAwait(false);
-        var unlinkedItems = await CountUnlinkedItems(startTime);
-        await Report($"Found {unlinkedItems} webdav items to remove.").ConfigureAwait(false);
+        SnapshotId = reviewedRunId;
+        await using var dbContext = new DavDatabaseContext();
+        var claim = await UnlinkedFileCleanup.ClaimSnapshotAsync(
+            dbContext, reviewedRunId.Value, DateTimeOffset.UtcNow, CancellationToken).ConfigureAwait(false);
+        if (!claim.Claimed)
+        {
+            if (claim.Exists)
+            {
+                SnapshotReport = await UnlinkedFileCleanup.GetSnapshotReportAsync(
+                    dbContext, reviewedRunId.Value, CancellationToken).ConfigureAwait(false);
+            }
+            ErrorMessage = claim.Exists
+                ? $"Dry-run {reviewedRunId} cannot be used because its state is {claim.Status}."
+                : $"Dry-run {reviewedRunId} does not exist.";
+            await Report($"Aborted: {ErrorMessage}").ConfigureAwait(false);
+            return;
+        }
+        _snapshotClaimed = true;
 
-        if (isDryRun)
+        SnapshotReport = await UnlinkedFileCleanup.GetSnapshotReportAsync(
+            dbContext, reviewedRunId.Value, CancellationToken).ConfigureAwait(false);
+        await Report($"Revalidating {SnapshotReport!.CandidateCount} reviewed candidates against a fresh library scan...")
+            .ConfigureAwait(false);
+
+        var scan = await ScanLibraryAsync().ConfigureAwait(false);
+        if (!await ValidateLinkedFileGuardAsync(scan).ConfigureAwait(false))
         {
-            await DryRunIdentifyUnlinkedFiles(startTime);
-            await Report($"Done. Identified {_allRemovedPaths.Count} unlinked files.").ConfigureAwait(false);
+            await UnlinkedFileCleanup.CompleteSnapshotAsync(
+                dbContext,
+                reviewedRunId.Value,
+                UnlinkedCleanupRunStatus.Aborted,
+                DateTimeOffset.UtcNow,
+                ErrorMessage,
+                CancellationToken).ConfigureAwait(false);
+            SnapshotReport = await UnlinkedFileCleanup.GetSnapshotReportAsync(
+                dbContext, reviewedRunId.Value, CancellationToken).ConfigureAwait(false);
+            return;
         }
-        else
+
+        await UnlinkedFileCleanup.StageLinkedIdsAsync(dbContext, scan.UniqueDavItemIds, CancellationToken)
+            .ConfigureAwait(false);
+        var linkedIds = scan.UniqueDavItemIds.ToHashSet();
+        var processedAt = DateTimeOffset.UtcNow;
+        var deleted = await UnlinkedFileCleanup.DeleteSnapshotCandidatesAsync(
+            dbContext, reviewedRunId.Value, linkedIds, processedAt, CancellationToken).ConfigureAwait(false);
+
+        if (deleted.Count > 0)
         {
-            await RemoveUnlinkedItems(startTime, unlinkedItems);
-            await RemoveEmptyDirectories(startTime);
-            await Report($"Done. Removed {_allRemovedPaths.Count} unlinked files.").ConfigureAwait(false);
+            _ = DavDatabaseContext.RcloneVfsForget(deleted.Select(x => new DavItem
+            {
+                Id = x.Id,
+                Type = (DavItem.ItemType)x.Type,
+                Path = x.Path
+            }).ToList());
         }
+
+        await RemoveEmptyDirectoriesAsync(DateTime.Now).ConfigureAwait(false);
+        await UnlinkedFileCleanup.CompleteSnapshotAsync(
+            dbContext,
+            reviewedRunId.Value,
+            UnlinkedCleanupRunStatus.Consumed,
+            DateTimeOffset.UtcNow,
+            "Reviewed candidates processed with current-state safety checks.",
+            CancellationToken).ConfigureAwait(false);
+        SnapshotReport = await UnlinkedFileCleanup.GetSnapshotReportAsync(
+            dbContext, reviewedRunId.Value, CancellationToken).ConfigureAwait(false);
+        Succeeded = true;
+        await Report($"Done. Deleted {SnapshotReport!.DeletedCount} reviewed files; " +
+                     $"skipped {SnapshotReport.SkippedCount} because their state changed.").ConfigureAwait(false);
     }
 
-    private async Task<int> WriteLinkedIdsToTable()
+    private async Task RunScheduledLiveCleanupAsync()
     {
+        var cutoff = DateTime.Now;
+        var scan = await ScanLibraryAsync().ConfigureAwait(false);
+        if (!await ValidateLinkedFileGuardAsync(scan).ConfigureAwait(false)) return;
+
+        await using var dbContext = new DavDatabaseContext();
+        await UnlinkedFileCleanup.StageLinkedIdsAsync(dbContext, scan.UniqueDavItemIds, CancellationToken)
+            .ConfigureAwait(false);
+        await Report("Searching for unlinked webdav items...").ConfigureAwait(false);
+        var totalCount = await UnlinkedFileCleanup.CountAsync(dbContext, cutoff, CancellationToken).ConfigureAwait(false);
+        await Report($"Found {totalCount} webdav items to remove.").ConfigureAwait(false);
+
+        var removed = 0;
+        while (true)
+        {
+            var items = await UnlinkedFileCleanup.RemoveFilesAsync(dbContext, cutoff, CancellationToken)
+                .ConfigureAwait(false);
+            if (items.Count == 0) break;
+            _ = DavDatabaseContext.RcloneVfsForget(items.Select(x => new DavItem
+            {
+                Id = x.Id,
+                Type = (DavItem.ItemType)x.Type,
+                Path = x.Path
+            }).ToList());
+            removed += items.Count;
+            await Report($"Removing unlinked items...\nRemoved {removed}/{totalCount}...").ConfigureAwait(false);
+        }
+
+        await RemoveEmptyDirectoriesAsync(cutoff).ConfigureAwait(false);
+        Succeeded = true;
+        await Report($"Done. Removed {removed} unlinked files during scheduled cleanup.").ConfigureAwait(false);
+    }
+
+    private async Task<LibraryLinkScanner.ScanResult> ScanLibraryAsync()
+    {
+        await Report("Scanning all linked files...").ConfigureAwait(false);
         using var debounce = DebounceUtil.CreateCancellableDebounce(TimeSpan.FromMilliseconds(500));
         var scan = await LibraryLinkScanner.ScanAsync(
             configManager,
@@ -76,94 +234,46 @@ public class RemoveUnlinkedFilesTask(
 
         await Report($"Scanning all linked files...\nFound {scan.RawLinkCount} links " +
                      $"to {scan.UniqueDavItemIds.Count} unique files.").ConfigureAwait(false);
-
-        await using var dbContext = new DavDatabaseContext();
-
-        await UnlinkedFileCleanup.StageLinkedIdsAsync(dbContext, scan.UniqueDavItemIds, CancellationToken)
-            .ConfigureAwait(false);
-
-        return scan.UniqueDavItemIds.Count;
+        return scan;
     }
 
-    private async Task<int> CountUnlinkedItems(DateTime createdBefore)
+    private async Task<bool> ValidateLinkedFileGuardAsync(LibraryLinkScanner.ScanResult scan)
     {
-        await using var dbContext = new DavDatabaseContext();
-        return await UnlinkedFileCleanup.CountAsync(dbContext, createdBefore, CancellationToken)
-            .ConfigureAwait(false);
+        if (scan.UniqueDavItemIds.Count >= 5) return true;
+        ErrorMessage = "There are fewer than five unique linked files in the library. " +
+                       "The operation was cancelled to prevent accidental bulk deletion.";
+        await Report($"Aborted: {ErrorMessage}").ConfigureAwait(false);
+        return false;
     }
 
-    private async Task RemoveUnlinkedItems(DateTime createdBefore, int totalCount)
+    private async Task RemoveEmptyDirectoriesAsync(DateTime createdBefore)
     {
-        await Report("Removing unlinked items...").ConfigureAwait(false);
-        _allRemovedPaths.Clear();
+        await Report("Removing empty directories...").ConfigureAwait(false);
         await using var dbContext = new DavDatabaseContext();
         var removed = 0;
-
         while (true)
         {
-            var itemsToDelete = await UnlinkedFileCleanup.RemoveFilesAsync(dbContext, createdBefore, CancellationToken)
-                .ConfigureAwait(false);
-            if (itemsToDelete.Count == 0) break;
-
-            // Trigger rclone vfs/forget for deleted items
-            _ = DavDatabaseContext.RcloneVfsForget(itemsToDelete.Select(x => new DavItem
-            {
-                Id = x.Id,
-                Type = (DavItem.ItemType)x.Type,
-                Path = x.Path
-            }).ToList());
-
-            // Track removed paths
-            foreach (var item in itemsToDelete) _allRemovedPaths.Enqueue(item.Path);
-            removed += itemsToDelete.Count;
-
-            await Report($"Removing unlinked items...\nRemoved {removed}/{totalCount}...").ConfigureAwait(false);
-        }
-
-        await Report($"Removing unlinked items...\nRemoved {removed}/{totalCount}...").ConfigureAwait(false);
-    }
-
-    private async Task RemoveEmptyDirectories(DateTime createdBefore)
-    {
-        await Report($"Removing empty directories...").ConfigureAwait(false);
-        await using var dbContext = new DavDatabaseContext();
-        var removed = 0;
-
-        while (true)
-        {
-            var emptyDirs = await UnlinkedFileCleanup.RemoveEmptyDirectoriesAsync(dbContext, createdBefore, CancellationToken)
-                .ConfigureAwait(false);
+            var emptyDirs = await UnlinkedFileCleanup.RemoveEmptyDirectoriesAsync(
+                dbContext, createdBefore, CancellationToken).ConfigureAwait(false);
             if (emptyDirs.Count == 0) break;
-
-            // Trigger rclone vfs/forget for deleted directories
             _ = DavDatabaseContext.RcloneVfsForget(emptyDirs.Select(x => new DavItem
             {
                 Id = x.Id,
                 Type = (DavItem.ItemType)x.Type,
                 Path = x.Path
             }).ToList());
-
             removed += emptyDirs.Count;
             await Report($"Removing empty directories...\nRemoved {removed}...").ConfigureAwait(false);
         }
     }
 
-    private async Task DryRunIdentifyUnlinkedFiles(DateTime createdBefore)
-    {
-        await using var dbContext = new DavDatabaseContext();
-        var unlinkedFiles = await UnlinkedFileCleanup.FindAsync(dbContext, createdBefore, CancellationToken)
-            .ConfigureAwait(false);
-
-        _allRemovedPaths = new ConcurrentQueue<string>(unlinkedFiles.Select(x => x.Path));
-    }
-
     private Task Report(string message)
     {
-        var dryRun = isDryRun ? "Dry Run - " : string.Empty;
+        var prefix = mode == RemoveUnlinkedFilesMode.ManualDryRun ? "Dry Run - " : string.Empty;
         lock (_reportLock)
         {
             var previous = _reportQueue;
-            _reportQueue = SendAfter(previous, $"{dryRun}{message}");
+            _reportQueue = SendAfter(previous, $"{prefix}{message}");
             return _reportQueue;
         }
     }
@@ -180,13 +290,5 @@ public class RemoveUnlinkedFilesTask(
         }
 
         await websocketManager.SendMessage(WebsocketTopic.CleanupTaskProgress, message).ConfigureAwait(false);
-    }
-
-    public static string GetAuditReport()
-    {
-        var paths = _allRemovedPaths.ToArray();
-        return paths.Length > 0
-            ? string.Join("\n", paths)
-            : "This list is Empty.\nYou must first run the task.";
     }
 }

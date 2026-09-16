@@ -27,24 +27,19 @@ public class DownloadingNntpClientTests
     }
 
     [Fact]
-    public async Task LowerQueueCapacityStillLimitsDownloads()
+    public async Task RetiredQueueLimitCannotReduceAutomaticPoolCapacity()
     {
         var inner = new DeferredReleaseClient();
         var config = BuildConfig(maxQueueConnections: 1);
         using var client = new DownloadingNntpClient(inner, config);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
 
-        var first = await client.DecodedArticleAsync("segment-1", timeout.Token);
-        var secondTask = client.DecodedArticleAsync("segment-2", timeout.Token);
-        await Task.Delay(25, timeout.Token);
-        Assert.Equal(1, inner.Started);
-
-        inner.ReleaseNext();
-        var second = await secondTask;
+        var responses = await Task.WhenAll(
+            client.DecodedArticleAsync("segment-1", timeout.Token),
+            client.DecodedArticleAsync("segment-2", timeout.Token));
         Assert.Equal(2, inner.Started);
         inner.ReleaseAll();
-        await first.Stream.DisposeAsync();
-        await second.Stream.DisposeAsync();
+        foreach (var response in responses) await response.Stream.DisposeAsync();
     }
 
     [Fact]

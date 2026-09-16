@@ -60,7 +60,10 @@ public class RemoveOrphanedFilesSchedulerService : BackgroundService
                 await Task.Delay(delay, delayLinked.Token).ConfigureAwait(false);
 
                 Log.Information("RemoveOrphanedFilesScheduler: running scheduled Remove Orphaned Files task");
-                var task = new RemoveUnlinkedFilesTask(_configManager, _websocketManager, isDryRun: false);
+                // Scheduled cleanup intentionally remains a live destructive scan. It never
+                // resolves or consumes a user-reviewed manual snapshot.
+                var task = new RemoveUnlinkedFilesTask(
+                    _configManager, _websocketManager, RemoveUnlinkedFilesMode.ScheduledLiveCleanup);
                 await task.Execute().ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (SigtermUtil.IsSigtermTriggered())

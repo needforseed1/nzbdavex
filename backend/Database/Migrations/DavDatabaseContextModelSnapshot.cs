@@ -221,6 +221,40 @@ namespace NzbWebDAV.Database.Migrations
                     b.ToTable("HealthRecoveries");
                 });
 
+            modelBuilder.Entity("NzbWebDAV.Database.Models.UnlinkedCleanupRun", b =>
+                {
+                    b.Property<Guid>("Id").HasColumnType("TEXT");
+                    b.Property<long>("CreatedAt").HasColumnType("INTEGER");
+                    b.Property<long?>("ConsumedAt").HasColumnType("INTEGER");
+                    b.Property<long?>("CompletedAt").HasColumnType("INTEGER");
+                    b.Property<string>("Status").IsRequired().HasColumnType("TEXT");
+                    b.Property<int>("RawLinkCount").HasColumnType("INTEGER");
+                    b.Property<int>("UniqueLinkedFileCount").HasColumnType("INTEGER");
+                    b.Property<int>("CandidateCount").HasColumnType("INTEGER");
+                    b.Property<int>("DeletedCount").HasColumnType("INTEGER");
+                    b.Property<int>("SkippedCount").HasColumnType("INTEGER");
+                    b.Property<string>("Message").HasColumnType("TEXT");
+                    b.HasKey("Id");
+                    b.HasIndex("CreatedAt");
+                    b.ToTable("UnlinkedCleanupRuns", (string)null);
+                });
+
+            modelBuilder.Entity("NzbWebDAV.Database.Models.UnlinkedCleanupCandidate", b =>
+                {
+                    b.Property<Guid>("RunId").HasColumnType("TEXT");
+                    b.Property<Guid>("DavItemId").HasColumnType("TEXT");
+                    b.Property<string>("Path").IsRequired().HasColumnType("TEXT");
+                    b.Property<int>("CapturedType").HasColumnType("INTEGER");
+                    b.Property<int>("CapturedSubType").HasColumnType("INTEGER");
+                    b.Property<DateTime>("CapturedCreatedAt").HasColumnType("TEXT");
+                    b.Property<string>("Outcome").IsRequired().HasColumnType("TEXT");
+                    b.Property<string>("Reason").HasColumnType("TEXT");
+                    b.Property<long?>("ProcessedAt").HasColumnType("INTEGER");
+                    b.HasKey("RunId", "DavItemId");
+                    b.HasIndex("RunId", "Outcome");
+                    b.ToTable("UnlinkedCleanupCandidates", (string)null);
+                });
+
             modelBuilder.Entity("NzbWebDAV.Database.Models.HealthCheckJob", b =>
                 {
                     b.Property<Guid>("DavItemId").HasColumnType("TEXT");
@@ -646,6 +680,15 @@ namespace NzbWebDAV.Database.Migrations
                         .IsRequired();
 
                     b.Navigation("QueueItem");
+                });
+
+            modelBuilder.Entity("NzbWebDAV.Database.Models.UnlinkedCleanupCandidate", b =>
+                {
+                    b.HasOne("NzbWebDAV.Database.Models.UnlinkedCleanupRun", null)
+                        .WithMany()
+                        .HasForeignKey("RunId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 #pragma warning restore 612, 618
         }

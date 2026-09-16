@@ -102,6 +102,26 @@ public class GetAndHeadHandlerPatch : IRequestHandler
                 response.Headers.ContentLanguage = contentLanguage;
         }
 
+        // Conditional requests and HEAD only need stored metadata. Opening a
+        // multipart stream can resolve RAR volumes (including every encrypted
+        // volume), even though neither response will consume its content.
+        if (entry is BaseStoreItem file)
+        {
+            if (etag != null && request.Headers.IfNoneMatch == etag)
+            {
+                response.SetStatus(DavStatusCode.NotModified);
+                return true;
+            }
+
+            if (isHeadRequest)
+            {
+                response.Headers.AcceptRanges = "bytes";
+                response.ContentLength = file.FileSize;
+                response.SetStatus(DavStatusCode.Ok);
+                return true;
+            }
+        }
+
         var range = HttpByteRange.Parse(request, etag, response.Headers.LastModified.ToString());
         var playbackPath = request.GetUri().AbsolutePath;
         var playbackIdFile = entry as NzbWebDAV.WebDav.DatabaseStoreIdFile;

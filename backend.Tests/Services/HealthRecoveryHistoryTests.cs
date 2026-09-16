@@ -73,6 +73,26 @@ public class HealthRecoveryHistoryTests
         Assert.Equal([1, 2], handler.Pages);
     }
 
+    [Theory]
+    [InlineData(19500, 1, 500)]
+    [InlineData(19001, 1, 999)]
+    [InlineData(18500, 2, 1500)]
+    public async Task MonitoringStopsAtSubmissionBaselineWithoutReadingOlderHistory(
+        int baseline, int expectedPages, int expectedRecords)
+    {
+        using var handler = new HistoryHandler((page, _) =>
+            Page(20000, Enumerable.Range(20001 - page * 1000, 1000).Reverse(), 112));
+        using var http = new HttpClient(handler);
+        var client = new HealthRecoveryArrClient("http://arr.test", "test", "Sonarr", http);
+
+        var history = await client.HistoryAsync(Episodes, null, default, afterId: baseline);
+
+        Assert.Equal(expectedPages, handler.Pages.Count);
+        Assert.Equal(expectedRecords, history.Length);
+        Assert.All(history, record => Assert.True(record.GetProperty("id").GetInt32() > baseline));
+        Assert.Contains(history, record => record.GetProperty("id").GetInt32() == baseline + 1);
+    }
+
     private static string Page(int total, IEnumerable<int> ids, int episodeId) =>
         JsonSerializer.Serialize(new { totalRecords = total, records = ids.Select(id => new { id, episodeId, eventType = "downloadFolderImported" }) });
 

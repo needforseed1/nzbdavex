@@ -22,6 +22,13 @@ declare const styles: {
   readonly "advanced-panel-content": string;
   readonly "advanced-disclosure": string;
   readonly "advanced-disclosure-content": string;
+  readonly "cache-settings": string;
+  readonly "cache-grid": string;
+  readonly "disclosure-status": string;
+  readonly "status-dirty": string;
+  readonly "status-invalid": string;
+  readonly "provider-optimizer-disclosure": string;
+  readonly "pending-change": string;
   readonly "benchmark-options": string;
   readonly "benchmark-options-content": string;
   readonly "delete": string;
@@ -95,7 +102,6 @@ declare const styles: {
   readonly "usage-bar-danger": string;
   readonly "usage-bar-neutral": string;
   readonly "usage-warning": string;
-  readonly "ready-connections-warning": string;
   readonly "usage-hint": string;
   readonly "bench-panel": string;
   readonly "bench-head": string;

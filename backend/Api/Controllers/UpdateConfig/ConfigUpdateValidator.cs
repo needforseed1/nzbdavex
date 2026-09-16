@@ -14,6 +14,7 @@ internal static class ConfigUpdateValidator
         "usenet.max-queue-connections",
         "usenet.playback-reserved-connections",
         "usenet.warm-validation-concurrency",
+        "usenet.pipelining.health.lanes",
     ];
 
     public static void Validate(IReadOnlyList<ConfigItem> items)
@@ -63,7 +64,7 @@ internal static class ConfigUpdateValidator
         var isInteger = OptionalIntegerSettings.Contains(key) || long.TryParse(defaultValue, out _);
         if (isInteger)
         {
-            if (value.Length == 0 && OptionalIntegerSettings.Contains(key)) return;
+            if (string.IsNullOrWhiteSpace(value) && OptionalIntegerSettings.Contains(key)) return;
             if (!long.TryParse(value, out var number)) Invalid($"{key} must be an integer.");
             if (SettingsRegistry.Ranges.TryGetValue(key, out var range)
                 && (number < range.Min || number > range.Max))

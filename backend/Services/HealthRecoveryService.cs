@@ -317,7 +317,7 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
         // Arr owns failed-download retries. Its next grab has a different ID (and a
         // season retry can produce several episode downloads), so always read the
         // whole saved target instead of querying only the first download.
-        var history = (await arr.HistoryAsync(target, null, ct))
+        var history = (await arr.HistoryAsync(target, null, ct, afterId: job.HistoryBaseline))
             .Where(h => Number(h, "id") > job.HistoryBaseline && BelongsTo(h, arr.Kind, target)).ToArray();
         if (job.DownloadId is null)
         {

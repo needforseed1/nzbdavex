@@ -31,7 +31,7 @@ export function Appearance() {
                 aria-pressed={selected === theme.id} onClick={() => select(theme.id)}
                 style={{ "--preview-base": theme.base, "--preview-surface": theme.surface, "--preview-accent": theme.accent } as CSSProperties}>
                 <span className="theme-preview" aria-hidden="true">
-                    <span className="theme-preview-sidebar"><img src="/logo.svg" alt="" /><i /><i /><i /></span>
+                    <span className="theme-preview-sidebar"><img src="/logo.png?v=8" alt="" /><i /><i /><i /></span>
                     <span className="theme-preview-content"><span className="theme-preview-heading" /><span className="theme-preview-tiles"><i /><i /><i /></span><span className="theme-preview-chart"><i /><i /><i /><i /><i /><i /><i /><i /></span></span>
                 </span>
                 <span className="theme-card-title">{theme.name}<span className="theme-check" aria-hidden="true">{selected === theme.id ? "✓" : ""}</span></span>

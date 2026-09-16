@@ -53,6 +53,66 @@ public class BulkStatTransportTests
         await server;
     }
 
+    [Theory]
+    [InlineData(400)]
+    [InlineData(480)]
+    [InlineData(500)]
+    [InlineData(502)]
+    public async Task BulkStatRejectsOperationalErrorsInsteadOfReportingMissing(int responseCode)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var server = RunServerAsync(listener, ["a"], [$"{responseCode} unavailable"], timeout.Token);
+
+        using var client = new BaseNntpClient();
+        await client.ConnectAsync("127.0.0.1", port, false, timeout.Token);
+        await client.AuthenticateAsync("user", "pass", timeout.Token);
+
+        var error = await Assert.ThrowsAsync<UsenetProtocolException>(async () =>
+            await CollectAsync(client.StatsPipelinedAsync(["a"], 1, timeout.Token)));
+
+        Assert.Contains(responseCode.ToString(), error.Message);
+        await server;
+    }
+
+    [Fact]
+    public async Task BulkStatPreservesValidPrefixAndPoisonsConnectionAfterProtocolError()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var server = RunServerAsync(listener, ["a", "b", "c", "d"], [
+            "223 0 <a>",
+            "430 no article",
+            "480 authentication required",
+            "223 0 <d>",
+        ], timeout.Token);
+
+        using var client = new BaseNntpClient();
+        await client.ConnectAsync("127.0.0.1", port, false, timeout.Token);
+        await client.AuthenticateAsync("user", "pass", timeout.Token);
+        var results = client.StatsPipelinedAsync(["a", "b", "c", "d"], 4, timeout.Token)
+            .GetAsyncEnumerator(timeout.Token);
+
+        Assert.True(await results.MoveNextAsync());
+        Assert.Equal("a", results.Current.SegmentId);
+        Assert.True(results.Current.Exists);
+        Assert.True(await results.MoveNextAsync());
+        Assert.Equal("b", results.Current.SegmentId);
+        Assert.False(results.Current.Exists);
+        var error = await Assert.ThrowsAsync<UsenetProtocolException>(() => results.MoveNextAsync().AsTask());
+        await results.DisposeAsync();
+
+        // The trailing response must never become the reply to a later command.
+        var laterError = await Assert.ThrowsAsync<UsenetProtocolException>(async () =>
+            await CollectAsync(client.StatsPipelinedAsync(["later"], 1, timeout.Token)));
+        Assert.Same(error, laterError);
+        await server;
+    }
+
     [Fact]
     public async Task BulkStatBuffersResponsesUntilTheBatchCompletes()
     {

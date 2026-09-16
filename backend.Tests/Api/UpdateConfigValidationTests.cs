@@ -7,6 +7,27 @@ namespace NzbWebDAV.Tests.Api;
 public class UpdateConfigValidationTests
 {
     [Fact]
+    public void SettingsSaveResetsRetiredConnectionOverridesToAutomatic()
+    {
+        var items = new List<ConfigItem>
+        {
+            new() { ConfigName = "usenet.max-queue-connections", ConfigValue = "12" },
+            new() { ConfigName = "usenet.warm-validation-concurrency", ConfigValue = "400" },
+            new() { ConfigName = "usenet.pipelining.health.lanes", ConfigValue = "16" },
+            new() { ConfigName = "usenet.pipelining.health.provider-qualification.enabled", ConfigValue = "false" },
+            new() { ConfigName = "usenet.playback-reserved-connections", ConfigValue = "50" },
+        };
+
+        UpdateConfigController.NormalizeAutomaticUsenetSettings(items);
+
+        Assert.Equal("", items[0].ConfigValue);
+        Assert.Equal("", items[1].ConfigValue);
+        Assert.Equal("", items[2].ConfigValue);
+        Assert.Equal("true", items[3].ConfigValue);
+        Assert.Equal("50", items[4].ConfigValue);
+    }
+
+    [Fact]
     public void RuntimeConfigReconcilesAcceptedValuesEvenWhenDatabaseValueWasUnchanged()
     {
         var config = new NzbWebDAV.Config.ConfigManager();
@@ -42,6 +63,21 @@ public class UpdateConfigValidationTests
             ConfigUpdateValidator.Validate([
                 new ConfigItem { ConfigName = "usenet.max-queue-connections", ConfigValue = "invalid" },
             ]));
+    }
+
+    [Theory]
+    [InlineData("usenet.max-queue-connections")]
+    [InlineData("usenet.playback-reserved-connections")]
+    [InlineData("usenet.warm-validation-concurrency")]
+    public void OptionalConnectionLimitsAcceptWhitespaceAsAutomatic(string key)
+    {
+        ConfigUpdateValidator.Validate([
+            new ConfigItem { ConfigName = key, ConfigValue = " \t " },
+        ]);
+
+        Assert.Throws<BadHttpRequestException>(() => ConfigUpdateValidator.Validate([
+            new ConfigItem { ConfigName = "usenet.max-download-connections", ConfigValue = " \t " },
+        ]));
     }
 
     [Fact]
@@ -150,6 +186,19 @@ public class UpdateConfigValidationTests
         Assert.Throws<BadHttpRequestException>(() =>
             ConfigUpdateValidator.Validate([
                 new ConfigItem { ConfigName = key, ConfigValue = "2147483648" },
+            ]));
+    }
+
+    [Fact]
+    public void ReadyConnectionPrewarmingRequiresABoolean()
+    {
+        ConfigUpdateValidator.Validate([
+            new ConfigItem { ConfigName = "usenet.ready-connections.enabled", ConfigValue = "false" },
+        ]);
+
+        Assert.Throws<BadHttpRequestException>(() =>
+            ConfigUpdateValidator.Validate([
+                new ConfigItem { ConfigName = "usenet.ready-connections.enabled", ConfigValue = "disabled" },
             ]));
     }
 

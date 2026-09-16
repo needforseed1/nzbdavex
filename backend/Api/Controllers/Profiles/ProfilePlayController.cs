@@ -1227,6 +1227,11 @@ public class ProfilePlayController(
             .Where(x => x.Type == DavItem.ItemType.UsenetFile)
             .ToListAsync(ct).ConfigureAwait(false);
 
+        return SelectBestVideo(files, entry);
+    }
+
+    internal static DavItem? SelectBestVideo(IEnumerable<DavItem> files, NzbResolutionCache.Entry? entry)
+    {
         var videos = files
             .Where(x => ContentTypeUtil.GetContentType(x.Name).StartsWith("video/", StringComparison.OrdinalIgnoreCase))
             .ToList();
@@ -1234,6 +1239,10 @@ public class ProfilePlayController(
 
         if (entry is not null && TryParseSeasonEpisode(entry.Type, entry.Id, out var reqSeason, out var reqEpisode))
         {
+            // A pack may not contain the requested episode. Title similarity must
+            // never turn a known different episode into a successful redirect.
+            videos = videos.Where(x => FilenameMatcher.EpisodeCompatible(x.Name, reqSeason, reqEpisode)).ToList();
+            if (videos.Count == 0) return null;
             var episodeFile = SelectEpisodeFile(videos, reqSeason, reqEpisode);
             if (episodeFile is not null) return episodeFile;
         }

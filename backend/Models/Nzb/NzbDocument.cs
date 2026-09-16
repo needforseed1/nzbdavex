@@ -24,7 +24,7 @@ public class NzbDocument
             while (await reader.ReadAsync().ConfigureAwait(false))
             {
                 if (reader.NodeType != XmlNodeType.Element) continue;
-                switch (reader.Name)
+                switch (reader.LocalName)
                 {
                     case "head":
                         await ReadHeadAsync(reader, document.Metadata).ConfigureAwait(false);
@@ -51,14 +51,16 @@ public class NzbDocument
 
         while (true)
         {
-            if (reader is { NodeType: XmlNodeType.EndElement, Name: "head" })
+            if (reader is { NodeType: XmlNodeType.EndElement, LocalName: "head" })
                 break;
 
-            if (reader is { NodeType: XmlNodeType.Element, Name: "meta" })
+            if (reader is { NodeType: XmlNodeType.Element, LocalName: "meta" })
             {
                 var type = reader.GetAttribute("type") ?? string.Empty;
                 var value = await reader.ReadElementContentAsStringAsync().ConfigureAwait(false);
-                metadata.Add(type, value);
+                // Repeated metadata (for example tags) is legal. Consumers use
+                // one value per type, so retain the first without rejecting the NZB.
+                metadata.TryAdd(type, value);
 
                 // ReadElementContentAsStringAsync advances the reader - continue to check current position
                 continue;
@@ -82,12 +84,27 @@ public class NzbDocument
 
         while (await reader.ReadAsync().ConfigureAwait(false))
         {
-            if (reader is { NodeType: XmlNodeType.EndElement, Name: "file" })
+            if (reader is { NodeType: XmlNodeType.EndElement, LocalName: "file" })
                 break;
 
-            if (reader is { NodeType: XmlNodeType.Element, Name: "segments" })
+            if (reader is { NodeType: XmlNodeType.Element, LocalName: "segments" })
             {
                 await ReadSegmentsAsync(reader, file).ConfigureAwait(false);
+            }
+        }
+
+        // XML element order does not determine the decoded file order. Keep
+        // compatibility with older unnumbered NZBs, and avoid sorting the usual
+        // already ordered list, which can contain hundreds of thousands of parts.
+        if (file.Segments.All(segment => segment.Number.HasValue))
+        {
+            for (var i = 1; i < file.Segments.Count; i++)
+            {
+                if (file.Segments[i - 1].Number <= file.Segments[i].Number) continue;
+                var orderedSegments = file.Segments.OrderBy(segment => segment.Number).ToArray();
+                file.Segments.Clear();
+                file.Segments.AddRange(orderedSegments);
+                break;
             }
         }
 
@@ -101,16 +118,18 @@ public class NzbDocument
 
         while (true)
         {
-            if (reader is { NodeType: XmlNodeType.EndElement, Name: "segments" })
+            if (reader is { NodeType: XmlNodeType.EndElement, LocalName: "segments" })
                 break;
 
-            if (reader is { NodeType: XmlNodeType.Element, Name: "segment" })
+            if (reader is { NodeType: XmlNodeType.Element, LocalName: "segment" })
             {
                 var bytesAttr = reader.GetAttribute("bytes");
+                var numberAttr = reader.GetAttribute("number");
                 var segment = new NzbSegment
                 {
+                    Number = int.TryParse(numberAttr, out var number) && number > 0 ? number : null,
                     Bytes = long.TryParse(bytesAttr, out var bytes) ? bytes : 0,
-                    MessageId = await reader.ReadElementContentAsStringAsync().ConfigureAwait(false)
+                    MessageId = (await reader.ReadElementContentAsStringAsync().ConfigureAwait(false)).Trim()
                 };
                 file.Segments.Add(segment);
 
