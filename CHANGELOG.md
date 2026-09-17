@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [1.6.1](https://github.com/needforseed1/nzbdavex/compare/v1.6.0...v1.6.1) (2026-09-17)
 
 ### Improvements
 
