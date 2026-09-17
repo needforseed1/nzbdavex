@@ -4,6 +4,7 @@ import { backendClient, type HealthCheckQueueResponse, type HealthCheckHistoryRe
 import { HealthStats } from "./components/health-stats/health-stats";
 import { recoveryLabel, type Recovery } from "./components/health-result-details";
 import { HealthResultExpansion } from "./components/health-result-expansion";
+import { HealthActionIcon } from "./components/health-action-icon";
 import { loadHealthSnapshot } from "./health-data";
 import { RecoveryModal } from "./components/recovery-modal";
 import { RecoveryActions } from "./components/recovery-actions";
@@ -40,16 +41,9 @@ function NzbName({ path }: { path: string }) {
     return <span title={path}>{name}</span>;
 }
 
-function HealthActionIcon({ action }: { action: "recheck" | "replacement" }) {
-    return <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-        strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-        {action === "recheck" && <><path d="M20 7h-5m5 0V2M4 17h5m-5 0v5" /><path d="M20 7a9 9 0 0 0-15-2M4 17a9 9 0 0 0 15 2" /></>}
-        {action === "replacement" && <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94L14.7 6.3Z" />}
-    </svg>;
-}
-
-function HealthResultRow({ item, busy, recheck, recovery, recover, relatedRecoveries = [], retryRecovery, dismissRecovery, revision }: {
-    item: HealthCheckResult; busy: boolean; revision: number; recheck: () => void; recovery?: Recovery; recover: (resultId: string) => void;
+function HealthResultRow({ item, busy, recheck, recheckPending, recovery, recover, relatedRecoveries = [], retryRecovery, dismissRecovery, revision }: {
+    item: HealthCheckResult; busy: boolean; revision: number; recheck: () => void; recheckPending: boolean;
+    recovery?: Recovery; recover: (resultId: string) => void;
     relatedRecoveries?: Recovery[]; retryRecovery?: (resultId: string) => void;
     dismissRecovery?: (resultId: string, runId: string) => void;
 }) {
@@ -92,12 +86,15 @@ function HealthResultRow({ item, busy, recheck, recovery, recover, relatedRecove
             <td><div className={styles.rowActions}>
                 {!replaced && <>
                     <Button size="sm" variant="secondary" className={styles.actionButton}
-                        aria-label="Recheck" title={hasRecheckFiles ? "Recheck all files in this NZB" : "No mounted files remain to recheck"}
-                        disabled={busy || !hasRecheckFiles || item.repairStatus === 1 || item.repairStatus === 2} onClick={recheck}>
-                        <HealthActionIcon action="recheck" />
+                        aria-label={recheckPending ? "Health recheck queued" : "Recheck health"}
+                        title={!hasRecheckFiles ? "No mounted files remain to recheck"
+                            : recheckPending ? "Health recheck queued; waiting for progress" : "Recheck all files in this NZB"}
+                        disabled={busy || recheckPending || !hasRecheckFiles || item.repairStatus === 1 || item.repairStatus === 2} onClick={recheck}>
+                        <HealthActionIcon action="check" />
                     </Button>
                     <RecoveryActions newRecoveryResultId={newRecoveryResultId} recovery={retryRecoveryTarget}
-                        busy={busy} onRecover={recover} className={styles.actionButton}>
+                        busy={busy} onRecover={recover} className={styles.actionButton}
+                        retryChildren={<HealthActionIcon action="retry" />}>
                         <HealthActionIcon action="replacement" />
                     </RecoveryActions>
                 </>}
@@ -132,6 +129,9 @@ export default function Health({ loaderData }: Route.ComponentProps) {
     const [repairedVisible, setRepairedVisible] = useState(false);
     const [repairedLoading, setRepairedLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [recheckFeedback, setRecheckFeedback] = useState<{
+        itemIds: string[]; state: "submitting" | "queued";
+    } | null>(null);
     const [refresh, setRefresh] = useState(0);
     const lastEventRefresh = useRef(Date.now());
     const snapshotKey = JSON.stringify({ offset, search, issueOffset, repairedOffset, queueVisible, repairedVisible, refresh });
@@ -225,6 +225,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
 
     const command = async (action: string, itemIds: string[], runId?: string) => {
         setBusy(true); setError(null);
+        if (action === "enqueue") setRecheckFeedback({ itemIds, state: "submitting" });
         try {
             if (itemIds.length === 0) throw new Error("No mounted files remain to recheck. Refresh health checks.");
             for (let offset = 0; offset < itemIds.length; offset += 100) {
@@ -235,9 +236,15 @@ export default function Health({ loaderData }: Route.ComponentProps) {
                 const result = await response.json();
                 if (!response.ok || result.status !== true) throw new Error(result.error || "Recheck request failed.");
             }
-            if (action === "enqueue") setSelected(new Set());
+            if (action === "enqueue") {
+                setSelected(new Set());
+                setRecheckFeedback({ itemIds, state: "queued" });
+            }
             setRefresh(x => x + 1);
-        } catch (e) { setError(e instanceof Error ? e.message : "Recheck request failed."); }
+        } catch (e) {
+            if (action === "enqueue") setRecheckFeedback(null);
+            setError(e instanceof Error ? e.message : "Recheck request failed.");
+        }
         finally { setBusy(false); }
     };
     const repair = async (resultId: string) => {
@@ -282,6 +289,13 @@ export default function Health({ loaderData }: Route.ComponentProps) {
     };
     const changePage = (next: number) => { setOffset(next); setSelected(new Set()); setLoading(true); };
     const active = rechecks?.activeJob;
+    useEffect(() => {
+        if (active && recheckFeedback?.itemIds.includes(active.davItemId)) setRecheckFeedback(null);
+    }, [active, recheckFeedback]);
+    const recheckFeedbackText = recheckFeedback && (recheckFeedback.state === "submitting"
+        ? recheckFeedback.itemIds.length === 1 ? "Queueing health recheck…" : `Queueing ${recheckFeedback.itemIds.length} health rechecks…`
+        : recheckFeedback.itemIds.length === 1 ? "Health recheck queued. Waiting for progress…"
+            : `${recheckFeedback.itemIds.length} health rechecks queued. Waiting for progress…`);
     return <div className={styles.container}>
         {repairPreview && <RecoveryModal key={repairPreview.resultId} preview={repairPreview}
             onClose={() => setRepairPreview(null)}
@@ -289,6 +303,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
         <div className={styles.section}>
             <h2>Health checks</h2>
             {error && <Alert variant="danger" dismissible onClose={() => setError(null)}>{error}</Alert>}
+            {recheckFeedbackText && <Alert variant="info" role="status">{recheckFeedbackText}</Alert>}
         </div>
         <div className={styles.section}><HealthStats stats={history.stats} attentionCount={history.totalCount} resolvedCount={repaired.totalCount} /></div>
         <div className={styles.section}>
@@ -318,9 +333,12 @@ export default function Health({ loaderData }: Route.ComponentProps) {
                     const recovery = recoveries.find(x => x.davItemId === item.davItemId);
                     const relatedRecoveries = recoveries.filter(x => x.scope === "Episode"
                         && !!item.nzbBlobId && x.sourceNzbId === item.nzbBlobId);
-                    return <HealthResultRow key={item.id} item={item} busy={busy} recovery={recovery} revision={refresh}
+                    const recheckIds = item.issueGroup?.fileIds ?? [item.davItemId];
+                    const recheckPending = !!recheckFeedback?.itemIds.some(id => recheckIds.includes(id));
+                    return <HealthResultRow key={item.id} item={item} busy={busy} recheckPending={recheckPending}
+                        recovery={recovery} revision={refresh}
                         relatedRecoveries={relatedRecoveries} retryRecovery={repair} dismissRecovery={dismissRecovery}
-                        recheck={() => command("enqueue", item.issueGroup?.fileIds ?? [item.davItemId])} recover={repair} />;
+                        recheck={() => command("enqueue", recheckIds)} recover={repair} />;
                 })}</tbody>
             </Table>
             {history.items.length === 0 && <p>No health issues found.</p>}
@@ -342,7 +360,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
             {repairedVisible && <>
             {repairedLoading && <p role="status">Loading replacements…</p>}
             <Table responsive aria-busy={repairedLoading}><thead><tr><th>NZB</th><th>Status</th><th>Action</th></tr></thead>
-                <tbody>{!repairedLoading && repaired.items.map(item => <HealthResultRow key={item.id} item={item} busy={busy} revision={refresh}
+                <tbody>{!repairedLoading && repaired.items.map(item => <HealthResultRow key={item.id} item={item} busy={busy} recheckPending={false} revision={refresh}
                     recovery={recoveries.find(x => x.resultId === item.id) ?? recoveries.find(x => x.davItemId === item.davItemId)}
                     dismissRecovery={dismissRecovery} recheck={() => {}} recover={() => {}} />)}</tbody>
             </Table>

@@ -3,6 +3,7 @@ import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RecoveryActions } from "./components/recovery-actions";
+import { HealthActionIcon } from "./components/health-action-icon";
 import { healthResultLabel, initialRecoverySelection, recoveryRequest, type RecoveryPreview } from "./recovery-selection";
 
 const preview: RecoveryPreview = {
@@ -52,39 +53,50 @@ test("retry preserves saved scope and target after original files are removed", 
 function recoveryButtons(recovery: { resultId: string; canRetry: boolean } | undefined,
     newRecoveryResultId: string | null, busy = false) {
     const html = renderToStaticMarkup(createElement(RecoveryActions, {
-        recovery, newRecoveryResultId, busy, onRecover: () => {}, children: "Replace",
+        recovery, newRecoveryResultId, busy, onRecover: () => {},
+        retryChildren: createElement(HealthActionIcon, { action: "retry" }),
+        children: createElement(HealthActionIcon, { action: "replacement" }),
     }));
-    return [...html.matchAll(/<button\b([^>]*)>/g)].map(([, attributes]) => ({
+    return [...html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)].map(([, attributes, content]) => ({
         label: attributes.match(/aria-label="([^"]+)"/)?.[1],
         disabled: /\sdisabled(?:=|\s|$)/.test(attributes),
+        icon: content.includes("<svg"),
     }));
 }
 
 test("an ongoing episode repair leaves replacement available for a newly failed sibling", () => {
     assert.deepEqual(recoveryButtons({ resultId: "ongoing", canRetry: false }, "new-failure"), [
-        { label: "Find replacement", disabled: false },
+        { label: "Find replacement", disabled: false, icon: true },
     ]);
 });
 
-test("a saved retry and a new episode repair remain available as separate actions", () => {
+test("a saved retry and a new episode repair remain available as separate icon actions", () => {
     assert.deepEqual(recoveryButtons({ resultId: "saved-retry", canRetry: true }, "new-failure"), [
-        { label: "Retry replacement", disabled: false },
-        { label: "Find replacement", disabled: false },
+        { label: "Retry replacement", disabled: false, icon: true },
+        { label: "Find replacement", disabled: false, icon: true },
     ]);
     assert.deepEqual(recoveryButtons({ resultId: "saved-retry", canRetry: true }, null), [
-        { label: "Retry replacement", disabled: false },
+        { label: "Retry replacement", disabled: false, icon: true },
     ]);
 });
 
 test("missing eligible failures and busy requests cannot start additional repairs", () => {
     assert.deepEqual(recoveryButtons({ resultId: "ongoing", canRetry: false }, null), [
-        { label: "Find replacement", disabled: true },
+        { label: "Find replacement", disabled: true, icon: true },
     ]);
     assert.deepEqual(recoveryButtons(undefined, null), [
-        { label: "Find replacement", disabled: true },
+        { label: "Find replacement", disabled: true, icon: true },
     ]);
     assert.deepEqual(recoveryButtons({ resultId: "saved-retry", canRetry: true }, "new-failure", true), [
-        { label: "Retry replacement", disabled: true },
-        { label: "Find replacement", disabled: true },
+        { label: "Retry replacement", disabled: true, icon: true },
+        { label: "Find replacement", disabled: true, icon: true },
     ]);
+});
+
+test("health check and replacement retry use distinct action glyphs", () => {
+    const check = renderToStaticMarkup(createElement(HealthActionIcon, { action: "check" }));
+    const retry = renderToStaticMarkup(createElement(HealthActionIcon, { action: "retry" }));
+    assert.notEqual(check, retry);
+    assert.match(check, /m22 4-10 10-3-3/);
+    assert.match(retry, /M20 7h-5/);
 });

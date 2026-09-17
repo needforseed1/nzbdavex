@@ -5,12 +5,13 @@
 ### Improvements
 
 * Added a warning beside Automatic repairs explaining that existing library files are deleted before searching for replacements.
-* Expanded Health details show technical statistics immediately, without filler summaries or duplicate file/NZB names; provider activity and article IDs remain optional.
+* Expanded Health details use concise failure and replacement wording, combine check metadata into one status line, and keep provider and low-level diagnostics optional.
 * Orphan cleanup shows the audit automatically after scanning, then offers removal when candidates are available.
 
 ### Fixes
 
 * Health loads diagnostic evidence and collapsed lists on demand instead of fetching them during page load and every refresh.
+* Health recheck and replacement-retry controls now use distinct, consistent icons and labels; recheck requests show queued feedback until live progress appears.
 
 ### Upgrade notes
 

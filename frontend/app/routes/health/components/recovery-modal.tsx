@@ -32,7 +32,7 @@ export function RecoveryModal({ preview, onClose, onRecovered }: {
     return <Modal show onHide={() => !submitting && onClose()} centered
         backdrop={submitting ? "static" : true} keyboard={!submitting} aria-labelledby="repair-modal-title">
         <Modal.Header closeButton={!submitting}>
-            <Modal.Title id="repair-modal-title">{retry ? "Retry repair" : "Repair season"}</Modal.Title>
+            <Modal.Title id="repair-modal-title">{retry ? "Retry replacement" : "Repair season"}</Modal.Title>
         </Modal.Header>
         <Modal.Body aria-busy={submitting}>
             {error && <Alert variant="danger">{error}</Alert>}
@@ -54,7 +54,7 @@ export function RecoveryModal({ preview, onClose, onRecovered }: {
         <Modal.Footer>
             <Button variant="secondary" disabled={submitting} onClick={onClose}>Cancel</Button>
             <Button variant="danger" disabled={submitting || !request} onClick={submit}>
-                {submitting ? "Starting…" : retry ? "Retry repair" : "Repair"}
+                {submitting ? "Starting…" : retry ? "Retry replacement" : "Repair"}
             </Button>
         </Modal.Footer>
     </Modal>;

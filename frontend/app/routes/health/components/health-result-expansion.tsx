@@ -32,7 +32,7 @@ export function HealthResultExpansion(props: ComponentProps<typeof HealthResultD
     const details = loaded?.id === item.id ? loaded : null;
     return <div id={id}>
         {error && <Alert variant="warning" className="mb-2">
-            {error}{" "}<Button size="sm" variant="outline-secondary" onClick={() => setRetry(value => value + 1)}>Retry</Button>
+            {error}{" "}<Button size="sm" variant="outline-secondary" onClick={() => setRetry(value => value + 1)}>Retry loading details</Button>
         </Alert>}
         {details ? <HealthResultDetails {...props} id={`${id}-content`} item={details} />
             : !error && <p className="m-2" role="status">Loading details…</p>}
