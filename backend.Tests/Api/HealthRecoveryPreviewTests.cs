@@ -383,6 +383,40 @@ public class HealthRecoveryPreviewTests
         Assert.False(await fixture.Db.HealthRecoveries.AnyAsync(x => x.DavItemId == firstFile.Id || x.DavItemId == secondFile.Id));
     }
 
+    [Fact]
+    public async Task DismissRemovesStoppedRecoveryAndHidesAnOrphanedIssue()
+    {
+        await using var fixture = await Fixture.Create("Movie.2026.nzb");
+        var (file, result) = await fixture.AddFile("Movie.2026.mkv", HealthResult.Unhealthy);
+        var job = fixture.AddJob(file, result!, "Attention", "Movie");
+        job.TargetJson = SavedTarget(job, false);
+        await fixture.Db.SaveChangesAsync();
+        fixture.Db.Items.Remove(file);
+        await fixture.Db.SaveChangesAsync();
+
+        Assert.Single(await HealthCheckQueries.IssueResults(fixture.Db.HealthCheckResults).ToListAsync());
+        var response = await fixture.Request(HttpMethods.Post, "",
+            JsonSerializer.Serialize(new { action = "dismiss", resultId = result!.Id, previousRunId = job.RunId }));
+
+        Assert.True(response.GetProperty("Dismissed").GetBoolean());
+        Assert.Empty(await fixture.Db.HealthRecoveries.ToListAsync());
+        Assert.Empty(await HealthCheckQueries.IssueResults(fixture.Db.HealthCheckResults).ToListAsync());
+        Assert.Single(await fixture.Db.HealthCheckResults.ToListAsync());
+    }
+
+    [Fact]
+    public async Task DismissRejectsAStaleRecoveryRun()
+    {
+        await using var fixture = await Fixture.Create("Movie.2026.nzb");
+        var (file, result) = await fixture.AddFile("Movie.2026.mkv", HealthResult.Unhealthy);
+        var job = fixture.AddJob(file, result!, "Attention", "Movie");
+        await fixture.Db.SaveChangesAsync();
+
+        await Assert.ThrowsAsync<BadHttpRequestException>(() => fixture.Service.DismissAsync(
+            fixture.Db, result!.Id, Guid.NewGuid(), default));
+        Assert.Equal(job.RunId, (await fixture.Db.HealthRecoveries.SingleAsync()).RunId);
+    }
+
     private static string SavedTarget(HealthRecovery job, bool seasonPack)
     {
         var empty = JsonSerializer.SerializeToElement(new { });

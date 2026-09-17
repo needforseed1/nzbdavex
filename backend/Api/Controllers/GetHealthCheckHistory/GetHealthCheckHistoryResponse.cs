@@ -24,7 +24,7 @@ public sealed record HealthCheckHistoryItem(
     public HealthIssueGroup? IssueGroup { get; init; }
 }
 
-public sealed record HealthIssueGroup(int ConfirmedMissingArticles, int RecordedFailedChecks,
+public sealed record HealthIssueGroup(int? ConfirmedMissingArticles, int? RecordedFailedChecks,
     List<HealthIssueFile> Files)
 {
     public Guid[] FileIds { get; init; } = [];

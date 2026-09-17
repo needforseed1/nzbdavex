@@ -15,23 +15,31 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
         var now = DateTime.UtcNow;
         var tomorrow = now.AddDays(1);
         var thirtyDaysAgo = now.AddDays(-30);
-        var stats = await dbClient.GetHealthCheckStatsAsync(thirtyDaysAgo, tomorrow).ConfigureAwait(false);
-        var query = request.RepairedOnly
+        var stats = request.IncludeStats && !request.CountOnly && request.ResultId is null
+            ? await dbClient.GetHealthCheckStatsAsync(thirtyDaysAgo, tomorrow, request.CancellationToken).ConfigureAwait(false)
+            : [];
+        var query = request.ResultId is { } resultId
+            ? dbClient.Ctx.HealthCheckResults.Where(x => x.Id == resultId)
+            : request.RepairedOnly
             ? HealthCheckQueries.RepairedResults(dbClient.Ctx.HealthCheckResults, dbClient.Ctx.HealthRecoveries)
             : request.IncludeSuccessful
                 ? HealthCheckQueries.VisibleResults(dbClient.Ctx.HealthCheckResults, true)
                 : HealthCheckQueries.IssueResults(dbClient.Ctx.HealthCheckResults);
-        var totalCount = await query.CountAsync(request.CancellationToken).ConfigureAwait(false);
-        var items = await query.OrderByDescending(x => x.CreatedAt)
-            .ThenBy(x => x.DavItemId)
-            .Skip(request.Offset).Take(request.PageSize)
+        var totalCount = request.ResultId is null || request.CountOnly
+            ? await query.CountAsync(request.CancellationToken).ConfigureAwait(false) : 0;
+        if (request.CountOnly)
+            return new GetHealthCheckHistoryResponse { Stats = [], TotalCount = totalCount, Items = [] };
+        var page = query.OrderByDescending(x => x.CreatedAt).ThenBy(x => x.DavItemId)
+            .Skip(request.ResultId is null ? request.Offset : 0).Take(request.ResultId is null ? request.PageSize : 1);
+        var items = await SelectResults(page, request.SummaryOnly)
             .ToListAsync(request.CancellationToken).ConfigureAwait(false);
+        if (request.ResultId is not null) totalCount = items.Count;
 
         var enriched = await EnrichResults(items, dbClient.Ctx.Items, dbClient.Ctx.NzbNames,
             request.CancellationToken).ConfigureAwait(false);
         if (!request.RepairedOnly && !request.IncludeSuccessful)
             enriched = await EnrichIssueGroups(enriched, dbClient.Ctx.Items, dbClient.Ctx.HealthCheckResults,
-                request.CancellationToken, dbClient.Ctx.HealthRecoveries).ConfigureAwait(false);
+                request.CancellationToken, dbClient.Ctx.HealthRecoveries, includeEvidence: !request.SummaryOnly).ConfigureAwait(false);
         return new GetHealthCheckHistoryResponse()
         {
             Stats = stats,
@@ -40,10 +48,19 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
         };
     }
 
+    // Project before materializing so collapsed rows never read large diagnostic JSON blobs.
+    internal static IQueryable<HealthCheckResult> SelectResults(IQueryable<HealthCheckResult> query, bool summaryOnly) =>
+        summaryOnly ? query.AsNoTracking().Select(x => new HealthCheckResult
+        {
+            Id = x.Id, CreatedAt = x.CreatedAt, DavItemId = x.DavItemId, Path = x.Path,
+            Result = x.Result, RepairStatus = x.RepairStatus,
+        }) : query.AsNoTracking();
+
     internal static async Task<List<HealthCheckHistoryItem>> EnrichResults(
         List<HealthCheckResult> results, IQueryable<DavItem> files, IQueryable<NzbName> nzbNames,
         CancellationToken ct = default)
     {
+        if (results.Count == 0) return [];
         var ids = results.Select(x => x.DavItemId).Distinct().ToArray();
         // One metadata lookup for the page. Deleted files and absent retained NZBs have no download link.
         var downloads = await (from file in files
@@ -63,7 +80,7 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
     internal static async Task<List<HealthCheckHistoryItem>> EnrichIssueGroups(
         List<HealthCheckHistoryItem> page, IQueryable<DavItem> files,
         DbSet<HealthCheckResult> results, CancellationToken ct = default,
-        IQueryable<HealthRecovery>? recoveries = null)
+        IQueryable<HealthRecovery>? recoveries = null, bool includeEvidence = true)
     {
         if (page.Count == 0) return page;
         var anchors = page.Select(x => x.DavItemId).ToArray();
@@ -116,6 +133,18 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
             select new { result.Id, SourceNzbId = file.NzbBlobId!.Value, file.Path }).ToListAsync(ct);
         var newRecoveryIds = newRecoveryResults.Where(x => FilenameUtil.IsVideoFile(x.Path))
             .GroupBy(x => x.SourceNzbId).ToDictionary(x => x.Key, x => (Guid?)x.First().Id);
+        HealthCheckHistoryItem WithGroup(HealthCheckHistoryItem item, HealthIssueGroup group)
+        {
+            var key = sourceIds.GetValueOrDefault(item.DavItemId) ?? item.DavItemId;
+            return item with { NzbBlobId = item.NzbBlobId ?? sourceIds.GetValueOrDefault(item.DavItemId),
+                IssueGroup = group with { NewRecoveryResultId = newRecoveryIds.GetValueOrDefault(key),
+                    FileIds = members.Where(x => x.Value == key).Select(x => x.Key).Append(item.DavItemId)
+                        .Where(recheckIds.Contains).Distinct().ToArray() } };
+        }
+        // Action targets are needed for collapsed rows, but historical evidence is not.
+        // Null counts mean not loaded, never zero confirmed damage.
+        if (!includeEvidence) return page.Select(item => WithGroup(item, new(null, null, []))).ToList();
+
         // Include all recorded failures, not only the latest check or the visible page.
         // Repeated observations of the same article are counted once per source NZB.
         var failures = await results.AsNoTracking().Where(x => fileIds.Contains(x.DavItemId) &&
@@ -133,12 +162,9 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
                 group.Key, group.First().Path, group.First().Message,
                 group.SelectMany(RecordedMissingArticles)
                     .Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.Ordinal).Order().ToList(), group.Count())).ToList();
-            return item with { NzbBlobId = item.NzbBlobId ?? sourceIds.GetValueOrDefault(item.DavItemId),
-                IssueGroup = new HealthIssueGroup(
+            return WithGroup(item, new HealthIssueGroup(
                 fileDetails.SelectMany(x => x.MissingArticleIds).Distinct(StringComparer.Ordinal).Count(),
-                recorded.Count, fileDetails) { NewRecoveryResultId = newRecoveryIds.GetValueOrDefault(key),
-                    FileIds = members.Where(x => x.Value == key)
-                    .Select(x => x.Key).Append(item.DavItemId).Where(recheckIds.Contains).Distinct().ToArray() } };
+                recorded.Count, fileDetails));
         }).ToList();
     }
 

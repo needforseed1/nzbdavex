@@ -5,10 +5,6 @@ declare const styles: {
   readonly "list": string;
   readonly "listItem": string;
   readonly "reasonSummary": string;
-  readonly "resultDetails": string;
-  readonly "failureReason": string;
-  readonly "statsGrid": string;
-  readonly "fileDetails": string;
   readonly "rowActions": string;
   readonly "actionButton": string;
   readonly "detailsToggle": string;

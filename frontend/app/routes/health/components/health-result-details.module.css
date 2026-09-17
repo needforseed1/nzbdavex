@@ -1,0 +1,199 @@
+.panel {
+    min-width: 0;
+    padding: 16px 20px;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+}
+
+.section {
+    min-width: 0;
+}
+
+.section h4 {
+    margin: 0 0 10px;
+    color: var(--text-muted);
+    font-size: 0.8rem;
+    font-weight: 600;
+}
+
+.recoveryList,
+.fileList {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.recoveryItem + .recoveryItem {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-default);
+}
+
+.recoveryHeading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    color: var(--text-primary);
+}
+
+.attention {
+    color: var(--warning);
+}
+
+.filename,
+.reason,
+.release,
+.fileDetails dd {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.filename {
+    color: var(--text-primary);
+}
+
+.reason {
+    margin: 6px 0 0;
+    white-space: pre-wrap;
+}
+
+.release {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 8px;
+    margin-top: 6px;
+    font-size: 0.85rem;
+}
+
+.release > span:first-child {
+    color: var(--text-muted);
+}
+
+.fileList li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 16px;
+    padding: 6px 0;
+}
+
+.fileList li + li {
+    border-top: 1px solid var(--border-default);
+}
+
+.fileList .filename {
+    flex: 1 1 180px;
+}
+
+.fileCount {
+    flex-shrink: 0;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+}
+
+.note {
+    margin: 8px 0 0;
+    color: var(--text-muted);
+    font-size: 0.8rem;
+}
+
+.section + .diagnostics {
+    margin-top: 16px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-default);
+}
+
+.diagnostics summary {
+    width: fit-content;
+    cursor: pointer;
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+}
+
+.diagnostics summary:hover {
+    color: var(--accent);
+}
+
+.diagnostics summary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+}
+
+.diagnosticContent {
+    display: grid;
+    gap: 16px;
+    min-width: 0;
+}
+
+.diagnosticContent > p {
+    margin: 0;
+}
+
+.fileDetails {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 6px 16px;
+    margin: 0;
+    font-size: 0.85rem;
+}
+
+.fileDetails dt,
+.metrics dt {
+    color: var(--text-muted);
+    font-weight: 400;
+}
+
+.fileDetails dd {
+    margin: 0;
+}
+
+.metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+    gap: 12px 20px;
+    margin: 0;
+    font-size: 0.85rem;
+}
+
+.metrics dd {
+    margin: 2px 0 0;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+}
+
+.disclosure {
+    min-width: 0;
+}
+
+.providerTable {
+    margin: 10px 0 0;
+    font-size: 0.8rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.providerTable th,
+.providerTable td {
+    white-space: nowrap;
+}
+
+.articleIds {
+    max-height: 240px;
+    overflow: auto;
+    margin-top: 10px;
+    font-size: 0.8rem;
+    overflow-wrap: anywhere;
+}
+
+.articleIds > div + div {
+    margin-top: 12px;
+}
+
+@media (max-width: 600px) {
+    .panel { padding: 12px; }
+    .fileDetails { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+    .fileDetails dd + dt { margin-top: 6px; }
+}

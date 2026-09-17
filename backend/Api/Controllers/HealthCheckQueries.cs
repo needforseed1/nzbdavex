@@ -64,8 +64,10 @@ internal static class HealthCheckQueries
     // sharing one source remain separate records; full-season repairs have one anchor.
     internal static IQueryable<HealthCheckResult> RepairedResults(
         IQueryable<HealthCheckResult> results, IQueryable<HealthRecovery> recoveries) =>
-        results.Where(result => recoveries.Any(recovery => recovery.State == "Replaced" &&
-            recovery.SourceNzbId != null && recovery.ResultId == result.Id));
+        // Start from the small set of confirmed recovery IDs, rather than correlating
+        // a recovery lookup with every historical check.
+        results.Where(result => recoveries.Where(recovery => recovery.State == "Replaced" &&
+            recovery.SourceNzbId != null).Select(recovery => recovery.ResultId).Contains(result.Id));
 
     internal static IQueryable<DavItem> VisibleFiles(
         IQueryable<DavItem> items, DbSet<HealthCheckResult> results, bool includeSuccessful)

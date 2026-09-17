@@ -377,13 +377,13 @@ class BackendClient {
         return data.deleted ?? 0;
     }
 
-    public async getHealthCheckHistory(pageSize?: number, repairedOnly = false): Promise<HealthCheckHistoryResponse> {
-        let url = BACKEND_URL + "/api/get-health-check-history";
-
-        if (pageSize !== undefined) {
-            url += `?pageSize=${pageSize}`;
-        }
-        if (repairedOnly) url += `${url.includes("?") ? "&" : "?"}repairedOnly=true`;
+    public async getHealthCheckHistory(pageSize?: number, repairedOnly = false,
+        options: { summaryOnly?: boolean; countOnly?: boolean; includeStats?: boolean } = {}): Promise<HealthCheckHistoryResponse> {
+        const params = new URLSearchParams();
+        if (pageSize !== undefined) params.set("pageSize", String(pageSize));
+        if (repairedOnly) params.set("repairedOnly", "true");
+        for (const [key, value] of Object.entries(options)) params.set(key, String(value));
+        const url = `${BACKEND_URL}/api/get-health-check-history?${params}`;
 
         const apiKey = FRONTEND_BACKEND_API_KEY;
         const response = await fetch(url, {
@@ -396,6 +396,15 @@ class BackendClient {
         }
         const data = await response.json();
         return data;
+    }
+
+    public async getHealthRecoveries(itemIds: string[]): Promise<HealthRecovery[]> {
+        if (itemIds.length === 0) return [];
+        const response = await fetch(`${BACKEND_URL}/api/health-recoveries?itemIds=${[...new Set(itemIds)].join(",")}`, {
+            headers: { "x-api-key": FRONTEND_BACKEND_API_KEY },
+        });
+        if (!response.ok) throw new Error("Failed to fetch health recovery status.");
+        return (await response.json() as { items: HealthRecovery[] }).items;
     }
 
     public async getOverviewStats(window: OverviewWindow = "24h"): Promise<OverviewStatsResponse> {
@@ -879,6 +888,11 @@ export type HealthCheckStats = {
     count: number
 }
 
+export type HealthRecovery = {
+    davItemId: string; resultId: string; runId: string; state: string; message: string;
+    releaseTitle: string | null; canRetry: boolean; canDismiss: boolean; scope: string; sourceNzbId: string | null;
+};
+
 export type HealthCheckResult = {
     id: string,
     createdAt: string,
@@ -891,10 +905,10 @@ export type HealthCheckResult = {
     nzbBlobId: string | null,
     nzbName: string | null,
     issueGroup?: {
-        confirmedMissingArticles: number,
+        confirmedMissingArticles: number | null,
         fileIds: string[],
         newRecoveryResultId: string | null,
-        recordedFailedChecks: number,
+        recordedFailedChecks: number | null,
         files: { davItemId: string, path: string, message: string | null, missingArticleIds: string[], recordedFailedChecks: number }[],
     } | null,
 }

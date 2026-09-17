@@ -2,6 +2,9 @@ import type { Route } from "./+types/route";
 import styles from "./route.module.css";
 import { backendClient, type HealthCheckQueueResponse, type HealthCheckHistoryResponse, type HealthCheckResult } from "~/clients/backend-client.server";
 import { HealthStats } from "./components/health-stats/health-stats";
+import { recoveryLabel, type Recovery } from "./components/health-result-details";
+import { HealthResultExpansion } from "./components/health-result-expansion";
+import { loadHealthSnapshot } from "./health-data";
 import { RecoveryModal } from "./components/recovery-modal";
 import { RecoveryActions } from "./components/recovery-actions";
 import { recoveryRequest, type RecoveryPreview } from "./recovery-selection";
@@ -13,11 +16,6 @@ type Job = {
     davItemId: string; runId: string; path: string; statusText: string;
     checkedSegments: number; totalSegments: number;
 };
-type Recovery = {
-    davItemId: string; resultId: string; runId: string; state: string; message: string;
-    releaseTitle: string | null; canRetry: boolean; scope: string; sourceNzbId: string | null;
-};
-type Recoveries = { status: boolean; items: Recovery[] };
 
 type Rechecks = {
     automaticEnabled: boolean; connections: number; windowEnabled: boolean;
@@ -26,32 +24,15 @@ type Rechecks = {
 };
 
 export async function loader() {
-    const [queue, history, repaired] = await Promise.all([
-        backendClient.getHealthCheckQueue(30), backendClient.getHealthCheckHistory(50),
-        backendClient.getHealthCheckHistory(50, true),
+    const [history, repaired] = await Promise.all([
+        backendClient.getHealthCheckHistory(50, false, { summaryOnly: true }),
+        backendClient.getHealthCheckHistory(50, true, { countOnly: true, includeStats: false }),
     ]);
-    return { queue, history, repaired };
+    const recoveries = await backendClient.getHealthRecoveries(history.items.map(item => item.davItemId));
+    return { history, repaired, recoveries };
 }
 
 const date = (value: string | null) => value ? new Date(value).toLocaleString() : "Never";
-const recoveryLabel = (state: string) => ({
-    Queued: "Queued", Deleting: "Preparing replacement…", Searching: "Searching…",
-    Submitting: "Submitting…", Monitoring: "Waiting for import",
-    Attention: "Needs attention", Failed: "Repair failed",
-    NoMatch: "No replacement found", Partial: "Replacement incomplete", Replaced: "Repaired",
-}[state] ?? "Replacement in progress");
-
-const needsAttention = (state: string) => ["Failed", "Attention", "Partial", "NoMatch"].includes(state);
-
-function recoveryReason(message: string) {
-    if (message.startsWith("No Arr file matches the library path."))
-        return "No matching file found in Arr. Check library path mappings.";
-    return message
-        .replace(/ No library files were removed\.$/, "")
-        .replace(/ No files were deleted\.$/, "")
-        .replace(/ Selected library files may already be removed\. Retry uses the saved target\.$/, "");
-}
-
 function NzbName({ path }: { path: string }) {
     const parts = path.split("/").filter(Boolean);
     // Mounted files live under /content/<category>/<NZB name>/...
@@ -67,13 +48,13 @@ function HealthActionIcon({ action }: { action: "recheck" | "replacement" }) {
     </svg>;
 }
 
-function HealthResultRow({ item, busy, recheck, recovery, recover, relatedRecoveries = [], retryRecovery }: {
-    item: HealthCheckResult; busy: boolean; recheck: () => void; recovery?: Recovery; recover: (resultId: string) => void;
+function HealthResultRow({ item, busy, recheck, recovery, recover, relatedRecoveries = [], retryRecovery, dismissRecovery, revision }: {
+    item: HealthCheckResult; busy: boolean; revision: number; recheck: () => void; recovery?: Recovery; recover: (resultId: string) => void;
     relatedRecoveries?: Recovery[]; retryRecovery?: (resultId: string) => void;
+    dismissRecovery?: (resultId: string, runId: string) => void;
 }) {
     const [expanded, setExpanded] = useState(false);
     const detailsId = `health-details-${item.id}`;
-    const details = item.details;
     const group = item.issueGroup;
     const newRecoveryResultId = group ? group.newRecoveryResultId
         : !recovery && item.result === 1 ? item.id : null;
@@ -93,7 +74,7 @@ function HealthResultRow({ item, busy, recheck, recovery, recover, relatedRecove
                 ? <span title={item.path}>{item.path.split("/").at(-1)}</span> : <NzbName path={item.path} />}</td>
             <td>
                 {!replaced && <div className={styles.reasonSummary}>
-                    {item.result === 2 ? "Unverified" : group && group.confirmedMissingArticles > 0
+                    {item.result === 2 ? "Unverified" : group?.confirmedMissingArticles != null && group.confirmedMissingArticles > 0
                         ? `${group.confirmedMissingArticles.toLocaleString()} missing articles${group.files.length > 1 ? ` · ${group.files.length} files` : ""}`
                         : "Missing articles"}
                 </div>}
@@ -123,88 +104,22 @@ function HealthResultRow({ item, busy, recheck, recovery, recover, relatedRecove
             </div></td>
         </tr>
         {expanded && <tr><td colSpan={3}>
-            <section id={detailsId} className={styles.resultDetails} aria-label="Health check details">
-                {recovery && needsAttention(recovery.state) && <p className={styles.failureReason}>{recoveryReason(recovery.message)}</p>}
-                {recovery?.releaseTitle && <p className={styles.failureReason}>Replacement: {recovery.releaseTitle}</p>}
-                {!replaced && otherRecoveries.map(job => <div key={job.runId} className="mb-3">
-                    <div className={styles.failureReason}>
-                        {relatedRecoveries.length > 1 && <strong>{group?.files.find(file => file.davItemId === job.davItemId)?.path.split("/").at(-1) || "Episode replacement"} · </strong>}
-                        {recoveryLabel(job.state)}
-                    </div>
-                    {needsAttention(job.state) && <p>{recoveryReason(job.message)}</p>}
-                    {job.releaseTitle && <p className={styles.failureReason}>Replacement: {job.releaseTitle}</p>}
-                    {job.canRetry && retryRecovery && <Button variant="outline-secondary" size="sm" disabled={busy}
-                        onClick={() => retryRecovery(job.resultId)}>Retry</Button>}
-                </div>)}
-                {details && <p>
-                    {details.checkedSegments.toLocaleString()}{!details.scanComplete && ` / ${details.totalSegments > 0 ? details.totalSegments.toLocaleString() : "unknown"}`} articles checked
-                    {" · "}{(details.durationMs / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 })}s
-                    {!details.scanComplete && " · Incomplete"}
-                </p>}
-                {details && !details.scanComplete && <p>Incomplete check; some damage may not be recorded.</p>}
-                {group && group.files.length > 1 && <Table responsive size="sm">
-                    <thead><tr><th>Affected file</th><th>Missing articles</th></tr></thead>
-                    <tbody>{group.files.map(file => <tr key={file.davItemId}>
-                        <td className={styles.failureReason} title={file.path}>{file.path.split("/").at(-1)}</td>
-                        <td>{file.missingArticleIds.length > 0 ? file.missingArticleIds.length.toLocaleString() : "Not recorded"}</td>
-                    </tr>)}</tbody>
-                </Table>}
-                <details>
-                <summary>Technical details</summary>
-                <h4 className="mt-3">File check</h4>
-                <p className={styles.failureReason}>{item.message || "No failure reason was recorded."}</p>
-                {details ? <>
-                    <dl className={styles.statsGrid}>
-                        <div><dt>Check type</dt><dd>{details.manual ? "Manual recheck" : "Automatic check"}</dd></div>
-                        <div><dt>Connection limit</dt><dd>{details.connectionLimit}</dd></div>
-                        {details.resumedFrom > 0 && <div><dt>Resumed after article</dt><dd>{details.resumedFrom.toLocaleString()}</dd></div>}
-                    </dl>
-                    <p>Time covers the last active attempt.</p>
-                    {details.errorType && <p><strong>Error:</strong> {details.errorType}</p>}
-                    <h4>Provider activity</h4>
-                    {details.providers?.length > 0 ? <>
-                        <Table responsive size="sm">
-                            <thead><tr><th>Provider</th><th>Attempted</th><th>Article replies</th><th>Found</th><th>Missing</th><th>Errors</th><th>Work time</th></tr></thead>
-                            <tbody>{details.providers.map(provider => <tr key={provider.providerId}>
-                                <td>{provider.host}</td><td>{provider.attempted.toLocaleString()}</td>
-                                <td>{provider.received.toLocaleString()}</td><td>{provider.found.toLocaleString()}</td>
-                                <td>{provider.missing.toLocaleString()}</td><td>{provider.failures.toLocaleString()}</td>
-                                <td>{(provider.workMs / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 })} s</td>
-                            </tr>)}</tbody>
-                        </Table>
-                        <p>Counts include retries during the last active attempt. A missing response from one provider may be found on another. Work time adds concurrent requests and can exceed elapsed time.</p>
-                    </> : <p>No provider activity was captured for this attempt.</p>}
-                </> : <p>Detailed statistics were not recorded for this older check. Recheck to capture them.</p>}
-                {group?.files.some(file => file.missingArticleIds.length > 0)
-                    ? group.files.filter(file => file.missingArticleIds.length > 0).map(file => <div key={file.davItemId} className={styles.failureReason}>
-                        <strong>{group.files.length > 1 ? file.path.split("/").at(-1) : "Missing article IDs"}</strong>
-                        {file.missingArticleIds.map(id => <div key={id}><code>{id}</code></div>)}
-                    </div>)
-                    : (details?.missingArticleIds?.length || details?.missingArticleId) ? <div className={styles.failureReason}>
-                        <strong>Missing article IDs</strong>
-                        {(details.missingArticleIds?.length ? details.missingArticleIds : [details.missingArticleId!])
-                            .map(id => <div key={id}><code>{id}</code></div>)}
-                    </div> : null}
-                <dl className={styles.fileDetails}>
-                    <dt>Checked file</dt><dd>{item.path}</dd>
-                    <dt>NZB</dt><dd>{item.nzbName || "Original NZB unavailable"}</dd>
-                    <dt>Completed</dt><dd>{date(item.createdAt)}</dd>
-                </dl>
-                </details>
-            </section>
+            <HealthResultExpansion id={detailsId} item={item} recovery={recovery} revision={revision}
+                otherRecoveries={otherRecoveries} replaced={replaced} busy={busy} retryRecovery={retryRecovery}
+                dismissRecovery={dismissRecovery} />
         </td></tr>}
     </>;
 }
 
 export default function Health({ loaderData }: Route.ComponentProps) {
-    const [queue, setQueue] = useState<HealthCheckQueueResponse>(loaderData.queue);
+    const [queue, setQueue] = useState<HealthCheckQueueResponse>({ items: [], totalCount: 0, uncheckedCount: 0 });
     const [history, setHistory] = useState<HealthCheckHistoryResponse>(loaderData.history);
     const [repaired, setRepaired] = useState<HealthCheckHistoryResponse>(loaderData.repaired);
     const [repairedOffset, setRepairedOffset] = useState(0);
     const [issueOffset, setIssueOffset] = useState(0);
     const [rechecks, setRechecks] = useState<Rechecks | null>(null);
     const [progressUnavailable, setProgressUnavailable] = useState(false);
-    const [recoveries, setRecoveries] = useState<Recovery[]>([]);
+    const [recoveries, setRecoveries] = useState<Recovery[]>(loaderData.recoveries);
     const [repairPreview, setRepairPreview] = useState<RecoveryPreview | null>(null);
     const [searchInput, setSearchInput] = useState("");
     const [search, setSearch] = useState("");
@@ -213,9 +128,14 @@ export default function Health({ loaderData }: Route.ComponentProps) {
     const [runNow, setRunNow] = useState(false);
     const [busy, setBusy] = useState(false);
     const [loading, setLoading] = useState(false);
+    const [queueVisible, setQueueVisible] = useState(false);
+    const [repairedVisible, setRepairedVisible] = useState(false);
+    const [repairedLoading, setRepairedLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [refresh, setRefresh] = useState(0);
-    const lastEventRefresh = useRef(0);
+    const lastEventRefresh = useRef(Date.now());
+    const snapshotKey = JSON.stringify({ offset, search, issueOffset, repairedOffset, queueVisible, repairedVisible, refresh });
+    const loadedSnapshot = useRef(snapshotKey);
 
     // Live file progress is lightweight and independent of the slower history/library refresh.
     useEffect(() => {
@@ -244,20 +164,12 @@ export default function Health({ loaderData }: Route.ComponentProps) {
     useEffect(() => {
         const controller = new AbortController();
         let timer: ReturnType<typeof setTimeout>;
-        const read = async <T,>(url: string): Promise<T> => {
-            const response = await fetch(url, { signal: controller.signal });
-            if (!response.ok) throw new Error(`Could not refresh health status (${response.status}).`);
-            return response.json();
-        };
         const update = async () => {
             try {
-                const [nextQueue, nextHistory, nextRepaired] = await Promise.all([
-                    read<HealthCheckQueueResponse>(`/api/get-health-check-queue?pageSize=30&offset=${offset}&search=${encodeURIComponent(search)}`),
-                    read<HealthCheckHistoryResponse>(`/api/get-health-check-history?pageSize=50&offset=${issueOffset}`),
-                    read<HealthCheckHistoryResponse>(`/api/get-health-check-history?pageSize=50&repairedOnly=true&offset=${repairedOffset}`),
-                ]);
+                const { queue: nextQueue, history: nextHistory, repaired: nextRepaired, recoveries: nextRecoveries } =
+                    await loadHealthSnapshot({ offset, search, issueOffset, repairedOffset, queueVisible, repairedVisible }, controller.signal);
                 if (controller.signal.aborted) return;
-                if (offset > 0 && offset >= nextQueue.totalCount) {
+                if (nextQueue && offset > 0 && offset >= nextQueue.totalCount) {
                     setOffset(Math.floor(Math.max(0, nextQueue.totalCount - 1) / 30) * 30);
                     return;
                 }
@@ -269,22 +181,29 @@ export default function Health({ loaderData }: Route.ComponentProps) {
                     setRepairedOffset(Math.floor(Math.max(0, nextRepaired.totalCount - 1) / 50) * 50);
                     return;
                 }
-                const nextRecoveries = await read<Recoveries>(`/api/health-recoveries?itemIds=${[...new Set([...nextHistory.items, ...nextRepaired.items].map(x => x.davItemId))].join(",")}`);
-                if (controller.signal.aborted) return;
-                setQueue(nextQueue); setHistory(nextHistory);
-                setRecoveries(nextRecoveries.items);
-                setRepaired(nextRepaired);
-                setSelected(current => new Set([...current].filter(id => nextQueue.items.some(item => item.id === id))));
-                setLoading(false);
+                if (nextQueue) {
+                    setQueue(nextQueue);
+                    setSelected(current => new Set([...current].filter(id => nextQueue.items.some(item => item.id === id))));
+                }
+                setHistory(nextHistory);
+                setRecoveries(nextRecoveries);
+                setRepaired(current => repairedVisible ? nextRepaired : { ...current, totalCount: nextRepaired.totalCount });
+                loadedSnapshot.current = snapshotKey;
+                setLoading(false); setRepairedLoading(false);
             } catch (e) {
-                if (!controller.signal.aborted) { setError(e instanceof Error ? e.message : "Health refresh failed."); setLoading(false); }
+                if (!controller.signal.aborted) {
+                    setError(e instanceof Error ? e.message : "Health refresh failed.");
+                    setLoading(false); setRepairedLoading(false);
+                }
             } finally {
                 if (!controller.signal.aborted) timer = setTimeout(update, 5000);
             }
         };
-        update();
+        // The loader already supplied this snapshot; don't immediately fetch it again.
+        if (loadedSnapshot.current === snapshotKey) timer = setTimeout(update, 5000);
+        else update();
         return () => { controller.abort(); clearTimeout(timer); };
-    }, [offset, search, refresh, repairedOffset, issueOffset]);
+    }, [offset, search, refresh, repairedOffset, issueOffset, queueVisible, repairedVisible, snapshotKey]);
 
     const onMessage = useCallback((topic: string) => {
         if (topic === "hs" && Date.now() - lastEventRefresh.current > 2000) {
@@ -292,10 +211,17 @@ export default function Health({ loaderData }: Route.ComponentProps) {
             setRefresh(x => x + 1);
         }
     }, []);
-    useEffect(() => connectWebsocket(ws => {
-        ws.onmessage = receiveMessage(onMessage);
-        ws.onopen = () => { ws.send(JSON.stringify({ hs: "event" })); setRefresh(x => x + 1); };
-    }), [onMessage]);
+    useEffect(() => {
+        let connected = false;
+        return connectWebsocket(ws => {
+            ws.onmessage = receiveMessage(onMessage);
+            ws.onopen = () => {
+                ws.send(JSON.stringify({ hs: "event" }));
+                if (connected) setRefresh(x => x + 1);
+                connected = true;
+            };
+        });
+    }, [onMessage]);
 
     const command = async (action: string, itemIds: string[], runId?: string) => {
         setBusy(true); setError(null);
@@ -338,6 +264,22 @@ export default function Health({ loaderData }: Route.ComponentProps) {
         } catch (e) { setError(e instanceof Error ? e.message : "Recovery request failed."); }
         finally { setBusy(false); }
     };
+    const dismissRecovery = async (resultId: string, runId: string) => {
+        if (busy || !window.confirm("Stop tracking this replacement? This does not cancel downloads in Arr.")) return;
+        setBusy(true); setError(null);
+        try {
+            const response = await fetch("/api/health-recoveries", {
+                method: "POST", headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "dismiss", resultId, previousRunId: runId }),
+            });
+            const result = await response.json();
+            if (!response.ok || result.status !== true)
+                throw new Error(result.error || "Could not dismiss replacement.");
+            setRecoveries(current => current.filter(job => job.runId !== runId));
+            setRefresh(value => value + 1);
+        } catch (e) { setError(e instanceof Error ? e.message : "Could not dismiss replacement."); }
+        finally { setBusy(false); }
+    };
     const changePage = (next: number) => { setOffset(next); setSelected(new Set()); setLoading(true); };
     const active = rechecks?.activeJob;
     return <div className={styles.container}>
@@ -376,8 +318,8 @@ export default function Health({ loaderData }: Route.ComponentProps) {
                     const recovery = recoveries.find(x => x.davItemId === item.davItemId);
                     const relatedRecoveries = recoveries.filter(x => x.scope === "Episode"
                         && !!item.nzbBlobId && x.sourceNzbId === item.nzbBlobId);
-                    return <HealthResultRow key={item.id} item={item} busy={busy} recovery={recovery}
-                        relatedRecoveries={relatedRecoveries} retryRecovery={repair}
+                    return <HealthResultRow key={item.id} item={item} busy={busy} recovery={recovery} revision={refresh}
+                        relatedRecoveries={relatedRecoveries} retryRecovery={repair} dismissRecovery={dismissRecovery}
                         recheck={() => command("enqueue", item.issueGroup?.fileIds ?? [item.davItemId])} recover={repair} />;
                 })}</tbody>
             </Table>
@@ -390,26 +332,39 @@ export default function Health({ loaderData }: Route.ComponentProps) {
                     onClick={() => setIssueOffset(issueOffset + 50)}>Next</Button>
             </div>
         </div>
-        <details className={styles.section}>
+        <details className={styles.section} open={repairedVisible} onToggle={event => {
+            const open = event.currentTarget.open;
+            if (open === repairedVisible) return;
+            setRepairedVisible(open);
+            if (open) setRepairedLoading(true);
+        }}>
             <summary>Repaired / replaced ({repaired.totalCount})</summary>
-
-            <Table responsive><thead><tr><th>NZB</th><th>Status</th><th>Action</th></tr></thead>
-                <tbody>{repaired.items.map(item => <HealthResultRow key={item.id} item={item} busy={busy}
+            {repairedVisible && <>
+            {repairedLoading && <p role="status">Loading replacements…</p>}
+            <Table responsive aria-busy={repairedLoading}><thead><tr><th>NZB</th><th>Status</th><th>Action</th></tr></thead>
+                <tbody>{!repairedLoading && repaired.items.map(item => <HealthResultRow key={item.id} item={item} busy={busy} revision={refresh}
                     recovery={recoveries.find(x => x.resultId === item.id) ?? recoveries.find(x => x.davItemId === item.davItemId)}
-                    recheck={() => {}} recover={() => {}} />)}</tbody>
+                    dismissRecovery={dismissRecovery} recheck={() => {}} recover={() => {}} />)}</tbody>
             </Table>
-            {repaired.items.length === 0 && <p>No confirmed replacements yet.</p>}
+            {!repairedLoading && repaired.items.length === 0 && <p>No confirmed replacements yet.</p>}
             <div className="d-flex gap-3 align-items-center">
-                <Button variant="outline-secondary" disabled={repairedOffset === 0}
-                    onClick={() => setRepairedOffset(Math.max(0, repairedOffset - 50))}>Previous</Button>
+                <Button variant="outline-secondary" disabled={repairedLoading || repairedOffset === 0}
+                    onClick={() => { setRepairedLoading(true); setRepairedOffset(Math.max(0, repairedOffset - 50)); }}>Previous</Button>
                 <span>{repaired.totalCount === 0 ? 0 : repairedOffset + 1}–{repairedOffset + repaired.items.length} of {repaired.totalCount}</span>
-                <Button variant="outline-secondary" disabled={repairedOffset + repaired.items.length >= repaired.totalCount}
-                    onClick={() => setRepairedOffset(repairedOffset + 50)}>Next</Button>
+                <Button variant="outline-secondary" disabled={repairedLoading || repairedOffset + repaired.items.length >= repaired.totalCount}
+                    onClick={() => { setRepairedLoading(true); setRepairedOffset(repairedOffset + 50); }}>Next</Button>
             </div>
+            </>}
         </details>
-        <details className={styles.section}>
+        <details className={styles.section} open={queueVisible} onToggle={event => {
+            const open = event.currentTarget.open;
+            if (open === queueVisible) return;
+            setQueueVisible(open);
+            if (open) setLoading(true);
+        }}>
             <summary>Find NZBs to recheck</summary>
-            <div className="mt-3">
+            {queueVisible && <div className="mt-3">
+                {loading && <p role="status">Loading files…</p>}
                 <Form className="d-flex gap-2 mb-3" onSubmit={e => {
                     e.preventDefault(); setSearch(searchInput); changePage(0); setRefresh(x => x + 1);
                 }}>
@@ -435,13 +390,13 @@ export default function Health({ loaderData }: Route.ComponentProps) {
                         <td style={{ overflowWrap: "anywhere" }}><NzbName path={item.path} /></td><td>{date(item.lastHealthCheck)}</td>
                     </tr>)}</tbody>
                 </Table>
-                {queue.items.length === 0 && <p>No matching files.</p>}
+                {!loading && queue.items.length === 0 && <p>No matching files.</p>}
                 <div className="d-flex gap-3 align-items-center">
                     <Button variant="outline-secondary" disabled={loading || offset === 0} onClick={() => changePage(Math.max(0, offset - 30))}>Previous</Button>
                     <span>{queue.totalCount === 0 ? 0 : offset + 1}–{offset + queue.items.length} of {queue.totalCount}</span>
                     <Button variant="outline-secondary" disabled={loading || offset + queue.items.length >= queue.totalCount} onClick={() => changePage(offset + 30)}>Next</Button>
                 </div>
-            </div>
+            </div>}
         </details>
     </div>;
 }

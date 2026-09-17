@@ -28,6 +28,7 @@ public sealed class HealthRecovery
     public string ExcludedTitlesJson { get; set; } = "[]";
 
     public static bool CanRetry(string state) => state is "Failed" or "NoMatch" or "Partial";
+    public static bool CanDismiss(string state) => state is "Attention" or "Failed" or "NoMatch" or "Partial";
     public static bool MustMonitor(string state) => state is "Submitting" or "Monitoring" or "Attention";
 
     public static void Configure(ModelBuilder b) => b.Entity<HealthRecovery>(e =>

@@ -1,4 +1,4 @@
-import { Form } from "react-bootstrap";
+import { Alert, Form } from "react-bootstrap";
 import styles from "./repairs.module.css";
 import { type Dispatch, type SetStateAction } from "react";
 import { isHealthSettingsValid } from "./health-settings";
@@ -53,7 +53,10 @@ export function RepairsSettings({ config, setNewConfig }: RepairsSettingsProps) 
         <hr />
         <Form.Check type="switch" id="health-auto-recovery" label="Automatic repairs"
             checked={automaticRepairs} onChange={e => set("repair.auto-recovery-enabled", String(e.target.checked))} />
-        <p className="mt-2">Delete damaged files and find replacements through Sonarr/Radarr.</p>
+        <Alert variant="warning" className="mt-2 py-2 small">
+            <strong>Warning:</strong> Repairs delete the existing library files through Sonarr/Radarr before
+            searching for replacements. If no replacement is found, the files remain unavailable.
+        </Alert>
         {automaticRepairs && <Form.Group className="mb-3" controlId="health-recovery-scope">
             <Form.Label>For season packs, replace</Form.Label>
             <Form.Select className={styles.input}

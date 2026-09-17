@@ -93,6 +93,20 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
         return job;
     }
 
+    public async Task<bool> DismissAsync(DavDatabaseContext db, Guid resultId, Guid runId, CancellationToken ct)
+    {
+        var job = await db.HealthRecoveries.SingleOrDefaultAsync(x => x.ResultId == resultId, ct);
+        if (job is null) return false;
+        if (job.RunId != runId)
+            throw new BadHttpRequestException("The replacement state changed. Refresh health checks before dismissing it.");
+        if (!HealthRecovery.CanDismiss(job.State))
+            throw new BadHttpRequestException("Only replacements that need attention or have stopped can be dismissed.");
+
+        db.HealthRecoveries.Remove(job);
+        await db.SaveChangesAsync(ct);
+        return true;
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         // Saved deletion targets make preparing/searching restartable without deleting new files.

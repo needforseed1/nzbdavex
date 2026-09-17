@@ -33,44 +33,6 @@
     white-space: nowrap;
 }
 
-.resultDetails {
-    padding: 16px;
-    border-left: 3px solid var(--bs-border-color);
-    background: var(--bs-tertiary-bg);
-}
-
-.resultDetails h4 {
-    font-size: 1rem;
-}
-
-.failureReason,
-.fileDetails dd {
-    overflow-wrap: anywhere;
-    white-space: pre-wrap;
-}
-
-.statsGrid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-    gap: 16px;
-    margin-block: 20px;
-}
-
-.statsGrid dt {
-    font-size: 0.8rem;
-    font-weight: 500;
-}
-
-.statsGrid dd {
-    font-size: 1.2rem;
-    margin: 4px 0 0;
-    color: var(--text-primary);
-}
-
-.fileDetails {
-    margin-bottom: 0;
-}
-
 .rowActions {
     display: flex;
     flex-wrap: wrap;

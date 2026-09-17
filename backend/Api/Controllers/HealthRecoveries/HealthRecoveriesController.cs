@@ -58,6 +58,16 @@ public sealed class HealthRecoveriesController(DavDatabaseClient db, HealthRecov
         {
             throw new BadHttpRequestException("A valid recovery request with file result IDs is required.");
         }
+        if (command.Action == "dismiss")
+        {
+            if (command.PreviousRunId is not { } runId)
+                throw new BadHttpRequestException("The replacement run ID is required for dismissal.");
+            var dismissed = await recovery.DismissAsync(db.Ctx, command.ResultId, runId, ct);
+            return Ok(new { Status = true, Dismissed = dismissed });
+        }
+        if (command.Action is not null)
+            throw new BadHttpRequestException("Unknown recovery action.");
+
         var jobsCreated = await recovery.EnqueueBatchAsync(db.Ctx, command.ResultId, command.ResultIds,
             command.Scope, command.PreviousRunId, ct);
         var items = jobsCreated.Select(job => View(job)).ToArray();
@@ -67,9 +77,9 @@ public sealed class HealthRecoveriesController(DavDatabaseClient db, HealthRecov
     internal static object View(HealthRecovery job, Guid? itemId = null) => new
     {
         DavItemId = itemId ?? job.DavItemId, job.SourceNzbId, job.Scope, job.ResultId, job.RunId, job.State, job.Message, job.ReleaseTitle,
-        CanRetry = HealthRecovery.CanRetry(job.State),
+        CanRetry = HealthRecovery.CanRetry(job.State), CanDismiss = HealthRecovery.CanDismiss(job.State),
     };
 
     public sealed record Command(Guid ResultId, Guid? PreviousRunId = null, string? Scope = null,
-        IReadOnlyList<Guid>? ResultIds = null);
+        IReadOnlyList<Guid>? ResultIds = null, string? Action = null);
 }

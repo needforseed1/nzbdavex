@@ -8,6 +8,10 @@ public class GetHealthCheckHistoryRequest
     public int PageSize { get; init; } = 20;
     public bool IncludeSuccessful { get; init; }
     public bool RepairedOnly { get; init; }
+    public bool SummaryOnly { get; init; }
+    public bool CountOnly { get; init; }
+    public bool IncludeStats { get; init; }
+    public Guid? ResultId { get; init; }
     public int Offset { get; init; }
     public CancellationToken CancellationToken { get; init; }
 
@@ -18,6 +22,15 @@ public class GetHealthCheckHistoryRequest
         IncludeSuccessful = string.Equals(context.GetQueryParam("includeSuccessful"), "true", StringComparison.OrdinalIgnoreCase);
 
         RepairedOnly = string.Equals(context.GetQueryParam("repairedOnly"), "true", StringComparison.OrdinalIgnoreCase);
+        SummaryOnly = string.Equals(context.GetQueryParam("summaryOnly"), "true", StringComparison.OrdinalIgnoreCase);
+        CountOnly = string.Equals(context.GetQueryParam("countOnly"), "true", StringComparison.OrdinalIgnoreCase);
+        IncludeStats = !string.Equals(context.GetQueryParam("includeStats"), "false", StringComparison.OrdinalIgnoreCase);
+        if (context.GetQueryParam("resultId") is { } resultIdParam)
+        {
+            if (!Guid.TryParse(resultIdParam, out var resultId) || resultId == Guid.Empty)
+                throw new BadHttpRequestException("resultId must be a non-empty GUID");
+            ResultId = resultId;
+        }
         if (context.GetQueryParam("offset") is { } offsetParam)
         {
             if (!int.TryParse(offsetParam, out var offset) || offset < 0)

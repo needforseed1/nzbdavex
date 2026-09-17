@@ -59,13 +59,11 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
     const [progress, setProgress] = useState<string | null>(null);
     const [isFetching, setIsFetching] = useState<boolean>(false);
     const [run, setRun] = useState<CleanupRun | null>(null);
-    const [hasReviewed, setHasReviewed] = useState<boolean>(false);
     const [error, setError] = useState<string | null>(null);
 
     const libraryDir = savedConfig["media.library-dir"];
     const canStartScan = !!libraryDir && connected && !isFetching;
-    const canReview = !!run && !isFetching;
-    const canDelete = !!run && hasReviewed && run.state === "Ready" && run.candidateCount > 0 && !isFetching;
+    const canDelete = !!run && run.state === "Ready" && run.candidateCount > 0 && !isFetching;
     const auditUrl = run
         ? `/api/remove-unlinked-files/audit?runId=${encodeURIComponent(run.runId)}`
         : null;
@@ -83,37 +81,20 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
         setError(null);
         setProgress(null);
         setRun(null);
-        setHasReviewed(false);
         try {
             const response = await fetch("/api/remove-unlinked-files/dry-run", { method: "POST" });
             const payload = await readCleanupResponse(response);
             setRun(payload.run!);
         } catch (requestError) {
-            setError(requestError instanceof Error ? requestError.message : "Dry-run failed.");
+            setError(requestError instanceof Error ? requestError.message : "Scan failed.");
         } finally {
             setIsFetching(false);
         }
     }, []);
 
-    const onReview = useCallback(async () => {
-        if (!auditUrl) return;
-        setIsFetching(true);
-        setError(null);
-        try {
-            const response = await fetch(auditUrl);
-            const payload = await readCleanupResponse(response);
-            setRun(payload.run!);
-            setHasReviewed(true);
-        } catch (requestError) {
-            setError(requestError instanceof Error ? requestError.message : "Could not load the audit.");
-        } finally {
-            setIsFetching(false);
-        }
-    }, [auditUrl]);
-
     const onDeleteReviewed = useCallback(async () => {
         if (!run || !canDelete) return;
-        if (!window.confirm(`Delete up to ${run.candidateCount} files from reviewed dry-run ${run.runId}?`)) return;
+        if (!window.confirm(`Remove up to ${run.candidateCount} orphaned files from this scan?`)) return;
 
         const reviewedRunId = run.runId;
         setIsFetching(true);
@@ -124,7 +105,6 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
                 { method: "POST" });
             const payload = await readCleanupResponse(response);
             setRun(payload.run!);
-            setHasReviewed(true);
         } catch (requestError) {
             const failedRun = requestError instanceof Error && "run" in requestError
                 ? (requestError as Error & { run?: CleanupRun }).run
@@ -136,11 +116,11 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
         }
     }, [run, canDelete]);
 
-    const auditText = run && hasReviewed
+    const auditText = run
         ? run.candidates.map(candidate => {
             const detail = candidate.reason ? ` — ${candidate.reason}` : "";
             return `${candidate.outcome}: ${candidate.path} [${candidate.davItemId}]${detail}`;
-        }).join("\n") || "This dry-run found no deletion candidates."
+        }).join("\n") || "No orphaned files found."
         : null;
 
     return (
@@ -167,45 +147,33 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
                                 onClick={onDryRun}
                                 disabled={!canStartScan}
                             >
-                                {isFetching && !run ? "⌛ Scanning..." : "1. Scan / Dry Run"}
+                                {isFetching && !run ? "Scanning…" : "Scan"}
                             </Button>
                             {run && <span>
-                                Dry-run <code>{run.runId}</code> found {run.candidateCount} candidate{run.candidateCount === 1 ? "" : "s"}.
+                                Found {run.candidateCount} candidate{run.candidateCount === 1 ? "" : "s"}.
                             </span>}
                         </div>
 
                         {run &&
-                            <div className={styles.run}>
-                                <Button variant="primary" onClick={onReview} disabled={!canReview}>
-                                    2. Review Audit
-                                </Button>
-                                {auditUrl && <a href={auditUrl} target="_blank" rel="noreferrer">Open run-specific JSON</a>}
-                            </div>
-                        }
-
-                        {run && hasReviewed &&
-                            <>
+                            <section aria-label="Audit report">
                                 <div className={styles.auditSummary}>
                                     State: {run.state}. Candidates: {run.candidateCount}. Deleted: {run.deletedCount}. Skipped: {run.skippedCount}.
+                                    {auditUrl && <> <a href={auditUrl} target="_blank" rel="noreferrer">JSON</a></>}
                                 </div>
                                 <pre className={styles.audit}>{auditText}</pre>
-                            </>
+                            </section>
                         }
 
-                        {run && hasReviewed && run.state === "Ready" && run.candidateCount > 0 &&
+                        {run && run.state === "Ready" && run.candidateCount > 0 &&
                             <Alert className={styles.alert} variant="danger">
-                                <strong>Destructive step</strong>
-                                <ul className={styles.list}>
-                                    <li className={styles["list-item"]}>Only IDs listed in this reviewed dry-run can be deleted.</li>
-                                    <li className={styles["list-item"]}>Each candidate is rechecked against current database state and a fresh library-link scan.</li>
-                                </ul>
+                                <div>Only files in this report will be removed, after a fresh safety check.</div>
                                 <Button
                                     className={styles.deleteButton}
                                     variant="danger"
                                     onClick={onDeleteReviewed}
                                     disabled={!canDelete}
                                 >
-                                    3. Delete Reviewed Files
+                                    {isFetching ? "Removing…" : "Remove orphaned files"}
                                 </Button>
                             </Alert>
                         }
@@ -216,11 +184,7 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
 
                     <Form.Text id="cleanup-task-progress-help" muted>
                         <br />
-                        Dry-run finds unlinked files and saves a reviewable deletion list. Deletion is limited to that
-                        list and rechecks links, History, and file eligibility first.
-                        <br />
-                        <br />
-                        Files in History are protected. A dry-run can be used for deletion only once.
+                        Scanning does not delete files. Removal uses this scan once and protects files in History.
                     </Form.Text>
                 </Form.Group>
             </div>
