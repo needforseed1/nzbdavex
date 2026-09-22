@@ -1,3 +1,4 @@
+using System.Net;
 using NzbWebDAV.Clients.Plex;
 using NzbWebDAV.Config;
 using NzbWebDAV.Services;
@@ -7,6 +8,116 @@ namespace NzbWebDAV.Tests.Services;
 
 public class PlexReadAttributionMonitorTests
 {
+    [Theory]
+    [InlineData("/")]
+    [InlineData("/status/sessions")]
+    public async Task TransportTimeoutMarksDisconnectedAndTheNextPollRecovers(string failurePath)
+    {
+        var config = EnabledConfig();
+        var failNext = false;
+        using var client = new PlexClient(new PollHandler((request, _) =>
+        {
+            if (failNext && request.RequestUri!.AbsolutePath == failurePath)
+            {
+                failNext = false;
+                // HttpClient reports its own timeout as cancellation even
+                // though the caller's cancellation token remains active.
+                return Task.FromException<HttpResponseMessage>(new TaskCanceledException(
+                    "Plex poll timed out.", new TimeoutException()));
+            }
+            return Task.FromResult(EmptyPlexResponse());
+        }));
+        using var monitor = new PlexReadAttributionMonitor(config, client, new PlexPathResolver(config));
+        using var stopping = new CancellationTokenSource();
+
+        if (failurePath == "/status/sessions")
+        {
+            await monitor.PollOnceAsync(stopping.Token);
+            Assert.True(monitor.GetStatus().Connected);
+        }
+        failNext = true;
+
+        await monitor.PollOnceAsync(stopping.Token);
+
+        Assert.False(stopping.IsCancellationRequested);
+        Assert.True(monitor.GetStatus().Enabled);
+        Assert.False(monitor.GetStatus().Connected);
+        Assert.Equal("Plex poll timed out.", monitor.GetStatus().LastError);
+
+        await monitor.PollOnceAsync(stopping.Token);
+
+        Assert.True(monitor.GetStatus().Connected);
+        Assert.Null(monitor.GetStatus().LastError);
+        Assert.NotNull(monitor.GetStatus().LastSuccessfulPollAt);
+    }
+
+    [Fact]
+    public async Task HostCancellationEscapesWithoutBeingReportedAsAPlexFailure()
+    {
+        var config = EnabledConfig();
+        using var stopping = new CancellationTokenSource();
+        using var client = new PlexClient(new PollHandler((_, cancellationToken) =>
+        {
+            stopping.Cancel();
+            return Task.FromCanceled<HttpResponseMessage>(cancellationToken);
+        }));
+        using var monitor = new PlexReadAttributionMonitor(config, client, new PlexPathResolver(config));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => monitor.PollOnceAsync(stopping.Token));
+
+        Assert.True(stopping.IsCancellationRequested);
+        Assert.Null(monitor.GetStatus().LastError);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReplacingALibraryLinkAttributesSubsequentPlaybackToItsNewTarget(bool strm)
+    {
+        var directory = Directory.CreateTempSubdirectory("nzbdavex-plex-attribution-");
+        var mediaPath = Path.Combine(directory.FullName, strm ? "movie.strm" : "movie.mkv");
+        var oldId = Guid.NewGuid();
+        var newId = Guid.NewGuid();
+        try
+        {
+            void WriteTarget(Guid id)
+            {
+                var target = $"/mount/.ids/{id}";
+                if (strm)
+                    File.WriteAllText(mediaPath, $"http://nzbdav{target}");
+                else
+                    File.CreateSymbolicLink(mediaPath, target);
+            }
+
+            WriteTarget(oldId);
+            using var client = new PlexClient();
+            using var monitor = CreateMonitor(client);
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var server = new PlexServerInfo("Plex", "1", "server");
+            var session = new PlexSessionObservation
+            {
+                SessionKey = "session", State = "playing", MediaPartPath = mediaPath,
+            };
+            monitor.RecordSessions([session], server, now);
+            Assert.NotNull(monitor.MatchLive(oldId, "rclone/v1.75", now));
+
+            File.Delete(mediaPath);
+            WriteTarget(newId);
+            var replacedAt = now + 20_000;
+            monitor.RecordSessions([session], server, replacedAt);
+
+            Assert.NotNull(monitor.MatchLive(newId, "rclone/v1.75", replacedAt));
+            Assert.Null(monitor.MatchLive(oldId, "rclone/v1.75", replacedAt));
+            Assert.Equal("exact-path", monitor.Match(
+                replacedAt, replacedAt + 1_000, newId, "rclone/v1.75")?.Confidence);
+            Assert.Null(monitor.Match(replacedAt, replacedAt + 1_000, oldId, "rclone/v1.75"));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData("library.update.section", "Updating Movies", null, "library-scan")]
     [InlineData("library.scan", "Scanning library", null, "library-scan")]
@@ -414,5 +525,30 @@ public class PlexReadAttributionMonitorTests
             config,
             client,
             new PlexPathResolver(config));
+    }
+
+    private static ConfigManager EnabledConfig()
+    {
+        var config = new ConfigManager();
+        config.ApplyChanges(new Dictionary<string, string?>
+        {
+            ["plex.enabled"] = "true",
+            ["plex.base-url"] = "http://plex:32400",
+            ["plex.token"] = "test-token",
+        });
+        return config;
+    }
+
+    private static HttpResponseMessage EmptyPlexResponse() => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent("""{"MediaContainer":{"machineIdentifier":"server"}}"""),
+    };
+
+    private sealed class PollHandler(
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken) => respond(request, cancellationToken);
     }
 }

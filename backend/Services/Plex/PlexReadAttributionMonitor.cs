@@ -56,8 +56,6 @@ public sealed class PlexReadAttributionMonitor(
     private readonly object _gate = new();
     private readonly List<AttributionSample> _samples = [];
     private readonly Dictionary<Guid, (long StartedAt, long LastSeen)> _retainedReads = [];
-    private readonly Dictionary<string, Guid> _pathCache =
-        new(StringComparer.Ordinal);
     private PlexMonitorStatus _status = new(false, false, null, null, null, null);
     private string? _endpointKey;
     private PlexServerInfo _server = new(null, null, null);
@@ -233,7 +231,7 @@ public sealed class PlexReadAttributionMonitor(
             : (baseUrl, token, $"{baseUrl}\n{token}");
     }
 
-    private async Task PollOnceAsync(CancellationToken cancellationToken)
+    internal async Task PollOnceAsync(CancellationToken cancellationToken)
     {
         var enabled = configManager.IsPlexEnabled();
         var baseUrl = configManager.GetPlexBaseUrl();
@@ -306,7 +304,8 @@ public sealed class PlexReadAttributionMonitor(
             await PollActivitiesAsync(baseUrl, token, _server, cancellationToken)
                 .ConfigureAwait(false);
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (e is not OperationCanceledException
+                                  || !cancellationToken.IsCancellationRequested)
         {
             lock (_gate)
                 _status = _status with
@@ -392,7 +391,9 @@ public sealed class PlexReadAttributionMonitor(
                 session.PlayerMachineIdentifier ?? "unknown-player"),
             Source = "session",
             Purpose = ClassifySession(session),
-            DavItemId = ResolvePath(session.MediaPartPath),
+            // Library symlinks and STRM files can be replaced under the same
+            // path, so resolve their current target on every observation.
+            DavItemId = pathResolver.ResolveDavItemId(session.MediaPartPath),
             ViewOffsetMs = session.ViewOffsetMs,
             Product = CombineVersion(session.Product, session.PlayerVersion),
             Player = session.PlayerTitle,
@@ -478,17 +479,6 @@ public sealed class PlexReadAttributionMonitor(
                               || text.Contains("music")
                               || text.Contains("photo"));
         return libraryType || libraryText ? "library-scan" : null;
-    }
-
-    private Guid? ResolvePath(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path)) return null;
-        if (_pathCache.TryGetValue(path, out var cached)) return cached;
-        var resolved = pathResolver.ResolveDavItemId(path);
-        // Cache only identities we proved. A path can become resolvable after
-        // Plex first exposes it, so a transient miss must not last forever.
-        if (resolved is { } id) _pathCache[path] = id;
-        return resolved;
     }
 
     private void AddSamples(IEnumerable<AttributionSample> samples, long now)
@@ -691,7 +681,6 @@ public sealed class PlexReadAttributionMonitor(
     {
         _endpointKey = null;
         _server = new(null, null, null);
-        _pathCache.Clear();
         _activityEndpointUnsupported = false;
         _loggedSessionFailure = false;
         _loggedActivityFailure = false;
