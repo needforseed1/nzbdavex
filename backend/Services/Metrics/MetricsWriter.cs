@@ -38,6 +38,8 @@ public class MetricsWriter : BackgroundService
     private readonly MetricQueue<FailoverMiss> _failoverMisses = new();
     private Batch? _pending;
     private long _lastFlushLagMs;
+    private readonly object _shutdownLock = new();
+    private Task? _shutdownDrain;
 
     public MetricsStats Stats => new(
         QueuedFetches: _fetches.Count,
@@ -79,6 +81,38 @@ public class MetricsWriter : BackgroundService
             }
         }
 
+        await DrainAsync().ConfigureAwait(false);
+    }
+
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        await base.StopAsync(cancellationToken).ConfigureAwait(false);
+        // Startup can be cancelled before the background worker ever runs its
+        // drain. Once it has stopped, shutdown still owns the queued records.
+        // If the stop deadline expired with a flush in flight, let that worker
+        // finish its own drain instead of starting a concurrent database write.
+        if (ExecuteTask is { IsCompleted: false }) return;
+        Task drain;
+        lock (_shutdownLock)
+        {
+            if (_shutdownDrain is null && !cancellationToken.IsCancellationRequested)
+                _shutdownDrain = Task.Run(DrainAsync);
+            drain = _shutdownDrain ?? Task.CompletedTask;
+        }
+        try
+        {
+            // SQLite may do synchronous work before yielding. Run the fallback
+            // separately so the host's stop deadline still bounds this await.
+            await drain.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // As with the worker drain, finish the write in the background.
+        }
+    }
+
+    private async Task DrainAsync()
+    {
         // Best-effort drain on shutdown so we don't lose the trailing batch.
         try
         {

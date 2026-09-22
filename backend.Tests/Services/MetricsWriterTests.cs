@@ -52,8 +52,10 @@ public class MetricsWriterTests
         Assert.Equal(0, writer.Stats.DroppedFetches);
     }
 
-    [Fact]
-    public async Task ShutdownDrainsMoreThanOneBatch()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShutdownDrainsMoreThanOneBatch(bool cancelStartup)
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();
@@ -62,13 +64,73 @@ public class MetricsWriterTests
         using var writer = new MetricsWriter(() => new MetricsDbContext(options));
         for (var i = 0; i < 4_001; i++) writer.RecordEvent(new MetricEvent { At = i, Kind = "test" });
 
-        await writer.StartAsync(CancellationToken.None);
+        using var startup = new CancellationTokenSource();
+        if (cancelStartup) startup.Cancel();
+        await writer.StartAsync(startup.Token);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         await writer.StopAsync(timeout.Token);
 
         await using var verify = new MetricsDbContext(options);
         Assert.Equal(4_001, await verify.MetricEvents.CountAsync());
         Assert.Equal(0, writer.Stats.QueuedEvents);
+    }
+
+    [Fact]
+    public async Task ExpiredShutdownDoesNotStartAFallbackDatabaseWrite()
+    {
+        var contextsCreated = 0;
+        using var writer = new MetricsWriter(() =>
+        {
+            contextsCreated++;
+            throw new InvalidOperationException("The stop deadline has expired.");
+        });
+        writer.RecordEvent(new MetricEvent { Kind = "test" });
+        await writer.StartAsync(new CancellationToken(canceled: true));
+
+        await writer.StopAsync(new CancellationToken(canceled: true));
+
+        Assert.Equal(0, contextsCreated);
+        Assert.Equal(1, writer.Stats.QueuedEvents);
+    }
+
+    [Fact]
+    public async Task StopDeadlineDoesNotWaitForOrDuplicateAnInFlightFallbackDrain()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<MetricsDbContext>().UseSqlite(connection).Options;
+        await using (var setup = new MetricsDbContext(options)) await setup.Database.EnsureCreatedAsync();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var contextsCreated = 0;
+        using var writer = new MetricsWriter(() =>
+        {
+            Interlocked.Increment(ref contextsCreated);
+            entered.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException("Test drain was not released.");
+            return new MetricsDbContext(options);
+        });
+        writer.RecordEvent(new MetricEvent { Kind = "test" });
+        await writer.StartAsync(new CancellationToken(canceled: true));
+        using var stopping = new CancellationTokenSource();
+        try
+        {
+            var stop = writer.StopAsync(stopping.Token);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            stopping.Cancel();
+            await stop.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(1, writer.Stats.QueuedEvents);
+        }
+        finally
+        {
+            release.Set();
+            await writer.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Equal(1, contextsCreated);
+        Assert.Equal(0, writer.Stats.QueuedEvents);
+        await using var verify = new MetricsDbContext(options);
+        Assert.Equal(1, await verify.MetricEvents.CountAsync());
     }
 
     [Fact]
