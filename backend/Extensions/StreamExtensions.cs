@@ -1,4 +1,5 @@
 ﻿using System.Buffers;
+using NzbWebDAV.Services;
 using NzbWebDAV.Streams;
 
 namespace NzbWebDAV.Extensions;
@@ -13,6 +14,7 @@ public static class StreamExtensions
     public static async Task DiscardBytesAsync(this Stream stream, long count, CancellationToken ct = default)
     {
         if (count == 0) return;
+        using var zeroFillScope = new PlaybackZeroFillScope(discard: true);
         var remaining = count;
         var throwaway = ArrayPool<byte>.Shared.Rent(1024);
         try

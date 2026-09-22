@@ -158,10 +158,7 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
                     throw;
                 }
 
-                return ZeroFillSegment(
-                    "Article {SegmentId} missing on all providers. Zero-filling {Bytes} bytes to keep playback alive.",
-                    e.SegmentId,
-                    e);
+                return ZeroFillSegment(e.SegmentId, e);
             }
             catch (Exception e) when (!cancellationToken.IsCancellationRequested)
             {
@@ -180,9 +177,7 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
                     throw;
                 }
 
-                return ZeroFillSegment(
-                    "Segment {SegmentId} unavailable after retries. Zero-filling {Bytes} bytes to keep playback alive.",
-                    segmentId, e);
+                return ZeroFillSegment(segmentId, e);
             }
         }
     }
@@ -269,9 +264,7 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
         if (_failFastOnFirstSegment && isFirstSegment)
             throw new UsenetArticleNotFoundException(result.SegmentId);
 
-        return ZeroFillSegment(
-            "Article {SegmentId} missing on all providers. Zero-filling {Bytes} bytes to keep playback alive.",
-            result.SegmentId);
+        return ZeroFillSegment(result.SegmentId);
     }
 
     /// <summary>
@@ -295,17 +288,12 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
                     .DecodedBodyAsync(segmentId, cancellationToken)
                     .ConfigureAwait(false);
                 if (response.Stream is null)
-                    return ZeroFillSegment(
-                        "Article {SegmentId} missing on all providers. Zero-filling {Bytes} bytes to keep playback alive.",
-                        segmentId);
+                    return ZeroFillSegment(segmentId);
                 return await DrainSegmentAsync(response.Stream, cancellationToken).ConfigureAwait(false);
             }
             catch (UsenetArticleNotFoundException e)
             {
-                return ZeroFillSegment(
-                    "Article {SegmentId} missing on all providers. Zero-filling {Bytes} bytes to keep playback alive.",
-                    segmentId,
-                    e);
+                return ZeroFillSegment(segmentId, e);
             }
             catch (Exception e) when (!cancellationToken.IsCancellationRequested)
             {
@@ -313,9 +301,7 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
             }
         }
 
-        return ZeroFillSegment(
-            "Segment {SegmentId} failed to materialize. Zero-filling {Bytes} bytes to keep playback alive.",
-            segmentId, cause);
+        return ZeroFillSegment(segmentId, cause);
     }
 
     /// <summary>
@@ -343,20 +329,10 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
             segmentId, attempt);
     }
 
-    private Stream ZeroFillSegment(string messageTemplate, string segmentId, Exception? exception = null)
+    private Stream ZeroFillSegment(string segmentId, Exception? exception = null)
     {
         var fill = _expectedSegmentSize > 0 ? _expectedSegmentSize : 1;
-        if (_playbackDiagnostics is not null)
-        {
-            // One structured Warning is enough. Logging here as well would emit
-            // two warnings for every missing article.
-            _playbackDiagnostics.RecordZeroFill(segmentId, fill, exception);
-        }
-        else if (exception == null)
-            Log.Warning(messageTemplate, segmentId, fill);
-        else
-            Log.Warning(exception, messageTemplate, segmentId, fill);
-        return new MemoryStream(new byte[fill], writable: false);
+        return new ZeroFilledSegmentStream(fill, segmentId, _playbackDiagnostics, exception);
     }
 
     private async Task<Stream> DrainSegmentAsync(Stream source, CancellationToken cancellationToken)

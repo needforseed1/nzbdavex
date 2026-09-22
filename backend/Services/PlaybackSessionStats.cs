@@ -70,10 +70,10 @@ public class PlaybackSessionStats
             accumulator.EndWait(isUpstream);
     }
 
-    public void RecordZeroFill(Guid sessionId, long bytes)
+    public void RecordZeroFill(Guid sessionId, long bytes, bool isNewSegment = true)
     {
         var accumulator = _sessions.GetOrAdd(sessionId, _ => new Accumulator());
-        accumulator.RecordZeroFill(bytes);
+        accumulator.RecordZeroFill(bytes, isNewSegment);
     }
 
     public void RecordBodyStallRecovery(Guid sessionId)
@@ -199,12 +199,12 @@ public class PlaybackSessionStats
             }
         }
 
-        public void RecordZeroFill(long bytes)
+        public void RecordZeroFill(long bytes, bool isNewSegment)
         {
             lock (_lock)
             {
                 LastFoldAt = DateTimeOffset.UtcNow;
-                _metrics.RecordZeroFill(bytes);
+                _metrics.RecordZeroFill(bytes, isNewSegment);
             }
         }
 

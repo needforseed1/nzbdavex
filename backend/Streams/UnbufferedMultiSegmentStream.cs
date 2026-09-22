@@ -1,7 +1,6 @@
 using NzbWebDAV.Clients.Usenet;
 using NzbWebDAV.Exceptions;
 using NzbWebDAV.Services;
-using Serilog;
 using UsenetSharp.Streams;
 
 namespace NzbWebDAV.Streams;
@@ -51,13 +50,7 @@ public class UnbufferedMultiSegmentStream : FastReadOnlyNonSeekableStream
                 {
                     CompleteUpstreamOperation();
                     var fill = _expectedSegmentSize > 0 ? _expectedSegmentSize : 1;
-                    if (_playbackDiagnostics is not null)
-                        _playbackDiagnostics.RecordZeroFill(e.SegmentId, fill, e);
-                    else
-                        Log.Warning(
-                            "Article {SegmentId} missing on all providers. Zero-filling {Bytes} bytes to keep playback alive.",
-                            e.SegmentId, fill);
-                    _stream = new MemoryStream(new byte[fill], writable: false);
+                    _stream = new ZeroFilledSegmentStream(fill, e.SegmentId, _playbackDiagnostics, e);
                 }
                 catch
                 {

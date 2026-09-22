@@ -137,18 +137,19 @@ internal sealed class PlaybackRequestDiagnostics
     }
 
     /// <summary>
-    /// Bytes that were never retrieved and were served as zeros to keep the
-    /// stream alive. The player saw corrupt content: this is the one counter on
-    /// the request that means the data itself was wrong, not merely late.
+    /// Bytes consumed as zeros to keep the stream alive. Playback transfers
+    /// defer these reports until the downstream write succeeds. Partial reads
+    /// add bytes but count a given substituted segment only on its first read.
     /// </summary>
     public void RecordZeroFill(
         string segmentId,
         long bytes,
-        Exception? exception = null)
+        Exception? exception = null,
+        bool isNewSegment = true)
     {
-        _metrics.RecordZeroFill(bytes);
-        _sessionStats?.RecordZeroFill(SessionId, bytes);
-        _logger.ZeroFill(segmentId, bytes, CurrentOffset, exception);
+        _metrics.RecordZeroFill(bytes, isNewSegment);
+        _sessionStats?.RecordZeroFill(SessionId, bytes, isNewSegment);
+        if (isNewSegment) _logger.ZeroFill(segmentId, bytes, CurrentOffset, exception);
     }
 
     /// <summary>

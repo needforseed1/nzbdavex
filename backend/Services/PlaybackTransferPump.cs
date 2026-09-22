@@ -59,6 +59,7 @@ internal static class PlaybackTransferPump
 
         while (bytesToRead > 0)
         {
+            using var zeroFilledReads = new PlaybackZeroFillScope();
             var requestedBytes = (int)Math.Min(bytesToRead, buffer.Length);
             // Sampled before each wait, so a stall reports the buffer that caused
             // it rather than the one the producer refilled while it was stuck.
@@ -158,6 +159,7 @@ internal static class PlaybackTransferPump
             diagnostics.EndWait(isUpstream: false, downstreamReportedMs);
             writeTimer.Stop();
 
+            zeroFilledReads.Commit();
             position += bytesRead;
             diagnostics.RecordTransfer(
                 bytesRead,

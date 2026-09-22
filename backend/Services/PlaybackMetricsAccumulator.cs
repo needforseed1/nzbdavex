@@ -133,11 +133,11 @@ internal sealed class PlaybackMetricsAccumulator
         }
     }
 
-    public void RecordZeroFill(long bytes)
+    public void RecordZeroFill(long bytes, bool isNewSegment = true)
     {
         lock (_lock)
         {
-            _zeroFilledSegments++;
+            if (isNewSegment) _zeroFilledSegments++;
             _zeroFilledBytes += Math.Max(0, bytes);
         }
     }
