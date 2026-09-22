@@ -95,16 +95,34 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
 
     public async Task<bool> DismissAsync(DavDatabaseContext db, Guid resultId, Guid runId, CancellationToken ct)
     {
-        var job = await db.HealthRecoveries.SingleOrDefaultAsync(x => x.ResultId == resultId, ct);
-        if (job is null) return false;
-        if (job.RunId != runId)
-            throw new BadHttpRequestException("The replacement state changed. Refresh health checks before dismissing it.");
-        if (!HealthRecovery.CanDismiss(job.State))
-            throw new BadHttpRequestException("Only replacements that need attention or have stopped can be dismissed.");
+        await _mutation.WaitAsync(ct);
+        try
+        {
+            var job = await db.HealthRecoveries.SingleOrDefaultAsync(x => x.ResultId == resultId, ct);
+            if (job is null) return false;
+            if (job.RunId != runId)
+                throw new BadHttpRequestException("The replacement state changed. Refresh health checks before dismissing it.");
+            if (!HealthRecovery.CanDismiss(job.State))
+                throw new BadHttpRequestException("Only replacements that need attention or have stopped can be dismissed.");
 
-        db.HealthRecoveries.Remove(job);
-        await db.SaveChangesAsync(ct);
-        return true;
+            var dismissal = await db.HealthRecoveryDismissals.FindAsync([job.DavItemId], ct);
+            if (dismissal is null)
+            {
+                dismissal = new HealthRecoveryDismissal
+                    { DavItemId = job.DavItemId, SourceNzbId = job.SourceNzbId, Scope = job.Scope };
+                db.HealthRecoveryDismissals.Add(dismissal);
+            }
+            // A later manual episode repair must not erase an earlier whole-source dismissal.
+            dismissal.SourceNzbId ??= job.SourceNzbId;
+            if (dismissal.Scope == "Episode") dismissal.Scope = job.Scope;
+            dismissal.DismissedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            // Save the automatic-enrollment exclusion and remove the visible recovery atomically.
+            // Explicit manual recovery does not consult this marker.
+            db.HealthRecoveries.Remove(job);
+            await db.SaveChangesAsync(ct);
+            return true;
+        }
+        finally { _mutation.Release(); }
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)

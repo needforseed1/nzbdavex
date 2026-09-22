@@ -38,6 +38,10 @@ public sealed partial class HealthRecoveryService
             var sourceId = await db.Items.Where(x => x.Id == anchor.DavItemId && x.HistoryItemId == null)
                 .Select(x => x.NzbBlobId).SingleOrDefaultAsync(ct) ?? anchorJob?.SourceNzbId
                 ?? throw new BadHttpRequestException("The original NZB identity is unavailable. Refresh health checks.");
+            // Recheck under the mutation lock: a candidate list may predate a manual dismissal.
+            if (automatic && await db.HealthRecoveryDismissals.AnyAsync(x => x.DavItemId == anchor.DavItemId
+                    || (x.SourceNzbId == sourceId && (x.Scope != "Episode" || scope == "season-pack")), ct))
+                throw new BadHttpRequestException("Automatic repair was dismissed for this scope. A new repair must be requested manually.");
             if (savedAnchor is null && (anchor.Result != HealthCheckResult.HealthResult.Unhealthy
                 || !await HealthCheckQueries.LatestResults(db.HealthCheckResults).AnyAsync(x => x.Id == anchorResultId, ct)))
                 throw new BadHttpRequestException("The health verdict changed. Refresh the repair choices.");
@@ -118,11 +122,12 @@ public sealed partial class HealthRecoveryService
         if (!config.IsAutomaticHealthRecoveryEnabled() || config.GetArrConfig().GetInstanceCount() == 0
             || config.GetLibraryDir() is null) return 0;
         var scope = config.GetHealthRecoveryScope();
+        var episodeConflicts = db.HealthRecoveries.Where(x => x.Scope == "Episode" && x.State != "Replaced")
+            .Select(x => x.SourceNzbId)
+            .Concat(db.HealthRecoveryDismissals.Where(x => x.Scope == "Episode").Select(x => x.SourceNzbId));
         var overlappingSources = scope == "season-pack"
-            ? await (from job in db.HealthRecoveries
-                join name in db.NzbNames on job.SourceNzbId equals name.Id
-                where job.Scope == "Episode" && job.State != "Replaced"
-                select new { name.Id, name.FileName }).Distinct().ToListAsync(ct)
+            ? await db.NzbNames.Where(x => episodeConflicts.Contains(x.Id))
+                .Select(x => new { x.Id, x.FileName }).ToListAsync(ct)
             : [];
         var blockedSeasons = overlappingSources.Where(x => FilenameMatcher.ParseEpisode(x.FileName) is { Episode: null })
             .Select(x => x.Id).ToArray();
@@ -135,6 +140,8 @@ public sealed partial class HealthRecoveryService
                     && !blockedSeasons.Contains(file.NzbBlobId.Value)
                     && !db.HealthRecoveries.Any(job => job.DavItemId == file.Id
                         || (job.SourceNzbId == file.NzbBlobId && job.Scope != "Episode"))
+                    && !db.HealthRecoveryDismissals.Any(dismissal => dismissal.DavItemId == file.Id
+                        || (dismissal.SourceNzbId == file.NzbBlobId && dismissal.Scope != "Episode"))
                 orderby result.CreatedAt, result.Id
                 select new { result.Id, file.NzbBlobId }).Take(100).ToListAsync(ct);
         var queued = new HashSet<Guid>();

@@ -39,6 +39,7 @@ public sealed class DavDatabaseContext : DbContext
     public DbSet<HealthCheckResult> HealthCheckResults => Set<HealthCheckResult>();
     public DbSet<HealthCheckJob> HealthCheckJobs => Set<HealthCheckJob>();
     public DbSet<HealthRecovery> HealthRecoveries => Set<HealthRecovery>();
+    public DbSet<HealthRecoveryDismissal> HealthRecoveryDismissals => Set<HealthRecoveryDismissal>();
     public DbSet<HealthRecoveryDownloadVerification> HealthRecoveryDownloadVerifications => Set<HealthRecoveryDownloadVerification>();
     public DbSet<HealthCheckStat> HealthCheckStats => Set<HealthCheckStat>();
     public DbSet<ConfigItem> ConfigItems => Set<ConfigItem>();
@@ -62,6 +63,7 @@ public sealed class DavDatabaseContext : DbContext
     {
         HealthCheckJob.Configure(b);
         HealthRecovery.Configure(b);
+        HealthRecoveryDismissal.Configure(b);
         HealthRecoveryDownloadVerification.Configure(b);
         UnlinkedCleanupRun.Configure(b);
         UnlinkedCleanupCandidate.Configure(b);

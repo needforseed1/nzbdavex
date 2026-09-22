@@ -184,6 +184,17 @@ namespace NzbWebDAV.Database.Migrations
                     b.ToTable("DavRarFiles", (string)null);
                 });
 
+            modelBuilder.Entity("NzbWebDAV.Database.Models.HealthRecoveryDismissal", b =>
+                {
+                    b.Property<Guid>("DavItemId").HasColumnType("TEXT");
+                    b.Property<Guid?>("SourceNzbId").HasColumnType("TEXT");
+                    b.Property<string>("Scope").IsRequired().HasColumnType("TEXT");
+                    b.Property<long>("DismissedAt").HasColumnType("INTEGER");
+                    b.HasKey("DavItemId");
+                    b.HasIndex("SourceNzbId").HasFilter("\"SourceNzbId\" IS NOT NULL");
+                    b.ToTable("HealthRecoveryDismissals");
+                });
+
             modelBuilder.Entity("NzbWebDAV.Database.Models.HealthRecoveryDownloadVerification", b =>
                 {
                     b.Property<string>("DownloadId").HasColumnType("TEXT");

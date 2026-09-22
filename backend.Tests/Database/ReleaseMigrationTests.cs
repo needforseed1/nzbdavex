@@ -70,6 +70,7 @@ public class ReleaseMigrationTests
 
         await migrator.MigrateAsync();
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+        Assert.Empty(await db.HealthRecoveryDismissals.ToListAsync());
         db.ChangeTracker.Clear();
 
         var file = await db.Items.SingleAsync(x => x.Id == itemId);
@@ -122,6 +123,10 @@ public class ReleaseMigrationTests
         {
             DownloadId = Guid.NewGuid().ToString(), VerifiedAt = 300,
         });
+        db.HealthRecoveryDismissals.Add(new HealthRecoveryDismissal
+        {
+            DavItemId = itemId, SourceNzbId = sourceId, Scope = "SeasonPack", DismissedAt = 400,
+        });
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
         Assert.Equal(2, await db.HealthRecoveries.CountAsync(x => x.SourceNzbId == sourceId));
@@ -158,5 +163,11 @@ public class ReleaseMigrationTests
         Assert.True(await db.HealthCheckResults.AnyAsync(x => x.Id == resultId));
         Assert.True(await db.Set<UnlinkedCleanupCandidate>()
             .AnyAsync(x => x.RunId == cleanupRunId && x.DavItemId == itemId));
+        // Dismissal memory survives original-file cleanup and reopening the upgraded database.
+        await using var reopened = new DavDatabaseContext(options);
+        var dismissal = await reopened.HealthRecoveryDismissals.SingleAsync(x => x.SourceNzbId == sourceId);
+        Assert.Equal(itemId, dismissal.DavItemId);
+        Assert.Equal("SeasonPack", dismissal.Scope);
+        Assert.Equal(400, dismissal.DismissedAt);
     }
 }

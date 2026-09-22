@@ -272,7 +272,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
         finally { setBusy(false); }
     };
     const dismissRecovery = async (resultId: string, runId: string) => {
-        if (busy || !window.confirm("Stop tracking this replacement? This does not cancel downloads in Arr.")) return;
+        if (busy || !window.confirm("Stop tracking this replacement? Automatic repair will stay disabled for this scope; manual replacement remains available. This does not cancel downloads in Arr.")) return;
         setBusy(true); setError(null);
         try {
             const response = await fetch("/api/health-recoveries", {
