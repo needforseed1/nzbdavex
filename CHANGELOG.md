@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.6.2](https://github.com/needforseed1/nzbdavex/compare/v1.6.1...v1.6.2) (2026-09-22)
+
+### Improvements
+
+* Season repair explains that replacing an entire season deletes every imported file for that season, not only the damaged episodes.
+* Watchdog separates imports that skipped article verification from older entries, and shows each provider's own article rate.
+* Search is removed from the sidebar.
+
+### Fixes
+
+* Repairs that stop on a library scan error now show the cause, such as an unreadable folder.
+* Dismissed repairs stay dismissed: automatic repairs no longer pick them up again after a restart or a new failed check. Manual replacement still works.
+* Health diagnostics no longer count successful article checks as provider errors, and now include provider recovery attempts.
+* Recheck status clears when a check finishes or is cancelled, even between progress updates. Overview covers the last 30 days in UTC.
+* Playback damage counts only zero-filled data sent to the player, not data that was prefetched or skipped by a seek.
+* Playback history no longer hides a long play as probes when it spans two pages.
+* One unresponsive browser tab no longer delays live reads for everyone else, and Overview clears live reads after a backend restart.
+* Metrics queued at shutdown are no longer lost when startup was interrupted.
+* Plex playback follows a library symlink or STRM file that was replaced at the same path.
+
+### Upgrade notes
+
+* Dismissals made before 1.6.2 were not saved. Dismiss those repairs again after upgrading.
+
 ## [1.6.1](https://github.com/needforseed1/nzbdavex/compare/v1.6.0...v1.6.1) (2026-09-17)
 
 ### Improvements

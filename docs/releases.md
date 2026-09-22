@@ -23,8 +23,22 @@ A release is complete when the code, GitHub release, and any requested deploymen
 
 ## Release notes
 
+The same style applies to every `CHANGELOG.md` edit, including an `Unreleased` section.
+
 - Write for app users: lead with what improved or was fixed, with one clear outcome per bullet.
-- Keep notes concise and use plain language. Include internal names or implementation details only when needed to explain behavior or compatibility.
+- Keep each bullet to one sentence, two at most. Merge closely related changes into one bullet rather than listing every commit; leave out tests, refactors, and docs-only changes.
+- Describe what users notice, not how it was fixed. Use everyday words ("successful article checks", not "scalar STAT"; "clears when a check finishes", not "follows persisted completion"). Name a UI element only to say where to look.
+- Phrase fixes as the new behavior: "X no longer …", "X now shows …", "X stays …".
+- Use `### Improvements`, `### Fixes`, and, only when users must act or should know about a behavior change, `### Upgrade notes`. Each upgrade note says what changed and what to do, in two short sentences.
+- Keep a patch entry around 250 words. If it grows past that, cut detail before cutting bullets.
 - Omit private test titles, benchmark results, before/after timings, throughput figures, and other development-session measurements.
 - Include exact numbers only when they describe user-visible behavior, a setting, a limit, or a compatibility requirement.
 - Keep GitHub release notes consistent with the changelog; do not add extra technical or benchmark detail.
+
+Example bullets from 1.6.2:
+
+```md
+* Repairs that stop on a library scan error now show the cause, such as an unreadable folder.
+* Playback history no longer hides a long play as probes when it spans two pages.
+* Dismissals made before 1.6.2 were not saved. Dismiss those repairs again after upgrading.
+```

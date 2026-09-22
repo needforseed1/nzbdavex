@@ -370,3 +370,8 @@ Backend 460 passing, frontend 35 passing, typecheck clean.
   All classified plays in that window are returned; pages with only probes can
   still link to older activity. Newer/Older controls preserve access to history,
   and the page discloses that plays spanning page boundaries may appear in parts.
+  Small direct-read fragments use the full related play's byte total for
+  classification, so splitting a substantial play across pages cannot hide both
+  parts as probes. One database aggregation follows the same file, client, and
+  ten-minute gap rules across retained reads, honoring `sinceUnix`; only page keys
+  are returned. Displayed sessions, bytes, durations, and cursors stay page-local.

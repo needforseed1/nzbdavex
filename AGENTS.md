@@ -36,3 +36,4 @@ Read the applicable workflow when the task calls for it:
 - [Local image builds and core01 deployment](docs/local-deployment.md).
 - [Unraid deployment](docs/unraid-deployment.md).
 - [Explicitly requested releases](docs/releases.md).
+- Any `CHANGELOG.md` edit: follow the [release-note style](docs/releases.md#release-notes).
