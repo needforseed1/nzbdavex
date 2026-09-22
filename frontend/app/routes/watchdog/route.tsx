@@ -21,6 +21,7 @@ import {
 } from "./watchdog-failure";
 import { selectHealthSummaryTiming, selectTotalSummaryTiming } from "./watchdog-timing";
 import { matchesWatchdogSearch } from "./watchdog-search";
+import { missingHealthStatsMessage } from "./watchdog-health-copy";
 
 const POLL_INTERVAL_MS = 3000;
 
@@ -627,21 +628,24 @@ function RunStats({
                 </div>
                 {!healthStats ? (
                     <div className={styles.detailsEmpty}>
-                        {failed
-                            ? "The run stopped before provider-level health statistics were captured."
-                            : "Provider-level health statistics were not recorded for this older entry."}
+                        {missingHealthStatsMessage({
+                            failed,
+                            hasPrepStats: prepStats != null,
+                            healthDurationMs,
+                            healthQualificationMs,
+                        })}
                     </div>
                 ) : healthStats.providers.length === 0 ? (
-                    <div className={styles.detailsEmpty}>This health check did not use the multi-provider bulk routing path.</div>
+                    <div className={styles.detailsEmpty}>No provider-level bulk routing results were captured.</div>
                 ) : (
                     <div className={styles.healthProviderList}>
                         <div className={styles.healthProviderHeader}>
                             <span>Provider</span>
                             <span>Probe</span>
                             <span>Found</span>
-                            <span>Missing</span>
+                            <span>Provider misses</span>
                             <span>Share</span>
-                            <span title="Bulk articles contributed by this provider per second of total health-check time.">
+                            <span title="Articles received by this provider per second of its own bulk-routing work time.">
                                 Rate
                             </span>
                         </div>
@@ -652,9 +656,6 @@ function RunStats({
                             const probe = formatProbeResult(
                                 provider.probeStatus, provider.probeFound, provider.probeReceived);
                             const label = provider.nickname?.trim() || stripHost(provider.host);
-                            const contributionRate = healthDurationMs != null && healthDurationMs > 0 && provider.found > 0
-                                ? Math.round(provider.found * 1000 / healthDurationMs)
-                                : null;
                             return (
                                 <div className={styles.healthProviderRow} key={provider.providerId}>
                                     <span className={styles.healthProviderIdentity}>
@@ -667,7 +668,8 @@ function RunStats({
                                     <span className={styles.healthProviderCell} data-label="Found">
                                         {formatCount(provider.found)}
                                     </span>
-                                    <span className={styles.healthProviderCell} data-label="Missing">
+                                    <span className={styles.healthProviderCell} data-label="Provider misses"
+                                        title="Responses this provider could not supply. Another provider may still make the overall check available.">
                                         {formatCount(provider.missing)}
                                         {provider.failures > 0 && (
                                             <span className={styles.healthProviderWarning}>
@@ -679,11 +681,9 @@ function RunStats({
                                     <span
                                         className={styles.healthProviderCell}
                                         data-label="Rate"
-                                        title="Bulk articles contributed by this provider per second of total health-check time."
+                                        title="Articles received by this provider per second of its own bulk-routing work time."
                                     >
-                                        {contributionRate != null
-                                            ? `${formatCount(contributionRate)}/s`
-                                            : "—"}
+                                        {provider.rate > 0 ? `${formatCount(provider.rate)}/s` : "—"}
                                     </span>
                                 </div>
                             );
@@ -840,6 +840,9 @@ function attemptsEqual(a: WatchdogEntry[], b: WatchdogEntry[]): boolean {
         if (x.prepDurationMs !== y.prepDurationMs) return false;
         if (x.healthDurationMs !== y.healthDurationMs) return false;
         if (x.healthWaitDurationMs !== y.healthWaitDurationMs) return false;
+        if (x.retryQueueItemId !== y.retryQueueItemId) return false;
+        if (x.providerHost !== y.providerHost) return false;
+        if (x.providerNickname !== y.providerNickname) return false;
         if (JSON.stringify(x.prepStats) !== JSON.stringify(y.prepStats)) return false;
         if (JSON.stringify(x.healthStats) !== JSON.stringify(y.healthStats)) return false;
         if (x.size !== y.size) return false;
