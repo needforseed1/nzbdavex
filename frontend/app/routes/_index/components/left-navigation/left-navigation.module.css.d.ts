@@ -14,7 +14,6 @@ declare const styles: {
   readonly "playback-icon": string;
   readonly "queue-icon": string;
   readonly "read-icon": string;
-  readonly "search-icon": string;
   readonly "selected": string;
   readonly "settings-icon": string;
   readonly "title": string;
