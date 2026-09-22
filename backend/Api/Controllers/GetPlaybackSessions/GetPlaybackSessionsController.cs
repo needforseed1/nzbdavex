@@ -75,11 +75,14 @@ public class GetPlaybackSessionsController(
             .Select(row => PlaybackHistory.BuildSession(row, providersById))
             .ToList();
         var content = await ResolveContentAsync(rows, ct).ConfigureAwait(false);
-        var matchingPlays = PlaybackHistory
-            .GroupIntoPlays(sessions, session => LookupContent(session, content))
+        var groupedPlays = PlaybackHistory
+            .GroupIntoPlays(sessions, session => LookupContent(session, content));
+        if (deepPlayback && (hasOlder || !string.IsNullOrEmpty(cursorText)))
+            await PlaybackPageClassification.PromotePlaybackFragmentsAsync(
+                metrics, groupedPlays, sinceMs, ct).ConfigureAwait(false);
+        var plays = groupedPlays
             .Where(play => PlaybackHistory.MatchesFilter(play, filter))
             .ToList();
-        var plays = matchingPlays;
         var plexStatus = plexMonitor.GetStatus();
 
         return Ok(new GetPlaybackSessionsResponse

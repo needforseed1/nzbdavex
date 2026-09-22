@@ -81,7 +81,7 @@ public class GetPlaybackSessionsResponse : BaseApiResponse
         /// A tiny successful read, commonly a header or metadata probe. The
         /// caller's exact intent is not observable from WebDAV.
         /// </summary>
-        [JsonPropertyName("isProbe")] public required bool IsProbe { get; init; }
+        [JsonPropertyName("isProbe")] public required bool IsProbe { get; set; }
         /// <summary>
         /// The WebDAV request came from rclone. The process or container reading
         /// the shared mount is not visible in the HTTP user agent.
@@ -93,7 +93,7 @@ public class GetPlaybackSessionsResponse : BaseApiResponse
         /// proxies and Android player stacks often reduce it to a generic name.
         /// rclone remains excluded because its shared-mount caller is opaque.
         /// </summary>
-        [JsonPropertyName("isReliablePlayback")] public required bool IsReliablePlayback { get; init; }
+        [JsonPropertyName("isReliablePlayback")] public required bool IsReliablePlayback { get; set; }
         /// <summary>
         /// A conservative access-pattern match for background mount activity:
         /// either repeated short tail probes, or concurrent large bulk reads.
