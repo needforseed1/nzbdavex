@@ -168,6 +168,18 @@ public class HealthRecoveryTests
         Assert.Empty(fixture.Handler.Posts);
     }
 
+    [Fact]
+    public async Task IncompleteLibraryScanReportsItsCauseWithoutTouchingArr()
+    {
+        await using var fixture = await Fixture.Create();
+        fixture.Handler.ScanError = "Library traversal failed with exit code 1: find: /library/locked: Permission denied\nfind: /library/other: Permission denied";
+        var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.Service.SearchAndGrabAsync(fixture.Db, job, default));
+        Assert.Contains("find: /library/locked: Permission denied", error.Message);
+        Assert.DoesNotContain("/library/other", error.Message);
+        Assert.Empty(fixture.Handler.Events);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -687,6 +699,7 @@ public class HealthRecoveryTests
                     { SymlinkPath = path, TargetPath = "/mount/.ids/" + id }));
                 if (handler.HasOriginal(7) || handler.KeepOldLink) Add(MovieTarget.LinkPath, fileId);
                 if (seasonPack && handler.HasOriginal(9)) Add("/library/Movie/second.mkv", secondId);
+                if (handler.ScanError is { } error) return Task.FromResult(new LibraryLinkScanner.ScanResult([], [], error));
                 return Task.FromResult(new LibraryLinkScanner.ScanResult(links, links.Select(x => x.DavItemId).ToArray(), null));
             });
             return new(connection, db, result, service, handler, http, config);
@@ -707,6 +720,7 @@ public class HealthRecoveryTests
         public int? FailDeleteId;
         public string Category = "movies";
         public Func<Task>? BeforeDelete;
+        public string? ScanError;
         private int[] _searchedEpisodes = [12];
         private bool _searchedPack;
         public bool HasOriginal(int id) => !DeletedIds.Contains(id)

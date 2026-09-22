@@ -206,7 +206,13 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
         {
             await EnsureCurrentAsync(db, job, ct);
             var scan = _scan is not null ? await _scan(ct) : await LibraryLinkScanner.ScanAsync(config, cancellationToken: ct);
-            if (!scan.IsComplete) throw new InvalidOperationException("The library link scan was incomplete. Check library directory and mount settings.");
+            if (!scan.IsComplete)
+            {
+                // The scanner reports local paths and find(1) stderr; keep the first line so the cause stays visible.
+                var reason = scan.ErrorMessage?.Split('\n', 2)[0].Trim();
+                throw new InvalidOperationException("The library link scan was incomplete"
+                    + (string.IsNullOrEmpty(reason) ? "." : $": {reason}") + " Check library directory and mount settings.");
+            }
             if (job.SourceNzbId is not { } sourceNzbId)
                 throw new InvalidOperationException("The original NZB identity is unavailable.");
             var sourceIds = await db.Items.Where(x => x.NzbBlobId == sourceNzbId && x.HistoryItemId == null
