@@ -333,8 +333,10 @@ public sealed class DavDatabaseClient(DavDatabaseContext ctx)
         CancellationToken ct = default
     )
     {
+        // Statistics are stored in UTC-day buckets. Select overlapping buckets;
+        // callers requesting a whole number of days must align the bounds to UTC midnight.
         return await Ctx.HealthCheckStats
-            .Where(h => h.DateStartInclusive >= from && h.DateStartInclusive <= to)
+            .Where(h => h.DateEndExclusive > from && h.DateStartInclusive < to)
             .GroupBy(h => new { h.Result, h.RepairStatus })
             .Select(g => new HealthCheckStat
             {

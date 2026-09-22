@@ -192,7 +192,87 @@ public class HealthRecheckTests
             var response = Assert.IsType<OkObjectResult>(await (Task<IActionResult>)handler.Invoke(controller, null)!);
             var result = JsonSerializer.SerializeToElement(response.Value);
             Assert.True(result.GetProperty("Status").GetBoolean());
+            var returnedJob = Assert.Single(result.GetProperty("Jobs").EnumerateArray());
+            Assert.Equal(file.Id, returnedJob.GetProperty("DavItemId").GetGuid());
+            Assert.Equal(job.RunId, returnedJob.GetProperty("RunId").GetGuid());
+            Assert.Equal("Pending", returnedJob.GetProperty("State").GetString());
             return result.GetProperty("Changed").GetInt32();
+        }
+    }
+
+    [Fact]
+    public async Task TargetedProgressTracksCompletedCancelledAndSupersededRunsWithoutObservingActiveWork()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<DavDatabaseContext>().UseSqlite(connection).Options;
+        await using var db = new DavDatabaseContext(options);
+        await db.Database.EnsureCreatedAsync();
+        var file = new DavItem { Id = Guid.NewGuid(), IdPrefix = "test", Name = "quick.mkv",
+            Path = "/content/movies/release/quick.mkv", Type = DavItem.ItemType.UsenetFile };
+        db.Items.Add(file);
+        // Targeted lookup must not depend on the ordinary 100-job page.
+        db.HealthCheckJobs.AddRange(Enumerable.Range(0, 110).Select(_ => new HealthCheckJob
+        {
+            DavItemId = Guid.NewGuid(), RunId = Guid.NewGuid(), Path = "/content/unrelated.mkv",
+            State = "Completed", RequestedAt = long.MaxValue,
+        }));
+        await db.SaveChangesAsync();
+        var config = new ConfigManager();
+        var benchmark = new BenchmarkGate();
+        using var paused = benchmark.Enter();
+        var coordinator = new HealthRecheckCoordinator(config, null!, null!, benchmark);
+
+        var enqueued = await Request(new("enqueue", [file.Id]));
+        var first = Assert.Single(enqueued.GetProperty("Jobs").EnumerateArray());
+        var firstRun = first.GetProperty("RunId").GetGuid();
+        Assert.NotEqual(Guid.Empty, firstRun);
+        Assert.Equal("Pending", first.GetProperty("State").GetString());
+
+        var job = await db.HealthCheckJobs.SingleAsync(job => job.DavItemId == file.Id);
+        job.State = "Completed";
+        job.Revision++;
+        await db.SaveChangesAsync();
+        var completed = await Request(query: $"?progressOnly=true&runIds={firstRun}&itemIds={file.Id}");
+        Assert.Equal(JsonValueKind.Null, completed.GetProperty("ActiveJob").ValueKind);
+        Assert.Equal("Completed", Assert.Single(completed.GetProperty("Jobs").EnumerateArray()).GetProperty("State").GetString());
+
+        var requeued = await Request(new("enqueue", [file.Id]));
+        var secondRun = Assert.Single(requeued.GetProperty("Jobs").EnumerateArray()).GetProperty("RunId").GetGuid();
+        Assert.NotEqual(firstRun, secondRun);
+        var superseded = await Request(query: $"?progressOnly=true&runIds={firstRun},{secondRun}&itemIds={file.Id}");
+        var current = Assert.Single(superseded.GetProperty("Jobs").EnumerateArray());
+        Assert.Equal(secondRun, current.GetProperty("RunId").GetGuid());
+        Assert.Equal("Pending", current.GetProperty("State").GetString());
+        Assert.Empty((await Request(query: $"?progressOnly=true&runIds={secondRun}&itemIds={Guid.NewGuid()}"))
+            .GetProperty("Jobs").EnumerateArray());
+
+        await Request(new("cancel", [file.Id], secondRun));
+        var cancelled = await Request(query: $"?progressOnly=true&runIds={secondRun}&itemIds={file.Id}");
+        Assert.Equal(JsonValueKind.Null, cancelled.GetProperty("ActiveJob").ValueKind);
+        Assert.Equal("Cancelled", Assert.Single(cancelled.GetProperty("Jobs").EnumerateArray()).GetProperty("State").GetString());
+        Assert.Empty((await Request(query: "?progressOnly=true")).GetProperty("Jobs").EnumerateArray());
+        await Assert.ThrowsAsync<BadHttpRequestException>(() => Request(query: "?progressOnly=true&runIds=invalid"));
+        await Assert.ThrowsAsync<BadHttpRequestException>(() => Request(query: $"?progressOnly=true&runIds={secondRun}&itemIds={Guid.Empty}"));
+        await Assert.ThrowsAsync<BadHttpRequestException>(() => Request(query: "?progressOnly=true&runIds=" +
+            string.Join(',', Enumerable.Range(0, 101).Select(_ => Guid.NewGuid()))));
+
+        async Task<JsonElement> Request(HealthRechecksController.Command? command = null, string query = "")
+        {
+            await using var browser = new DavDatabaseContext(options);
+            var context = new DefaultHttpContext();
+            context.Request.Method = command is null ? HttpMethods.Get : HttpMethods.Post;
+            context.Request.QueryString = new QueryString(query);
+            context.Request.ContentType = "application/json";
+            using var body = new MemoryStream(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(command)));
+            context.Request.Body = body;
+            var controller = new HealthRechecksController(new DavDatabaseClient(browser), config, coordinator)
+            {
+                ControllerContext = new ControllerContext { HttpContext = context },
+            };
+            var handler = typeof(HealthRechecksController).GetMethod("HandleRequest", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var response = Assert.IsType<OkObjectResult>(await (Task<IActionResult>)handler.Invoke(controller, null)!);
+            return JsonSerializer.SerializeToElement(response.Value);
         }
     }
 

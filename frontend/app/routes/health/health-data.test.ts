@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { loadHealthDetails, loadHealthSnapshot, type HealthSnapshotOptions } from "./health-data";
+import { loadRecheckProgress, mergePendingRechecks, reconcilePendingRechecks, type RecheckRun } from "./recheck-data";
 
 const options: HealthSnapshotOptions = {
     offset: 0, issueOffset: 0, repairedOffset: 0, search: "", queueVisible: false, repairedVisible: false,
@@ -79,4 +80,57 @@ test("empty lists skip recovery lookups and cancellation is passed through", asy
         init?.signal?.throwIfAborted();
         return Response.json({ items: [] });
     }), { name: "AbortError" });
+});
+
+test("recheck feedback resolves completed and cancelled runs even when active progress was never observed", async () => {
+    const runs: RecheckRun[] = [
+        { davItemId: "quick", runId: "quick-run", state: "Pending" },
+        { davItemId: "cancelled", runId: "cancelled-run", state: "Pending" },
+    ];
+    const result = await loadRecheckProgress(runs, new AbortController().signal, async input => {
+        assert.equal(new URL(String(input), "http://test").searchParams.get("runIds"), "quick-run,cancelled-run");
+        return Response.json({ activeJob: null, jobs: [
+            { ...runs[0], state: "Completed" }, { ...runs[1], state: "Cancelled" },
+        ] });
+    });
+    assert.equal(result.progress.activeJob, null);
+    assert.deepEqual(reconcilePendingRechecks(runs, result.requestedRunIds, result.jobs), []);
+});
+
+test("recheck polling batches large selections and keeps every still-pending run", async () => {
+    const runs = Array.from({ length: 205 }, (_, index) => ({
+        davItemId: `file-${index}`, runId: `run-${index}`, state: "Pending",
+    }));
+    const requests: string[][] = [];
+    const result = await loadRecheckProgress(runs, new AbortController().signal, async input => {
+        const url = new URL(String(input), "http://test");
+        assert.equal(url.searchParams.get("progressOnly"), "true");
+        const ids = url.searchParams.get("runIds")!.split(",");
+        assert.deepEqual(url.searchParams.get("itemIds")!.split(","),
+            runs.filter(run => ids.includes(run.runId)).map(run => run.davItemId));
+        requests.push(ids);
+        return Response.json({ activeJob: null, jobs: runs.filter(run => ids.includes(run.runId)) });
+    });
+    assert.deepEqual(requests.map(ids => ids.length), [100, 100, 5]);
+    assert.equal(new Set(requests.flat()).size, 205);
+    assert.equal(reconcilePendingRechecks(runs, result.requestedRunIds, result.jobs), runs);
+});
+
+test("older recheck responses cannot clear newer requests and missing runs stop pending feedback", () => {
+    const previous = { davItemId: "file", runId: "old", state: "Pending" };
+    const latest = { ...previous, runId: "new" };
+    const other = { davItemId: "other", runId: "other-run", state: "Pending" };
+    const current = mergePendingRechecks([previous, other], [latest]);
+    assert.deepEqual(current, [latest, other]);
+    assert.equal(reconcilePendingRechecks(current, [previous.runId], []), current);
+    assert.deepEqual(reconcilePendingRechecks(current, [latest.runId], []), [other]);
+});
+
+test("idle progress polling does not request history, and failed polling cannot imply completion", async () => {
+    await loadRecheckProgress([], new AbortController().signal, async input => {
+        assert.equal(String(input), "/api/health-rechecks?progressOnly=true");
+        return Response.json({ activeJob: null, jobs: [] });
+    });
+    await assert.rejects(loadRecheckProgress([{ davItemId: "file", runId: "run", state: "Pending" }],
+        new AbortController().signal, async () => new Response(null, { status: 503 })), /Progress unavailable/);
 });

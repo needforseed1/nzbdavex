@@ -14,6 +14,61 @@ namespace NzbWebDAV.Tests.Api;
 public class HealthCheckLoadingTests
 {
     [Fact]
+    public async Task OverviewStatsCoverThirtyUtcDatesIncludingToday()
+    {
+        await using var fixture = await Fixture.Create();
+        var today = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        foreach (var (offset, result, count) in new[]
+        {
+            (-30, HealthCheckResult.HealthResult.Healthy, 100), // The extra day previously included.
+            (-29, HealthCheckResult.HealthResult.Unverified, 4),
+            (-1, HealthCheckResult.HealthResult.Unhealthy, 8),
+            (0, HealthCheckResult.HealthResult.Healthy, 2),
+            (1, HealthCheckResult.HealthResult.Healthy, 200), // Upper bound is exclusive.
+        })
+        {
+            fixture.Db.HealthCheckStats.Add(new HealthCheckStat
+            {
+                DateStartInclusive = today.AddDays(offset),
+                DateEndExclusive = today.AddDays(offset + 1),
+                Result = result,
+                RepairStatus = HealthCheckResult.RepairAction.None,
+                Count = count,
+            });
+        }
+        await fixture.Db.SaveChangesAsync();
+
+        var response = await fixture.Get("?summaryOnly=true");
+
+        Assert.Equal(14, response.Stats.Sum(x => x.Count));
+        Assert.Equal(2, response.Stats.Single(x => x.Result == HealthCheckResult.HealthResult.Healthy).Count);
+        Assert.Equal(4, response.Stats.Single(x => x.Result == HealthCheckResult.HealthResult.Unverified).Count);
+        Assert.Equal(8, response.Stats.Single(x => x.Result == HealthCheckResult.HealthResult.Unhealthy).Count);
+    }
+
+    [Fact]
+    public async Task RollingStatsIncludeTheCurrentUtcDayBucket()
+    {
+        await using var fixture = await Fixture.Create();
+        var now = DateTimeOffset.UtcNow;
+        var dayStart = new DateTimeOffset(now.UtcDateTime.Date, TimeSpan.Zero);
+        fixture.Db.HealthCheckStats.Add(new HealthCheckStat
+        {
+            DateStartInclusive = dayStart,
+            DateEndExclusive = dayStart.AddDays(1),
+            Result = HealthCheckResult.HealthResult.Healthy,
+            RepairStatus = HealthCheckResult.RepairAction.None,
+            Count = 3,
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        var stats = await new DavDatabaseClient(fixture.Db).GetHealthCheckStatsAsync(
+            now.AddDays(-30), now.AddDays(1));
+
+        Assert.Equal(3, Assert.Single(stats).Count);
+    }
+
+    [Fact]
     public async Task SummariesKeepActionTargetsWithoutLoadingHistoricalEvidence()
     {
         await using var fixture = await Fixture.Create();

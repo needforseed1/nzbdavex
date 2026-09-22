@@ -12,11 +12,13 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
 {
     private async Task<GetHealthCheckHistoryResponse> GetHealthCheckHistory(GetHealthCheckHistoryRequest request)
     {
-        var now = DateTime.UtcNow;
-        var tomorrow = now.AddDays(1);
-        var thirtyDaysAgo = now.AddDays(-30);
+        // Daily statistics cover today in UTC plus the preceding 29 dates.
+        // Align both bounds so a partial oldest day cannot add a 31st bucket.
+        var today = DateTime.UtcNow.Date;
+        var tomorrow = today.AddDays(1);
+        var firstDay = today.AddDays(-29);
         var stats = request.IncludeStats && !request.CountOnly && request.ResultId is null
-            ? await dbClient.GetHealthCheckStatsAsync(thirtyDaysAgo, tomorrow, request.CancellationToken).ConfigureAwait(false)
+            ? await dbClient.GetHealthCheckStatsAsync(firstDay, tomorrow, request.CancellationToken).ConfigureAwait(false)
             : [];
         var query = request.ResultId is { } resultId
             ? dbClient.Ctx.HealthCheckResults.Where(x => x.Id == resultId)

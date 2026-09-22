@@ -34,7 +34,7 @@ export function HealthStats({ stats, attentionCount, resolvedCount }: HealthStat
             <div className={styles.header}>
                 <h3 className={styles.title}>Overview</h3>
                 <div className={styles.statusIndicator}>
-                    <span className={styles.statusLabel}>Checks: last 30 days</span>
+                    <span className={styles.statusLabel} title="Today in UTC and the previous 29 days">Checks: last 30 days (UTC)</span>
                 </div>
             </div>
 
@@ -61,9 +61,9 @@ export function HealthStats({ stats, attentionCount, resolvedCount }: HealthStat
                     <div className={styles.statLabel}>Needs attention</div>
                 </div>
 
-                <div className={styles.statCard} title="Confirmed NZB replacements, matching the Repaired / replaced list">
+                <div className={styles.statCard} title="Confirmed replacement outcomes, matching the Repaired / replaced list">
                     <div className={styles.statNumber}>{resolvedCount}</div>
-                    <div className={styles.statLabel}>Resolved</div>
+                    <div className={styles.statLabel}>Confirmed replacements</div>
                 </div>
             </div>
         </div>

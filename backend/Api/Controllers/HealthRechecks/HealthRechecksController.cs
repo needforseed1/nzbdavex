@@ -20,7 +20,20 @@ public sealed class HealthRechecksController(
         {
             var options = HealthCheckOptions.Read(config);
             var progressOnly = string.Equals(Request.Query["progressOnly"], "true", StringComparison.OrdinalIgnoreCase);
-            var jobs = progressOnly ? new List<HealthCheckJob>() : await db.Ctx.HealthCheckJobs.AsNoTracking()
+            Guid[] Ids(string key)
+            {
+                var values = Request.Query[key].ToString().Split(',', StringSplitOptions.RemoveEmptyEntries);
+                if (values.Length > 100 || values.Any(value => !Guid.TryParse(value, out var id) || id == Guid.Empty))
+                    throw new BadHttpRequestException($"Provide at most 100 valid IDs for {key}.");
+                return values.Select(Guid.Parse).Distinct().ToArray();
+            }
+            var runIds = Ids("runIds");
+            var itemIds = Ids("itemIds");
+            var targeted = db.Ctx.HealthCheckJobs.AsNoTracking().Where(job => runIds.Contains(job.RunId));
+            // The caller already knows the owning files; use their primary keys for lightweight polling.
+            if (itemIds.Length > 0) targeted = targeted.Where(job => itemIds.Contains(job.DavItemId));
+            var jobs = runIds.Length > 0 ? await targeted.ToListAsync(ct).ConfigureAwait(false)
+                : progressOnly ? new List<HealthCheckJob>() : await db.Ctx.HealthCheckJobs.AsNoTracking()
                 .OrderByDescending(x => x.State == "Pending").ThenByDescending(x => x.RequestedAt)
                 .Take(100).ToListAsync(ct).ConfigureAwait(false);
             var active = coordinator.ActiveRun;
@@ -97,6 +110,7 @@ public sealed class HealthRechecksController(
                         {
                             job = new HealthCheckJob { DavItemId = id };
                             db.Ctx.HealthCheckJobs.Add(job);
+                            jobs.Add(id, job);
                         }
                         HealthCheckService.ResetJob(job, items.Single(x => x.Id == id).Path, true, request.RunNow);
                     }
@@ -119,7 +133,8 @@ public sealed class HealthRechecksController(
             }
             await db.Ctx.SaveChangesAsync(ct).ConfigureAwait(false);
             if (request.Action == "cancel" && request.RunId is { } runId) coordinator.Cancel(runId);
-            return Ok(new { Status = true, Changed = changed });
+            return Ok(new { Status = true, Changed = changed,
+                Jobs = jobs.Values.Select(job => new { job.DavItemId, job.RunId, job.State }).ToArray() });
         }
         finally { coordinator.Mutation.Release(); }
     }

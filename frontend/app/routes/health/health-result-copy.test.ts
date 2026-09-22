@@ -21,8 +21,13 @@ test("incomplete checks combine the cause and next step", () => {
         { ...details, checkedSegments: 12340, scanComplete: false, missingArticleIds: [] }),
     "Check timed out; retry scheduled in one hour.");
     assert.equal(checkCoverage({ ...details, checkedSegments: 12340, scanComplete: false }),
-        "12,340 of 56,350 articles checked");
+        "Saved checkpoint: first 12,340 of 56,350 articles; later articles may also have been checked.");
     assert.equal(checkCoverage(details), "56,350 articles checked");
+});
+
+test("an interrupted scan does not present its contiguous checkpoint as total work", () => {
+    assert.equal(checkCoverage({ ...details, checkedSegments: 0, scanComplete: false }),
+        "Saved checkpoint: first 0 of 56,350 articles; later articles may also have been checked.");
 });
 
 test("replacement failures become short actionable messages", () => {

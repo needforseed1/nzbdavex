@@ -6,23 +6,14 @@ import { recoveryLabel, type Recovery } from "./components/health-result-details
 import { HealthResultExpansion } from "./components/health-result-expansion";
 import { HealthActionIcon } from "./components/health-action-icon";
 import { loadHealthSnapshot } from "./health-data";
+import { loadRecheckProgress, mergePendingRechecks, reconcilePendingRechecks,
+    type RecheckProgress, type RecheckRun } from "./recheck-data";
 import { RecoveryModal } from "./components/recovery-modal";
 import { RecoveryActions } from "./components/recovery-actions";
 import { recoveryRequest, type RecoveryPreview } from "./recovery-selection";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { connectWebsocket, receiveMessage } from "~/utils/websocket-util";
 import { Alert, Button, Form, ProgressBar, Table } from "react-bootstrap";
-
-type Job = {
-    davItemId: string; runId: string; path: string; statusText: string;
-    checkedSegments: number; totalSegments: number;
-};
-
-type Rechecks = {
-    automaticEnabled: boolean; connections: number; windowEnabled: boolean;
-    windowStart: string; windowEnd: string; timezone: string; nextOpening: string | null;
-    schedulerState: string; activeJob: Job | null;
-};
 
 export async function loader() {
     const [history, repaired] = await Promise.all([
@@ -86,9 +77,9 @@ function HealthResultRow({ item, busy, recheck, recheckPending, recovery, recove
             <td><div className={styles.rowActions}>
                 {!replaced && <>
                     <Button size="sm" variant="secondary" className={styles.actionButton}
-                        aria-label={recheckPending ? "Health recheck queued" : "Recheck health"}
+                        aria-label={recheckPending ? "Health recheck pending" : "Recheck health"}
                         title={!hasRecheckFiles ? "No mounted files remain to recheck"
-                            : recheckPending ? "Health recheck queued; waiting for progress" : "Recheck all files in this NZB"}
+                            : recheckPending ? "Health recheck queued or running" : "Recheck all files in this NZB"}
                         disabled={busy || recheckPending || !hasRecheckFiles || item.repairStatus === 1 || item.repairStatus === 2} onClick={recheck}>
                         <HealthActionIcon action="check" />
                     </Button>
@@ -114,7 +105,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
     const [repaired, setRepaired] = useState<HealthCheckHistoryResponse>(loaderData.repaired);
     const [repairedOffset, setRepairedOffset] = useState(0);
     const [issueOffset, setIssueOffset] = useState(0);
-    const [rechecks, setRechecks] = useState<Rechecks | null>(null);
+    const [rechecks, setRechecks] = useState<RecheckProgress | null>(null);
     const [progressUnavailable, setProgressUnavailable] = useState(false);
     const [recoveries, setRecoveries] = useState<Recovery[]>(loaderData.recoveries);
     const [repairPreview, setRepairPreview] = useState<RecoveryPreview | null>(null);
@@ -129,9 +120,10 @@ export default function Health({ loaderData }: Route.ComponentProps) {
     const [repairedVisible, setRepairedVisible] = useState(false);
     const [repairedLoading, setRepairedLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
-    const [recheckFeedback, setRecheckFeedback] = useState<{
-        itemIds: string[]; state: "submitting" | "queued";
-    } | null>(null);
+    const [pendingRechecks, setPendingRechecks] = useState<RecheckRun[]>([]);
+    const [submittingRechecks, setSubmittingRechecks] = useState<string[]>([]);
+    const pendingRechecksRef = useRef(pendingRechecks);
+    pendingRechecksRef.current = pendingRechecks;
     const [refresh, setRefresh] = useState(0);
     const lastEventRefresh = useRef(Date.now());
     const snapshotKey = JSON.stringify({ offset, search, issueOffset, repairedOffset, queueVisible, repairedVisible, refresh });
@@ -143,12 +135,12 @@ export default function Health({ loaderData }: Route.ComponentProps) {
         let timer: ReturnType<typeof setTimeout>;
         const update = async () => {
             try {
-                const response = await fetch("/api/health-rechecks?progressOnly=true", {
-                    signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
-                });
-                if (!response.ok) throw new Error("Progress unavailable");
-                const next = await response.json() as Rechecks;
-                if (!controller.signal.aborted) { setRechecks(next); setProgressUnavailable(false); }
+                const { progress, requestedRunIds, jobs } = await loadRecheckProgress(pendingRechecksRef.current,
+                    AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]));
+                if (!controller.signal.aborted) {
+                    setRechecks(progress); setProgressUnavailable(false);
+                    setPendingRechecks(current => reconcilePendingRechecks(current, requestedRunIds, jobs));
+                }
             } catch {
                 if (!controller.signal.aborted) setProgressUnavailable(true);
             } finally {
@@ -225,7 +217,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
 
     const command = async (action: string, itemIds: string[], runId?: string) => {
         setBusy(true); setError(null);
-        if (action === "enqueue") setRecheckFeedback({ itemIds, state: "submitting" });
+        if (action === "enqueue") setSubmittingRechecks(itemIds);
         try {
             if (itemIds.length === 0) throw new Error("No mounted files remain to recheck. Refresh health checks.");
             for (let offset = 0; offset < itemIds.length; offset += 100) {
@@ -235,17 +227,17 @@ export default function Health({ loaderData }: Route.ComponentProps) {
                 });
                 const result = await response.json();
                 if (!response.ok || result.status !== true) throw new Error(result.error || "Recheck request failed.");
+                if (action === "enqueue")
+                    setPendingRechecks(current => mergePendingRechecks(current, result.jobs as RecheckRun[]));
             }
             if (action === "enqueue") {
                 setSelected(new Set());
-                setRecheckFeedback({ itemIds, state: "queued" });
             }
             setRefresh(x => x + 1);
         } catch (e) {
-            if (action === "enqueue") setRecheckFeedback(null);
             setError(e instanceof Error ? e.message : "Recheck request failed.");
         }
-        finally { setBusy(false); }
+        finally { setBusy(false); if (action === "enqueue") setSubmittingRechecks([]); }
     };
     const repair = async (resultId: string) => {
         if (busy) return;
@@ -289,13 +281,15 @@ export default function Health({ loaderData }: Route.ComponentProps) {
     };
     const changePage = (next: number) => { setOffset(next); setSelected(new Set()); setLoading(true); };
     const active = rechecks?.activeJob;
-    useEffect(() => {
-        if (active && recheckFeedback?.itemIds.includes(active.davItemId)) setRecheckFeedback(null);
-    }, [active, recheckFeedback]);
-    const recheckFeedbackText = recheckFeedback && (recheckFeedback.state === "submitting"
-        ? recheckFeedback.itemIds.length === 1 ? "Queueing health recheck…" : `Queueing ${recheckFeedback.itemIds.length} health rechecks…`
-        : recheckFeedback.itemIds.length === 1 ? "Health recheck queued. Waiting for progress…"
-            : `${recheckFeedback.itemIds.length} health rechecks queued. Waiting for progress…`);
+    const pendingRecheckIds = new Set([...submittingRechecks, ...pendingRechecks.map(run => run.davItemId)]);
+    const requestedCheckRunning = pendingRechecks.some(run => run.runId === active?.runId);
+    const recheckFeedbackText = submittingRechecks.length > 0
+        ? submittingRechecks.length === 1 ? "Queueing health recheck…" : `Queueing ${submittingRechecks.length} health rechecks…`
+        : pendingRechecks.length === 0 ? null
+        : requestedCheckRunning
+            ? pendingRechecks.length === 1 ? "Health recheck running…" : `${pendingRechecks.length} health rechecks remaining; one is running.`
+            : pendingRechecks.length === 1 ? "Health recheck queued. Waiting for progress…"
+                : `${pendingRechecks.length} health rechecks queued. Waiting for progress…`;
     return <div className={styles.container}>
         {repairPreview && <RecoveryModal key={repairPreview.resultId} preview={repairPreview}
             onClose={() => setRepairPreview(null)}
@@ -334,7 +328,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
                     const relatedRecoveries = recoveries.filter(x => x.scope === "Episode"
                         && !!item.nzbBlobId && x.sourceNzbId === item.nzbBlobId);
                     const recheckIds = item.issueGroup?.fileIds ?? [item.davItemId];
-                    const recheckPending = !!recheckFeedback?.itemIds.some(id => recheckIds.includes(id));
+                    const recheckPending = recheckIds.some(id => pendingRecheckIds.has(id));
                     return <HealthResultRow key={item.id} item={item} busy={busy} recheckPending={recheckPending}
                         recovery={recovery} revision={refresh}
                         relatedRecoveries={relatedRecoveries} retryRecovery={repair} dismissRecovery={dismissRecovery}

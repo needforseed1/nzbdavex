@@ -41,7 +41,7 @@ export function checkSummary(result: number, message: string | null, details: Ch
 export function checkCoverage(details: CheckDetails | null) {
     if (!details) return null;
     if (details.scanComplete === false && details.totalSegments > 0)
-        return `${details.checkedSegments.toLocaleString()} of ${details.totalSegments.toLocaleString()} articles checked`;
+        return `Saved checkpoint: first ${details.checkedSegments.toLocaleString()} of ${details.totalSegments.toLocaleString()} articles; later articles may also have been checked.`;
     return plural(details.checkedSegments, "article") + " checked";
 }
 
