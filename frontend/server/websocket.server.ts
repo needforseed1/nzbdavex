@@ -68,6 +68,16 @@ export function initializeWebsocketClient(subscriptions: Map<string, Set<WebSock
     let reconnectTimeout: NodeJS.Timeout | null = null;
     const url = getBackendWebsocketUrl();
 
+    function publish(topic: string, rawMessage: string) {
+        lastMessage.set(topic, rawMessage);
+        const subscribed = subscriptions.get(topic) || [];
+        subscribed.forEach(client => {
+            if (client.readyState === client.OPEN) {
+                client.send(rawMessage);
+            }
+        });
+    }
+
     function connect() {
         const socket = new WebSocket(url);
 
@@ -98,17 +108,16 @@ export function initializeWebsocketClient(subscriptions: Map<string, Set<WebSock
                 || !('Message' in topicMessage) || typeof topicMessage.Message !== 'string') return;
             const topic = topicMessage.Topic;
             if (!topic) return;
-            lastMessage.set(topic, rawMessage);
-            var subscribed = subscriptions.get(topic) || [];
-            subscribed.forEach(client => {
-                if (client.readyState === client.OPEN) {
-                    client.send(rawMessage);
-                }
-            });
+            publish(topic, rawMessage);
         };
 
         socket.onclose = (event: WebSocket.CloseEvent) => {
             console.info(`WebSocket closed (code: ${event.code}, reason: ${event.reason})`);
+            // Browsers remain connected to this relay while the backend
+            // reconnects. Clear both their active reads and the cached state
+            // replayed to new subscribers so a restart cannot leave ghost plays.
+            const emptyReads = JSON.stringify({ Topic: "ar", Message: JSON.stringify({ reads: [] }) });
+            if (lastMessage.get("ar") !== emptyReads) publish("ar", emptyReads);
             scheduleReconnect();
         };
     }

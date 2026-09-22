@@ -2,12 +2,102 @@ using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using NzbWebDAV.Config;
+using NzbWebDAV.Database.Models.Metrics;
+using NzbWebDAV.Services;
+using NzbWebDAV.Services.Metrics;
 using NzbWebDAV.Websocket;
 
 namespace NzbWebDAV.Tests.Services;
 
 public class WebsocketManagerTests
 {
+    [Fact]
+    public async Task StalledPeerIsAbortedWithoutBlockingHealthyPeers()
+    {
+        var manager = new WebsocketManager(TimeSpan.FromMilliseconds(100));
+        using var stalled = new ControlledSocket();
+        using var healthy = new ControlledSocket();
+        healthy.ReleaseSend.TrySetResult();
+        var connections = new[]
+        {
+            manager.HandleAuthenticatedSocket(stalled),
+            manager.HandleAuthenticatedSocket(healthy),
+        };
+        try
+        {
+            await manager.SendMessage(WebsocketTopic.ActiveReads, "first").WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(WebSocketState.Aborted, stalled.State);
+            await manager.SendMessage(WebsocketTopic.ActiveReads, "second").WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(["first", "second"], healthy.Messages.Select(ReadMessage));
+            Assert.Single(stalled.Messages);
+        }
+        finally
+        {
+            stalled.Disconnect();
+            healthy.Disconnect();
+            await Task.WhenAll(connections).WaitAsync(TimeSpan.FromSeconds(2));
+        }
+    }
+
+    [Fact]
+    public async Task StalledBroadcastDoesNotDelaySessionRecording()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var registry = new ActiveReadRegistry(() => now);
+        var usage = new ProviderUsageTracker(registry);
+        var stats = new PlaybackSessionStats();
+        using var writer = new MetricsWriter();
+        var manager = new WebsocketManager();
+        using var socket = new ControlledSocket();
+        var connection = manager.HandleAuthenticatedSocket(socket);
+        using var broadcaster = new ActiveReadsBroadcaster(registry, manager, stats,
+            new ActiveReadsSnapshotBuilder(usage, new ConfigManager(), stats),
+            new PlaybackSessionRecorder(usage, stats, writer));
+        try
+        {
+            var id = registry.GetOrCreate("/movie", "vlc", "movie.mkv", 100);
+            registry.MarkRequestStarted(id, "127.0.0.1", "vlc");
+            broadcaster.BroadcastTick();
+            Assert.Single(socket.Messages);
+            registry.MarkRequestEnded(id, ReadSession.EndReasonCode.Completed);
+            now += TimeSpan.FromSeconds(16);
+
+            broadcaster.BroadcastTick();
+
+            Assert.Equal(0, registry.Count);
+            Assert.Equal(1, writer.Stats.QueuedSessions);
+            Assert.Single(socket.Messages); // No growing queue of obsolete snapshots.
+        }
+        finally
+        {
+            socket.ReleaseSend.TrySetResult();
+            socket.Disconnect();
+            await connection.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+    }
+
+    [Fact]
+    public async Task EmptyBackendPublishesAnInitialStateForReconnects()
+    {
+        var registry = new ActiveReadRegistry();
+        var usage = new ProviderUsageTracker();
+        var stats = new PlaybackSessionStats();
+        using var writer = new MetricsWriter();
+        var manager = new WebsocketManager();
+        using var broadcaster = new ActiveReadsBroadcaster(registry, manager, stats,
+            new ActiveReadsSnapshotBuilder(usage, new ConfigManager(), stats),
+            new PlaybackSessionRecorder(usage, stats, writer));
+        broadcaster.BroadcastTick();
+        using var socket = new ControlledSocket();
+        socket.ReleaseSend.TrySetResult();
+        socket.Disconnect();
+
+        await manager.HandleAuthenticatedSocket(socket).WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal("{\"reads\":[]}", ReadMessage(Assert.Single(socket.Messages)));
+    }
+
     [Fact]
     public async Task CloseFrameWithoutAStatusCodeIsAcknowledged()
     {

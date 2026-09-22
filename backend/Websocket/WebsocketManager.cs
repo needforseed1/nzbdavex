@@ -10,9 +10,14 @@ namespace NzbWebDAV.Websocket;
 
 public class WebsocketManager
 {
+    private readonly TimeSpan _sendTimeout;
     private readonly HashSet<WebSocket> _authenticatedSockets = [];
     private readonly Dictionary<WebsocketTopic, string> _lastMessage = new();
     private static readonly ConditionalWeakTable<WebSocket, SemaphoreSlim> SendLocks = new();
+
+    public WebsocketManager() : this(TimeSpan.FromSeconds(5)) { }
+
+    internal WebsocketManager(TimeSpan sendTimeout) => _sendTimeout = sendTimeout;
 
     public async Task HandleRoute(HttpContext context)
     {
@@ -119,7 +124,7 @@ public class WebsocketManager
     /// <param name="socket">The websocket to send the message to.</param>
     /// <param name="topic">The topic of the message to send</param>
     /// <param name="message">The message to send</param>
-    private static async Task SendMessage(WebSocket socket, WebsocketTopic topic, string message)
+    private async Task SendMessage(WebSocket socket, WebsocketTopic topic, string message)
     {
         var topicMessage = new TopicMessage(topic, message);
         var bytes = new ArraySegment<byte>(Encoding.UTF8.GetBytes(topicMessage.ToJson()));
@@ -131,26 +136,33 @@ public class WebsocketManager
     /// </summary>
     /// <param name="socket">The websocket to send the message to.</param>
     /// <param name="message">The message to send.</param>
-    private static async Task SendMessage(WebSocket socket, ArraySegment<byte> message)
+    private async Task SendMessage(WebSocket socket, ArraySegment<byte> message)
     {
+        var sendLock = SendLocks.GetValue(socket, _ => new SemaphoreSlim(1, 1));
+        var acquired = false;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(SigtermUtil.GetCancellationToken());
+        deadline.CancelAfter(_sendTimeout);
         try
         {
-            var sendLock = SendLocks.GetValue(socket, _ => new SemaphoreSlim(1, 1));
-            var ct = SigtermUtil.GetCancellationToken();
-            await sendLock.WaitAsync(ct).ConfigureAwait(false);
-            try
-            {
-                if (socket.State == WebSocketState.Open)
-                    await socket.SendAsync(message, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
-            }
-            finally
-            {
-                sendLock.Release();
-            }
+            await sendLock.WaitAsync(deadline.Token).ConfigureAwait(false);
+            acquired = true;
+            if (socket.State == WebSocketState.Open)
+                await socket.SendAsync(message, WebSocketMessageType.Text, true, deadline.Token)
+                    .WaitAsync(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            // A peer that stops receiving cannot keep every broadcaster waiting.
+            // Abort before releasing the send lock so queued sends see a closed peer.
+            socket.Abort();
         }
         catch (Exception e)
         {
             Log.Debug($"Failed to send message to websocket. {e.Message}");
+        }
+        finally
+        {
+            if (acquired) sendLock.Release();
         }
     }
 

@@ -22,7 +22,8 @@ public class ActiveReadsBroadcaster(
     private static readonly TimeSpan TickInterval = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan StatsStaleAfter = TimeSpan.FromMinutes(10);
     private string? _lastPayload;
-    private bool _wasEmpty = true;
+    private bool _wasEmpty;
+    private Task _broadcast = Task.CompletedTask;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -31,7 +32,7 @@ public class ActiveReadsBroadcaster(
             try
             {
                 await Task.Delay(TickInterval, stoppingToken).ConfigureAwait(false);
-                await BroadcastTickAsync().ConfigureAwait(false);
+                BroadcastTick();
             }
             catch (OperationCanceledException) when (SigtermUtil.IsSigtermTriggered())
             {
@@ -44,7 +45,7 @@ public class ActiveReadsBroadcaster(
         }
     }
 
-    private async Task BroadcastTickAsync()
+    internal void BroadcastTick()
     {
         // Prune sessions that haven't been touched in the activity window first,
         // so their counters don't leak in the tracker. Each pruned entry becomes
@@ -65,14 +66,22 @@ public class ActiveReadsBroadcaster(
             StatsStaleAfter,
             entries.Select(entry => entry.Id).ToHashSet());
 
+        // Network delivery must not hold up pruning and durable history. Keep
+        // at most one send in flight; the next tick sends the latest snapshot
+        // once it finishes, without accumulating obsolete updates.
+        if (!_broadcast.IsCompleted) return;
+        if (_broadcast.IsFaulted)
+            Log.Debug(_broadcast.Exception, "Active reads broadcast failed");
+
         // Common case: nothing active, nothing was active. Skip serialization entirely.
+        // The first tick still publishes an authoritative empty state after a restart.
         if (entries.Count == 0 && _wasEmpty) return;
 
         var payload = snapshotBuilder.BuildPayload(entries, DateTimeOffset.UtcNow);
         if (payload == _lastPayload) return;
         _lastPayload = payload;
         _wasEmpty = entries.Count == 0;
-        await websocketManager.SendMessage(WebsocketTopic.ActiveReads, payload).ConfigureAwait(false);
+        _broadcast = websocketManager.SendMessage(WebsocketTopic.ActiveReads, payload);
     }
 
     /// <summary>

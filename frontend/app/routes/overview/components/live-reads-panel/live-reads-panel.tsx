@@ -1,5 +1,5 @@
 import { connectWebsocket } from "~/utils/websocket-util";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import styles from "./live-reads-panel.module.css";
 import type { ActiveRead, ActiveReadsMessage } from "~/clients/backend-client.server";
 import { formatBytes } from "../../utils/format";
@@ -13,8 +13,6 @@ const SUBSCRIPTION = { [TOPIC_ACTIVE_READS]: "state" };
  */
 export function LiveReadsPanel() {
     const [reads, setReads] = useState<ActiveRead[]>([]);
-    // Track previous bytesRead per session for live MiB/s computation.
-    const prevRef = useRef<Map<string, { bytes: number, at: number, rate: number }>>(new Map());
 
     useEffect(() => {
         return connectWebsocket((ws) => {
@@ -23,27 +21,11 @@ export function LiveReadsPanel() {
                     const parsed = JSON.parse(event.data);
                     if (parsed.Topic !== TOPIC_ACTIVE_READS) return;
                     const payload: ActiveReadsMessage = JSON.parse(parsed.Message);
-                    const now = Date.now();
-                    const prev = prevRef.current;
-                    const next = new Map<string, { bytes: number, at: number, rate: number }>();
-                    for (const r of payload.reads ?? []) {
-                        const old = prev.get(r.id);
-                        let rate = old?.rate ?? 0;
-                        if (old && now > old.at) {
-                            const dt = (now - old.at) / 1000;
-                            const db = r.bytesRead - old.bytes;
-                            if (dt > 0 && db >= 0) {
-                                const instant = db / dt;
-                                rate = old.rate * 0.4 + instant * 0.6;
-                            }
-                        }
-                        next.set(r.id, { bytes: r.bytesRead, at: now, rate });
-                    }
-                    prevRef.current = next;
                     setReads(payload.reads ?? []);
                 } catch { /* ignore */ }
             };
             ws.onopen = () => { ws.send(JSON.stringify(SUBSCRIPTION)); };
+            ws.onclose = () => setReads([]);
         });
     }, []);
 
@@ -60,8 +42,6 @@ export function LiveReadsPanel() {
             </div>
             <div className={styles.grid}>
                 {reads.map(r => {
-                    const meta = prevRef.current.get(r.id);
-                    const rate = meta?.rate ?? 0;
                     // Use the latest read position (what the player is requesting
                     // right now) — not cumulative bytes transferred — so the bar
                     // reflects actual playback location, immune to seeks/replays.
@@ -86,7 +66,7 @@ export function LiveReadsPanel() {
                                         : <>at {formatBytes(r.currentOffset)}</>
                                     }
                                 </span>
-                                <span className={styles.rate}>{formatBytes(rate)}/s</span>
+                                <span className={styles.rate}>{formatBytes(r.bytesPerSecond)}/s</span>
                             </div>
                             {r.providers.length > 0 && (
                                 <div className={styles.providerStrip}>

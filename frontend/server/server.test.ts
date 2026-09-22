@@ -163,3 +163,56 @@ test("websocket subscriptions can be replaced and malformed frames cannot crash 
     await healthy.arrayBuffer();
     assert.equal(child.exitCode, null);
 });
+
+test("backend websocket reconnect clears active reads for existing and new subscribers", { timeout: 15_000 }, async (t) => {
+    const backend = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    t.after(async () => {
+        for (const socket of backend.clients) socket.terminate();
+        await new Promise<void>(resolve => backend.close(() => resolve()));
+    });
+    await once(backend, "listening");
+    const address = backend.address();
+    assert.ok(address && typeof address === "object");
+    const connected = once(backend, "connection");
+    const { port } = await startServer(t, {
+        DISABLE_FRONTEND_AUTH: "true",
+        BACKEND_URL: `http://127.0.0.1:${address.port}`,
+    });
+    const [upstream] = await connected as [WebSocket];
+    const client = new WebSocket(`ws://127.0.0.1:${port}`);
+    t.after(() => client.terminate());
+    await once(client, "open");
+    const firstRead = once(client, "message");
+    client.send(JSON.stringify({ ar: "state" }));
+    const activeReads = { reads: [{ id: "old-play", isLikelyPlayback: true, bytesPerSecond: 1000 }] };
+    upstream.send(JSON.stringify({ Topic: "ar", Message: JSON.stringify(activeReads) }));
+    assert.deepEqual(JSON.parse(JSON.parse(String((await firstRead)[0])).Message), activeReads);
+
+    const cleared = once(client, "message");
+    const reconnected = once(backend, "connection");
+    upstream.terminate();
+    assert.deepEqual(JSON.parse(String((await cleared)[0])), {
+        Topic: "ar", Message: JSON.stringify({ reads: [] }),
+    });
+    assert.equal(client.readyState, WebSocket.OPEN);
+    const [nextUpstream] = await reconnected as [WebSocket];
+
+    // An idle restarted backend may not send a new state. A refreshed browser
+    // must therefore get an empty snapshot instead of replaying the old play.
+    const refreshedClient = new WebSocket(`ws://127.0.0.1:${port}`);
+    t.after(() => refreshedClient.terminate());
+    await once(refreshedClient, "open");
+    const replayed = once(refreshedClient, "message");
+    refreshedClient.send(JSON.stringify({ ar: "state" }));
+    assert.deepEqual(JSON.parse(String((await replayed)[0])), {
+        Topic: "ar", Message: JSON.stringify({ reads: [] }),
+    });
+
+    const resumed = { reads: [{ id: "new-play", isLikelyPlayback: true, bytesPerSecond: 2000 }] };
+    const existingUpdate = once(client, "message");
+    const refreshedUpdate = once(refreshedClient, "message");
+    nextUpstream.send(JSON.stringify({ Topic: "ar", Message: JSON.stringify(resumed) }));
+    for (const update of [existingUpdate, refreshedUpdate]) {
+        assert.deepEqual(JSON.parse(JSON.parse(String((await update)[0])).Message), resumed);
+    }
+});
