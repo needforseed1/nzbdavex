@@ -4,6 +4,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RecoveryActions } from "./components/recovery-actions";
 import { HealthActionIcon } from "./components/health-action-icon";
+import { RecoveryScopeDetails } from "./components/recovery-modal";
 import { healthResultLabel, initialRecoverySelection, recoveryRequest, type RecoveryPreview } from "./recovery-selection";
 
 const preview: RecoveryPreview = {
@@ -99,4 +100,25 @@ test("health check and replacement retry use distinct action glyphs", () => {
     assert.notEqual(check, retry);
     assert.match(check, /m22 4-10 10-3-3/);
     assert.match(retry, /M20 7h-5/);
+});
+
+test("season scope discloses that deletion can exceed the remaining original NZB episode count", () => {
+    const html = renderToStaticMarkup(createElement(RecoveryScopeDetails, {
+        preview: { ...preview, totalEpisodes: 2, damagedEpisodes: 1 }, season: true,
+    }));
+    assert.match(html, /1 \/ 2 remaining episodes in the original NZB/);
+    assert.match(html, /All imported files for this season will be deleted before searching/);
+    assert.match(html, /healthy episodes, previously confirmed replacements, and files from other NZBs/);
+    assert.match(html, /original NZB count above does not limit this deletion/);
+    assert.match(html, /If no eligible replacement is found, the deleted files remain unavailable/);
+});
+
+test("episode scope and saved retries describe their own deletion consequences", () => {
+    const html = renderToStaticMarkup(createElement(RecoveryScopeDetails, {
+        preview: { ...preview, savedScope: "episode" }, season: false,
+    }));
+    assert.match(html, /Replace the selected damaged episodes/);
+    assert.match(html, /imported library files are deleted before searching/);
+    assert.match(html, /retry keeps the previously saved deletion scope/);
+    assert.doesNotMatch(html, /All imported files for this season/);
 });
