@@ -1038,7 +1038,8 @@ public class MultiProviderNntpClient(
                 }
                 else
                 {
-                    RecordFetch(provider.Id, SegmentFetch.FetchStatus.Missing,
+                    RecordFetch(provider.Id, statOperation && result.ResponseType == UsenetResponseType.ArticleExists
+                            ? SegmentFetch.FetchStatus.Ok : SegmentFetch.FetchStatus.Missing,
                         providerStopwatch.ElapsedMilliseconds, i);
                 }
 
@@ -2886,9 +2887,12 @@ public class MultiProviderNntpClient(
                         // evicted the silent connection. Account for that failed
                         // attempt, then use the remaining operation budget for
                         // exactly one fresh-socket retry.
+                        var elapsedMs = attemptTimer.ElapsedMilliseconds;
                         plan?.RecordAttempt(
                             provider, batch.Length, 0, 0, 0,
-                            attemptTimer.ElapsedMilliseconds, failed: true);
+                            elapsedMs, failed: true);
+                        BackgroundHealthDiagnosticsCapture.Record(provider.Id, provider.Host,
+                            batch.Length, 0, 0, 0, 1, elapsedMs);
                         Log.Debug(
                             "health-stat recovery provider={Provider} " +
                             "action=fresh-socket-retry targets={Targets} " +
@@ -2910,9 +2914,12 @@ public class MultiProviderNntpClient(
                             // respond to one-at-a-time STAT even when they ignore
                             // a pipelined command burst. Keep this bounded to one
                             // sequential pass within the existing operation budget.
+                            elapsedMs = attemptTimer.ElapsedMilliseconds;
                             plan?.RecordAttempt(
                                 provider, batch.Length, 0, 0, 0,
-                                attemptTimer.ElapsedMilliseconds, failed: true);
+                                elapsedMs, failed: true);
+                            BackgroundHealthDiagnosticsCapture.Record(provider.Id, provider.Host,
+                                batch.Length, 0, 0, 0, 1, elapsedMs);
                             Log.Debug(
                                 "health-stat recovery provider={Provider} " +
                                 "action=sequential-fallback targets={Targets} " +
@@ -3016,16 +3023,20 @@ public class MultiProviderNntpClient(
             finally
             {
                 lease?.Dispose();
-                // The bulk provider table must include the operation-wide
-                // recovery pass. Without this, a provider that timed out in a
-                // lane and then found the article during recovery was displayed
-                // as Found=0 with one failed batch even though it completed the
-                // health check. Gate waits are deliberately excluded: no NNTP
-                // provider attempt began until the command timer was created.
-                if (!callerCancelled && attemptTimer is not null)
-                    plan?.RecordAttempt(
-                        provider, targets.Length, received, found, missing,
-                        attemptTimer.ElapsedMilliseconds, attemptFailed);
+                // Bulk checks and background rechecks use separate diagnostics.
+                // Include recovery in both; background checks need its partial
+                // responses even when the caller pauses or cancels the run.
+                // No provider attempt began while waiting for the recovery gate.
+                if (attemptTimer is not null)
+                {
+                    var elapsedMs = attemptTimer.ElapsedMilliseconds;
+                    if (!callerCancelled)
+                        plan?.RecordAttempt(
+                            provider, targets.Length, received, found, missing,
+                            elapsedMs, attemptFailed);
+                    BackgroundHealthDiagnosticsCapture.Record(provider.Id, provider.Host,
+                        targets.Length, received, found, missing, attemptFailed ? 1 : 0, elapsedMs);
+                }
             }
         })).ConfigureAwait(false);
 

@@ -28,7 +28,7 @@ public class HealthStatVerdictTests
     public async Task SingleBackgroundLaneRecoversTrippedProviderBeforeDeciding(string recoveryAnswer)
     {
         var answer = Enum.Parse<StatAnswer>(recoveryAnswer);
-        var recovering = new VerdictStatClient((_, _) => answer);
+        var recovering = new VerdictStatClient((_, _) => answer, resultDelay: TimeSpan.FromMilliseconds(10));
         var missing = new VerdictStatClient((_, _) => StatAnswer.Missing,
             sequentialScript: (_, _) => StatAnswer.Missing);
         var breaker = new ProviderCircuitBreaker("recovering");
@@ -38,6 +38,7 @@ public class HealthStatVerdictTests
             Provider(missing, "missing"),
         ]);
         using var budget = new BackgroundHealthBudget(1).Enter();
+        using var capture = BackgroundHealthDiagnosticsCapture.Begin();
 
         var check = client.CheckAllSegmentsPipelinedAsync(
             ["s1", "s2"], depth: 2, fallbackConcurrency: 1, null,
@@ -55,6 +56,78 @@ public class HealthStatVerdictTests
 
         Assert.True(recovering.Calls > 0);
         Assert.Equal(0, missing.SequentialCalls);
+        var recovered = Assert.Single(capture.Snapshot(), provider => provider.Host == "recovering");
+        Assert.Equal(2, recovered.Attempted);
+        Assert.Equal(answer == StatAnswer.Stall ? 0 : 2, recovered.Received);
+        Assert.Equal(answer == StatAnswer.Found ? 2 : 0, recovered.Found);
+        Assert.Equal(answer == StatAnswer.Missing ? 2 : 0, recovered.Missing);
+        Assert.Equal(answer == StatAnswer.Stall ? 1 : 0, recovered.Failures);
+        Assert.True(recovered.WorkMs > 0);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    public async Task ColdBackupRecoveryIsCapturedOnceWithOrWithoutABulkPlan(int lanes)
+    {
+        var tracker = new ProviderUsageTracker();
+        var queueId = Guid.NewGuid();
+        var primary = new VerdictStatClient((_, _) => StatAnswer.Missing);
+        var backup = new VerdictStatClient((_, _) => StatAnswer.Found);
+        using var scope = tracker.BeginScope(queueId);
+        using var client = CreateClient([
+            Provider(primary, "primary"),
+            Provider(backup, "backup", ProviderType.BackupOnly, maxConnections: 1),
+        ], usageTracker: tracker);
+        using var capture = BackgroundHealthDiagnosticsCapture.Begin();
+        var segments = Enumerable.Range(0, 128).Select(index => $"s{index}").ToArray();
+
+        await client.CheckAllSegmentsPipelinedAsync(segments, 16, lanes, null,
+            CancellationToken.None, qualifyProviders: false).WaitAsync(TestTimeout);
+
+        var recovered = Assert.Single(capture.Snapshot(), provider => provider.Host == "backup");
+        Assert.Equal(segments.Length, recovered.Attempted);
+        Assert.Equal(segments.Length, recovered.Received);
+        Assert.Equal(segments.Length, recovered.Found);
+        Assert.Equal(0, recovered.Missing);
+        Assert.Equal(0, recovered.Failures);
+        Assert.Equal(1, backup.Calls);
+        if (lanes > 1)
+        {
+            var snapshot = Assert.IsType<HealthCheckUsageSnapshot>(tracker.SnapshotHealthCheck(queueId));
+            var bulk = Assert.Single(snapshot.Providers, provider => provider.ProviderId == "backup");
+            Assert.Equal(recovered.Found, bulk.Found);
+            Assert.Equal(1, bulk.Batches);
+        }
+    }
+
+    [Fact]
+    public async Task CancellingRecoveryPreservesPartialResponsesWithoutCountingAFailure()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var primary = new VerdictStatClient((_, _) => StatAnswer.Missing);
+        var backup = new VerdictStatClient((id, _) =>
+        {
+            if (id == "s1") return StatAnswer.Found;
+            cancellation.Cancel();
+            return StatAnswer.Stall;
+        });
+        using var client = CreateClient([
+            Provider(primary, "primary"),
+            Provider(backup, "backup", ProviderType.BackupOnly),
+        ]);
+        using var capture = BackgroundHealthDiagnosticsCapture.Begin();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            client.CheckAllSegmentsPipelinedAsync(["s1", "s2"], 2, 1, null,
+                cancellation.Token, qualifyProviders: false).WaitAsync(TestTimeout));
+
+        var recovered = Assert.Single(capture.Snapshot(), provider => provider.Host == "backup");
+        Assert.Equal(2, recovered.Attempted);
+        Assert.Equal(1, recovered.Received);
+        Assert.Equal(1, recovered.Found);
+        Assert.Equal(0, recovered.Missing);
+        Assert.Equal(0, recovered.Failures);
     }
 
     [Fact]
@@ -238,6 +311,7 @@ public class HealthStatVerdictTests
             (_, _) => StatAnswer.TransportStall,
             sequentialScript: (_, _) => StatAnswer.Found);
         using var scope = tracker.BeginScope(queueId);
+        using var capture = BackgroundHealthDiagnosticsCapture.Begin();
         using var client = CreateClient([
                 Provider(firstPrimary, "first-primary", maxConnections: 8),
                 Provider(secondPrimary, "second-primary", maxConnections: 8),
@@ -263,6 +337,12 @@ public class HealthStatVerdictTests
         Assert.Equal(3, backupStats.Batches);
         Assert.Equal(2, backupStats.Failures);
         Assert.Equal(2, backupStats.Found);
+        var recovered = Assert.Single(capture.Snapshot(), provider => provider.Host == "backup");
+        Assert.Equal(6, recovered.Attempted);
+        Assert.Equal(2, recovered.Received);
+        Assert.Equal(2, recovered.Found);
+        Assert.Equal(0, recovered.Missing);
+        Assert.Equal(2, recovered.Failures);
         Assert.Null(tracker.SnapshotRecoveryNotice(queueId));
 
         static StatAnswer PrimaryAnswer(string segmentId, int _) =>

@@ -1,10 +1,15 @@
 using System.Runtime.CompilerServices;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using NzbWebDAV.Clients.Usenet;
 using NzbWebDAV.Clients.Usenet.Connections;
 using NzbWebDAV.Clients.Usenet.Models;
+using NzbWebDAV.Database;
+using NzbWebDAV.Database.Models.Metrics;
 using NzbWebDAV.Exceptions;
 using NzbWebDAV.Models;
 using NzbWebDAV.Services;
+using NzbWebDAV.Services.Metrics;
 using UsenetSharp.Models;
 
 namespace NzbWebDAV.Tests.Services;
@@ -88,6 +93,32 @@ public class BackgroundHealthDiagnosticsCaptureTests
         Assert.Equal(failures, provider.Failures);
     }
 
+    [Theory]
+    [InlineData(223, SegmentFetch.FetchStatus.Ok)]
+    [InlineData(430, SegmentFetch.FetchStatus.Missing)]
+    public async Task ScalarHealthChecksPersistMetricsMatchingTheirVerdict(
+        int code, SegmentFetch.FetchStatus expectedStatus)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<MetricsDbContext>().UseSqlite(connection).Options;
+        await using var db = new MetricsDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        using var writer = new MetricsWriter(() => new MetricsDbContext(options));
+        using var client = CreateClient(new StatClient((UsenetResponseType)code), writer);
+        using var capture = BackgroundHealthDiagnosticsCapture.Begin();
+
+        var check = client.CheckAllSegmentsAsync(["a"], 1, null, CancellationToken.None);
+        if (expectedStatus == SegmentFetch.FetchStatus.Missing)
+            await Assert.ThrowsAsync<UsenetArticleNotFoundException>(() => check);
+        else
+            await check;
+        await writer.FlushAsync();
+
+        Assert.Equal(expectedStatus, (await db.SegmentFetches.SingleAsync()).Status);
+        Assert.Equal(code == 223 ? 1 : 0, Assert.Single(capture.Snapshot()).Found);
+    }
+
     [Fact]
     public async Task ProviderExceptionIsAnUnansweredFailure()
     {
@@ -134,13 +165,13 @@ public class BackgroundHealthDiagnosticsCaptureTests
         Assert.Equal(0, provider.Failures);
     }
 
-    private static MultiProviderNntpClient CreateClient(INntpClient transport)
+    private static MultiProviderNntpClient CreateClient(INntpClient transport, MetricsWriter? writer = null)
     {
         var pool = new ConnectionPool<INntpClient>(1, _ => ValueTask.FromResult(transport));
         var provider = new MultiConnectionNntpClient(pool, ProviderType.Pooled,
             new ProviderCircuitBreaker("host"), "host", null, 0, 0, false, true,
             providerId: "provider-id");
-        return new MultiProviderNntpClient([provider], new ProviderUsageTracker());
+        return new MultiProviderNntpClient([provider], new ProviderUsageTracker(), writer);
     }
 
     [Fact]
