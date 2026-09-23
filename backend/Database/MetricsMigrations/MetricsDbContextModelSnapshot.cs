@@ -149,6 +149,9 @@ namespace NzbWebDAV.Database.MetricsMigrations
                     b.Property<long>("FailoverSaves")
                         .HasColumnType("INTEGER");
 
+                    b.Property<long>("Missing")
+                        .HasColumnType("INTEGER");
+
                     b.Property<int?>("P95DurationMs")
                         .HasColumnType("INTEGER");
 
@@ -186,6 +189,9 @@ namespace NzbWebDAV.Database.MetricsMigrations
 
                     b.Property<byte[]>("Hist")
                         .HasColumnType("BLOB");
+
+                    b.Property<long>("Missing")
+                        .HasColumnType("INTEGER");
 
                     b.Property<long>("Retries")
                         .HasColumnType("INTEGER");

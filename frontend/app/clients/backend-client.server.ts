@@ -1061,11 +1061,14 @@ export type ThroughputPoint = {
 export type ProviderRow = {
     provider: string,
     nickname?: string | null,
+    role?: "primary" | "backup" | "health" | "disabled" | null,
     articles: number,
     bytesFetched: number,
+    missing: number,
     errors: number,
-    retries: number,
+    rescued: number,
     avgDurationMs: number,
+    missingRate: number,
     errorRate: number,
     spark: number[],
 }

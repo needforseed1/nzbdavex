@@ -4,6 +4,7 @@ using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
 using NzbWebDAV.Database.Models.Metrics;
+using NzbWebDAV.Models;
 using NzbWebDAV.Services;
 using NzbWebDAV.Services.Metrics;
 
@@ -53,6 +54,14 @@ public class GetOverviewStatsController(
             })
             .GroupBy(p => p.Key, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.First().Value, StringComparer.OrdinalIgnoreCase);
+        var rolesByProvider = configManager.GetUsenetProviderConfig().Providers
+            .SelectMany(p => new[]
+            {
+                new KeyValuePair<string, string>(p.Id, DescribeRole(p.Type)),
+                new KeyValuePair<string, string>(p.Host, DescribeRole(p.Type)),
+            })
+            .GroupBy(p => p.Key, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First().Value, StringComparer.OrdinalIgnoreCase);
 
         await using var metrics = new MetricsDbContext();
         var useRollups =
@@ -92,7 +101,7 @@ public class GetOverviewStatsController(
         {
             var hours = await metrics.ProviderHourly
                 .Where(h => h.Hour >= windowStart)
-                .Select(h => new { h.Hour, h.Provider, h.Articles, h.BytesFetched, h.Errors, h.Retries, h.FailoverSaves, h.SumDurationMs })
+                .Select(h => new { h.Hour, h.Provider, h.Articles, h.BytesFetched, h.Errors, h.Missing, h.FailoverSaves, h.SumDurationMs })
                 .ToListAsync().ConfigureAwait(false);
 
             var sinceMinute = nowMs - OneMinute;
@@ -104,7 +113,7 @@ public class GetOverviewStatsController(
             liveTiles = BuildLiveTiles(recent.Sum(x => x.Count),
                 recent.Where(x => x.Status != SegmentFetch.FetchStatus.Ok).Sum(x => x.Count));
             throughput = BuildThroughputFromHourly(hours.Select(h => (h.Hour, h.Articles, h.Errors, h.BytesFetched)), sessions.Select(s => (s.EndedAt, s.BytesServed)), bucketSize);
-            providers = BuildProvidersFromHourly(hours, windowStart, bucketSize, nowMs, nicknamesByHost);
+            providers = BuildProvidersFromHourly(hours, windowStart, nowMs, nicknamesByHost, rolesByProvider);
             latency = new GetOverviewStatsResponse.LatencyBlock();
             errors = new List<GetOverviewStatsResponse.ErrorSlice>();
             totalArticles = hours.Sum(h => h.Articles);
@@ -139,7 +148,7 @@ public class GetOverviewStatsController(
 
             liveTiles = BuildLiveTiles(articlesLastMinute, errorsLastMinute);
             throughput = BuildThroughput(fetches.Select(f => (f.At, f.Status)), sessions.Select(s => (s.EndedAt, s.BytesServed)), bucketSize);
-            providers = BuildProviders(fetches, perMinuteBytes, windowStart, nowMs, nicknamesByHost);
+            providers = BuildProviders(fetches, perMinuteBytes, windowStart, nowMs, nicknamesByHost, rolesByProvider);
             latency = BuildLatency(fetches.Where(f => f.Status == SegmentFetch.FetchStatus.Ok).Select(f => f.DurationMs));
             errors = BuildErrors(fetches.Select(f => f.Status));
             totalArticles = throughput.Sum(p => p.Articles);
@@ -410,7 +419,8 @@ public class GetOverviewStatsController(
         IReadOnlyDictionary<string, long> bytesByProvider,
         long windowStart,
         long nowMs,
-        IReadOnlyDictionary<string, string?> nicknamesByHost) where T : class
+        IReadOnlyDictionary<string, string?> nicknamesByHost,
+        IReadOnlyDictionary<string, string> rolesByProvider) where T : class
     {
         var (sparkStart, sparkSize, sparkBuckets) = ResolveSparkWindow(windowStart, nowMs, OneHour);
 
@@ -422,36 +432,25 @@ public class GetOverviewStatsController(
                 acc = new ProviderAccumulator(sparkBuckets);
             acc.Articles++;
             acc.SumDurationMs += f.DurationMs;
-            if (f.Status != SegmentFetch.FetchStatus.Ok) acc.Errors++;
-            acc.Retries += f.Retries;
+            if (f.Status == SegmentFetch.FetchStatus.Missing) acc.Missing++;
+            else if (f.Status != SegmentFetch.FetchStatus.Ok) acc.Errors++;
+            else if (f.Retries > 0) acc.Rescued++;
             var idx = (int)(((long)f.At - sparkStart) / sparkSize);
             if (idx >= 0 && idx < sparkBuckets) acc.Spark[idx]++;
             byProvider[host] = acc;
         }
+        foreach (var (host, acc) in byProvider)
+            acc.Bytes = bytesByProvider.GetValueOrDefault(host, 0L);
 
-        return byProvider
-            .Select(kv => new GetOverviewStatsResponse.ProviderRow
-            {
-                Provider = kv.Key,
-                Nickname = nicknamesByHost.GetValueOrDefault(kv.Key),
-                Articles = kv.Value.Articles,
-                BytesFetched = bytesByProvider.GetValueOrDefault(kv.Key, 0L),
-                Errors = kv.Value.Errors,
-                Retries = kv.Value.Retries,
-                AvgDurationMs = kv.Value.Articles > 0 ? (double)kv.Value.SumDurationMs / kv.Value.Articles : 0,
-                ErrorRate = kv.Value.Articles > 0 ? (double)kv.Value.Errors / kv.Value.Articles : 0,
-                Spark = kv.Value.Spark.ToList(),
-            })
-            .OrderByDescending(r => r.Articles)
-            .ToList();
+        return ToProviderRows(byProvider, nicknamesByHost, rolesByProvider);
     }
 
     private static List<GetOverviewStatsResponse.ProviderRow> BuildProvidersFromHourly(
         IEnumerable<dynamic> hours,
         long windowStart,
-        long bucketSize,
         long nowMs,
-        IReadOnlyDictionary<string, string?> nicknamesByHost)
+        IReadOnlyDictionary<string, string?> nicknamesByHost,
+        IReadOnlyDictionary<string, string> rolesByProvider)
     {
         var (sparkStart, sparkSize, sparkBuckets) = ResolveSparkWindow(windowStart, nowMs, OneDay);
 
@@ -462,8 +461,9 @@ public class GetOverviewStatsController(
             if (!byProvider.TryGetValue(host, out var acc))
                 acc = new ProviderAccumulator(sparkBuckets);
             acc.Articles += (long)h.Articles;
-            acc.Errors += (long)h.Errors;
-            acc.Retries += (long)h.Retries;
+            acc.Missing += (long)h.Missing;
+            acc.Errors += (long)h.Errors - (long)h.Missing;
+            acc.Rescued += (long)h.FailoverSaves;
             acc.SumDurationMs += (long)h.SumDurationMs;
             acc.Bytes += (long)h.BytesFetched;
             var idx = (int)(((long)h.Hour - sparkStart) / sparkSize);
@@ -471,22 +471,39 @@ public class GetOverviewStatsController(
             byProvider[host] = acc;
         }
 
-        return byProvider
+        return ToProviderRows(byProvider, nicknamesByHost, rolesByProvider);
+    }
+
+    private static List<GetOverviewStatsResponse.ProviderRow> ToProviderRows(
+        Dictionary<string, ProviderAccumulator> byProvider,
+        IReadOnlyDictionary<string, string?> nicknamesByHost,
+        IReadOnlyDictionary<string, string> rolesByProvider) =>
+        byProvider
             .Select(kv => new GetOverviewStatsResponse.ProviderRow
             {
                 Provider = kv.Key,
                 Nickname = nicknamesByHost.GetValueOrDefault(kv.Key),
+                Role = rolesByProvider.GetValueOrDefault(kv.Key),
                 Articles = kv.Value.Articles,
                 BytesFetched = kv.Value.Bytes,
+                Missing = kv.Value.Missing,
                 Errors = kv.Value.Errors,
-                Retries = kv.Value.Retries,
+                Rescued = kv.Value.Rescued,
                 AvgDurationMs = kv.Value.Articles > 0 ? (double)kv.Value.SumDurationMs / kv.Value.Articles : 0,
+                MissingRate = kv.Value.Articles > 0 ? (double)kv.Value.Missing / kv.Value.Articles : 0,
                 ErrorRate = kv.Value.Articles > 0 ? (double)kv.Value.Errors / kv.Value.Articles : 0,
                 Spark = kv.Value.Spark.ToList(),
             })
             .OrderByDescending(r => r.Articles)
             .ToList();
-    }
+
+    private static string DescribeRole(ProviderType type) => type switch
+    {
+        ProviderType.Pooled => "primary",
+        ProviderType.BackupAndStats or ProviderType.BackupOnly => "backup",
+        ProviderType.HealthChecksOnly => "health",
+        _ => "disabled",
+    };
 
     internal static (long Start, long Size, int Count) ResolveSparkWindow(long windowStart, long nowMs, long size)
     {
@@ -511,7 +528,7 @@ public class GetOverviewStatsController(
 
     private sealed class ProviderAccumulator
     {
-        public long Articles, Errors, Retries, SumDurationMs, Bytes;
+        public long Articles, Missing, Errors, Rescued, SumDurationMs, Bytes;
         public readonly long[] Spark;
         public ProviderAccumulator(int n) { Spark = new long[n]; }
     }

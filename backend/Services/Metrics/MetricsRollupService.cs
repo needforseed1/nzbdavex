@@ -118,7 +118,7 @@ public class MetricsRollupService(ProviderBytesTracker bytesTracker) : Backgroun
         }
     }
 
-    private static async Task RollupMinuteAsync(MetricsDbContext db, long minute)
+    internal static async Task RollupMinuteAsync(MetricsDbContext db, long minute)
     {
         var next = minute + OneMinute;
 
@@ -147,11 +147,12 @@ public class MetricsRollupService(ProviderBytesTracker bytesTracker) : Backgroun
         // ON CONFLICT — the tracker is the sole writer of that column.
         await db.Database.ExecuteSqlRawAsync(
             """
-            INSERT INTO ProviderMinutes (Minute, Provider, Articles, BytesFetched, Errors, Retries, FailoverSaves, SumDurationMs, Hist)
+            INSERT INTO ProviderMinutes (Minute, Provider, Articles, BytesFetched, Errors, Missing, Retries, FailoverSaves, SumDurationMs, Hist)
             SELECT {0}, Provider,
                 COUNT(*),
                 0,
                 SUM(CASE WHEN Status <> 0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN Status = 1 THEN 1 ELSE 0 END),
                 SUM(Retries),
                 SUM(CASE WHEN Status = 0 AND Retries > 0 THEN 1 ELSE 0 END),
                 SUM(DurationMs),
@@ -162,6 +163,7 @@ public class MetricsRollupService(ProviderBytesTracker bytesTracker) : Backgroun
             ON CONFLICT(Minute, Provider) DO UPDATE SET
                 Articles      = excluded.Articles,
                 Errors        = excluded.Errors,
+                Missing       = excluded.Missing,
                 Retries       = excluded.Retries,
                 FailoverSaves = excluded.FailoverSaves,
                 SumDurationMs = excluded.SumDurationMs;
@@ -174,11 +176,12 @@ public class MetricsRollupService(ProviderBytesTracker bytesTracker) : Backgroun
         var next = hour + OneHour;
         await db.Database.ExecuteSqlRawAsync(
             """
-            INSERT INTO ProviderHourly (Hour, Provider, Articles, BytesFetched, Errors, Retries, FailoverSaves, SumDurationMs, P95DurationMs)
+            INSERT INTO ProviderHourly (Hour, Provider, Articles, BytesFetched, Errors, Missing, Retries, FailoverSaves, SumDurationMs, P95DurationMs)
             SELECT {0}, Provider,
                 SUM(Articles),
                 SUM(BytesFetched),
                 SUM(Errors),
+                SUM(Missing),
                 SUM(Retries),
                 SUM(FailoverSaves),
                 SUM(SumDurationMs),
@@ -190,6 +193,7 @@ public class MetricsRollupService(ProviderBytesTracker bytesTracker) : Backgroun
                 Articles      = excluded.Articles,
                 BytesFetched  = excluded.BytesFetched,
                 Errors        = excluded.Errors,
+                Missing       = excluded.Missing,
                 Retries       = excluded.Retries,
                 FailoverSaves = excluded.FailoverSaves,
                 SumDurationMs = excluded.SumDurationMs;

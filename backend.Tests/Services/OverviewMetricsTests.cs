@@ -1,5 +1,7 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using NzbWebDAV.Api.Controllers.GetOverviewStats;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models.Metrics;
@@ -88,4 +90,74 @@ public class OverviewMetricsTests
         Assert.Equal(20, rows[1].BytesFetched);
         Assert.Equal(1, rows[1].FailoverSaves);
     }
+
+    [Fact]
+    public async Task RollupsKeepMissingArticlesApartFromFailures()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<MetricsDbContext>().UseSqlite(connection).Options;
+        await using var db = new MetricsDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        var minute = Now - Now % Minute - Minute;
+        db.SegmentFetches.AddRange(
+            Fetch(minute, SegmentFetch.FetchStatus.Missing, retries: 1),
+            Fetch(minute + 1, SegmentFetch.FetchStatus.Missing, retries: 1),
+            Fetch(minute + 2, SegmentFetch.FetchStatus.Timeout, retries: 1),
+            Fetch(minute + 3, SegmentFetch.FetchStatus.Ok, retries: 1));
+        await db.SaveChangesAsync();
+
+        await MetricsRollupService.RollupMinuteAsync(db, minute);
+        await MetricsRollupService.RefreshRecentHoursAsync(db, minute);
+
+        var row = Assert.Single(await db.ProviderHourly.ToListAsync());
+        Assert.Equal(4, row.Articles);
+        Assert.Equal(3, row.Errors);
+        Assert.Equal(2, row.Missing);
+        Assert.Equal(1, row.FailoverSaves);
+    }
+
+    [Fact]
+    public async Task MissingMigrationBackfillsRetainedFetches()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<MetricsDbContext>()
+            .UseSqlite(connection)
+            .ReplaceService<IMigrationsSqlGenerator,
+                NzbWebDAV.Database.MigrationHelpers.SqliteMigrationsSqlGenerator<SqliteMigrationsSqlGenerator>>()
+            .Options;
+        await using var db = new MetricsDbContext(options);
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync("20260812010000_Add-Playback-Read-Ahead");
+
+        var hour = Now - Now % Hour;
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            INSERT INTO SegmentFetches (At, Provider, Bytes, DurationMs, Status, Retries)
+            VALUES ({0}, 'backup', 0, 1, 1, 1), ({0}, 'backup', 0, 1, 2, 1), ({1}, 'backup', 0, 1, 1, 1);
+            INSERT INTO ProviderMinutes (Minute, Provider, Articles, BytesFetched, Errors, Retries, FailoverSaves, SumDurationMs)
+            VALUES ({2}, 'backup', 2, 0, 2, 2, 0, 2), ({3}, 'backup', 1, 0, 1, 1, 0, 1);
+            INSERT INTO ProviderHourly (Hour, Provider, Articles, BytesFetched, Errors, Retries, FailoverSaves, SumDurationMs)
+            VALUES ({4}, 'backup', 3, 0, 3, 3, 0, 3), ({5}, 'backup', 5, 0, 5, 5, 0, 5);
+            """,
+            hour + 10, hour + Minute + 10, hour, hour + Minute, hour, hour - 30 * Day);
+
+        await migrator.MigrateAsync();
+
+        var minutes = await db.ProviderMinutes.OrderBy(m => m.Minute).ToListAsync();
+        Assert.Equal([1L, 1L], minutes.Select(m => m.Missing));
+        var hours = await db.ProviderHourly.OrderBy(h => h.Hour).ToListAsync();
+        // Raw fetches no longer exist for the older hour; its split stays unknown.
+        Assert.Equal([0L, 2L], hours.Select(h => h.Missing));
+    }
+
+    private static SegmentFetch Fetch(long at, SegmentFetch.FetchStatus status, int retries) => new()
+    {
+        At = at,
+        Provider = "backup",
+        DurationMs = 10,
+        Status = status,
+        Retries = retries,
+    };
 }

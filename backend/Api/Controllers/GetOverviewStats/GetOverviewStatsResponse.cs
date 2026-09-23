@@ -43,10 +43,17 @@ public class GetOverviewStatsResponse
         public string Provider { get; init; } = "";
         public string? Nickname { get; init; }
         public long Articles { get; init; }
+        // "primary", "backup", "health" or "disabled"; null once removed from config.
+        public string? Role { get; init; }
         public long BytesFetched { get; init; }
+        // The provider answered that it does not have the article.
+        public long Missing { get; init; }
+        // Failed attempts other than Missing: timeouts, network, auth, corrupt data.
         public long Errors { get; init; }
-        public long Retries { get; init; }
+        // Articles this provider delivered after an earlier provider missed or failed.
+        public long Rescued { get; init; }
         public double AvgDurationMs { get; init; }
+        public double MissingRate { get; init; }
         public double ErrorRate { get; init; }
         public List<long> Spark { get; init; } = new();
     }

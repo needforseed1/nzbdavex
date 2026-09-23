@@ -11,7 +11,11 @@ declare const styles: {
   readonly providerName: string;
   readonly dot: string;
   readonly warn: string;
-  readonly errorRate: string;
+  readonly rate: string;
+  readonly muted: string;
+  readonly hint: string;
+  readonly role: string;
+  readonly note: string;
   readonly sparkCol: string;
   readonly spark: string;
   readonly sparkArea: string;

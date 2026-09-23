@@ -103,8 +103,37 @@
     color: var(--danger-muted);
 }
 
-.errorRate {
+.rate {
     font-size: 11px;
+    color: var(--text-muted);
+}
+
+.muted {
+    color: var(--text-secondary);
+}
+
+.hint {
+    cursor: help;
+    text-decoration: underline dotted;
+    text-underline-offset: 3px;
+}
+
+.role {
+    flex-shrink: 0;
+    padding: 1px 6px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.note {
+    margin: 12px 0 0;
+    font-size: 11px;
+    line-height: 1.5;
     color: var(--text-muted);
 }
 

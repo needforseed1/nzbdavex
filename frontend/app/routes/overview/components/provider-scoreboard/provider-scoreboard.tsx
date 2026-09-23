@@ -7,8 +7,15 @@ export type ProviderScoreboardProps = {
     window: OverviewWindow,
 }
 
+const ROLE_LABELS: Partial<Record<NonNullable<ProviderRow["role"]>, string>> = {
+    backup: "Backup",
+    health: "Health checks",
+    disabled: "Disabled",
+};
+
 export function ProviderScoreboard({ providers, window }: ProviderScoreboardProps) {
     const total = providers.reduce((s, p) => s + p.articles, 0);
+    const hasBackups = providers.some(p => p.role === "backup");
 
     return (
         <div className={styles.container}>
@@ -29,20 +36,23 @@ export function ProviderScoreboard({ providers, window }: ProviderScoreboardProp
                             <th className={styles.numCol}>Attempts</th>
                             <th className={styles.numCol}>Fetched</th>
                             <th className={styles.numCol}>Share</th>
-                            <th className={styles.numCol}>Errors</th>
-                            <th className={styles.numCol}>Retries</th>
+                            <th className={`${styles.numCol} ${styles.hint}`} title="The provider answered that it does not have the article. Not a fault: the next provider is tried.">Not found</th>
+                            <th className={`${styles.numCol} ${styles.hint}`} title="Timeouts, connection, login and corrupt-data failures.">Errors</th>
+                            <th className={`${styles.numCol} ${styles.hint}`} title="Articles this provider delivered after an earlier provider missed or failed.">Rescued</th>
                             <th className={styles.numCol}>Avg ms</th>
                         </tr>
                     </thead>
                     <tbody>
                         {providers.map(p => {
                             const share = total > 0 ? (p.articles / total) * 100 : 0;
+                            const roleLabel = p.role ? ROLE_LABELS[p.role] : undefined;
                             return (
                                 <tr key={p.provider}>
                                     <td>
                                         <div className={styles.providerCell} title={p.provider}>
                                             <span className={styles.dot} />
                                             <span className={styles.providerName}>{p.nickname?.trim() || p.provider}</span>
+                                            {roleLabel && <span className={styles.role}>{roleLabel}</span>}
                                         </div>
                                     </td>
                                     <td className={styles.sparkCol}>
@@ -56,11 +66,15 @@ export function ProviderScoreboard({ providers, window }: ProviderScoreboardProp
                                             <span className={styles.shareText}>{formatPercent(share, 0)}</span>
                                         </div>
                                     </td>
+                                    <td className={`${styles.numCol} ${styles.muted}`}>
+                                        {formatNumber(p.missing)}
+                                        {p.missingRate > 0 && <span className={styles.rate}> ({formatPercent(p.missingRate * 100, 1)})</span>}
+                                    </td>
                                     <td className={`${styles.numCol} ${p.errorRate > 0.05 ? styles.warn : ""}`}>
                                         {formatNumber(p.errors)}
-                                        {p.errorRate > 0 && <span className={styles.errorRate}> ({formatPercent(p.errorRate * 100, 1)})</span>}
+                                        {p.errorRate > 0 && <span className={styles.rate}> ({formatPercent(p.errorRate * 100, 1)})</span>}
                                     </td>
-                                    <td className={styles.numCol}>{formatNumber(p.retries)}</td>
+                                    <td className={styles.numCol}>{formatNumber(p.rescued)}</td>
                                     <td className={styles.numCol}>{p.avgDurationMs.toFixed(0)}</td>
                                 </tr>
                             );
@@ -68,6 +82,12 @@ export function ProviderScoreboard({ providers, window }: ProviderScoreboardProp
                     </tbody>
                 </table>
                 </div>
+            )}
+            {hasBackups && (
+                <p className={styles.note}>
+                    Backups are only asked for articles an earlier provider could not supply, and many of those
+                    articles are gone everywhere. A high Not found rate on a backup is normal; Rescued shows what it recovered.
+                </p>
             )}
         </div>
     );

@@ -142,6 +142,7 @@ public sealed class MetricsDbContext : DbContext
             e.Property(x => x.Articles).IsRequired();
             e.Property(x => x.BytesFetched).IsRequired();
             e.Property(x => x.Errors).IsRequired();
+            e.Property(x => x.Missing).IsRequired();
             e.Property(x => x.Retries).IsRequired();
             e.Property(x => x.FailoverSaves).IsRequired();
             e.Property(x => x.SumDurationMs).IsRequired();
@@ -156,6 +157,7 @@ public sealed class MetricsDbContext : DbContext
             e.Property(x => x.Articles).IsRequired();
             e.Property(x => x.BytesFetched).IsRequired();
             e.Property(x => x.Errors).IsRequired();
+            e.Property(x => x.Missing).IsRequired();
             e.Property(x => x.Retries).IsRequired();
             e.Property(x => x.FailoverSaves).IsRequired();
             e.Property(x => x.SumDurationMs).IsRequired();
