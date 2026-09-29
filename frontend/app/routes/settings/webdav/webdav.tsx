@@ -15,6 +15,7 @@ export function WebdavSettings({ config, setNewConfig }: SabnzbdSettingsProps) {
                 <Form.Label htmlFor="webdav-user-input">WebDAV User</Form.Label>
                 <Form.Control
                     {...className([styles.input, !isValidUser(config["webdav.user"]) && styles.error])}
+                    aria-invalid={!isValidUser(config["webdav.user"]) || undefined}
                     type="text"
                     id="webdav-user-input"
                     aria-describedby="webdav-user-help"

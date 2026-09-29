@@ -1,7 +1,13 @@
 declare const styles: {
   readonly "container": string;
   readonly "tabs": string;
-  readonly "button": string;
+  readonly "saveBar": string;
+  readonly "saveBarStatus": string;
+  readonly "saveBarActions": string;
+  readonly "saveBarWarning": string;
+  readonly "saveBarError": string;
+  readonly "saveBarSuccess": string;
+  readonly "saveBarLink": string;
   readonly "tabLabel": string;
   readonly "tabIcon": string;
   readonly "advanced": string;

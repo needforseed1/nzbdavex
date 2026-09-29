@@ -1,7 +1,7 @@
 import { Appearance } from "~/components/appearance/appearance";
 import type { Route } from "./+types/route";
 import styles from "./route.module.css"
-import { Tabs, Tab, Button, Accordion, Alert } from "react-bootstrap"
+import { Tabs, Tab, Button, Accordion } from "react-bootstrap"
 import { backendClient } from "~/clients/backend-client.server";
 import { isUsenetSettingsValid, UsenetSettings } from "./usenet/usenet";
 import { isSabnzbdSettingsValid, SabnzbdSettings } from "./sabnzbd/sabnzbd";
@@ -15,10 +15,18 @@ import { isWatchdogSettingsValid, WatchdogSettings } from "./watchdog/watchdog";
 import { isPreflightSettingsValid, PreflightSettings } from "./preflight/preflight";
 import { isRcloneSettingsValid, RcloneSettings } from "./rclone/rclone";
 import { isPlexSettingsValid, PlexSettings } from "./plex/plex";
-import { useCallback, useState, type ReactNode } from "react";
-import { useBlocker } from "react-router";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useBlocker, useSearchParams, type ShouldRevalidateFunctionArgs } from "react-router";
 import { ConfirmModal } from "~/components/confirm-modal/confirm-modal";
-import { getDirtySettingsSections, getValidationSections } from "./settings-state";
+import {
+    getDirtySettingsSections,
+    getSettingsSectionTab,
+    getValidationSections,
+    normalizeSettingsTab,
+    SETTINGS_SECTION_LABELS,
+    type SettingsSection,
+    type SettingsTab,
+} from "./settings-state";
 
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -33,6 +41,11 @@ export async function loader({ request }: Route.LoaderArgs) {
         config,
         blobMigrationRemaining,
     }
+}
+
+// Switching tabs only rewrites `?tab=`; refetching would not change the form.
+export function shouldRevalidate({ currentUrl, nextUrl, defaultShouldRevalidate }: ShouldRevalidateFunctionArgs) {
+    return currentUrl.pathname === nextUrl.pathname ? false : defaultShouldRevalidate;
 }
 
 export default function Settings(props: Route.ComponentProps) {
@@ -53,7 +66,10 @@ function Body(props: BodyProps) {
     const [isSaving, setIsSaving] = useState(false);
     const [isSaved, setIsSaved] = useState(false);
     const [saveError, setSaveError] = useState<string | null>(null);
-    const [activeTab, setActiveTab] = useState('usenet');
+    const [searchParams, setSearchParams] = useSearchParams();
+    const activeTab = normalizeSettingsTab(searchParams.get("tab"));
+    const [openAdvanced, setOpenAdvanced] = useState<string[]>([]);
+    const [revealing, setRevealing] = useState<SettingsSection | null>(null);
 
     // derived variables
     const changedKeys = new Set(Object.keys(getChangedConfig(config, newConfig)));
@@ -74,6 +90,7 @@ function Body(props: BodyProps) {
     const isUpdated = changedKeys.size > 0;
     const isAdvancedUpdated = isWebdavUpdated || isSabnzbdUpdated || isArrsUpdated || isRepairsUpdated || isRcloneUpdated || isPlexUpdated || isMaintenanceUpdated;
     const navigationBlocker = useNavigationBlocker(isUpdated);
+    useUnloadWarning(isUpdated);
 
     const usenetTitle = tabTitle("Usenet", isUsenetUpdated);
     const indexersTitle = tabTitle("Indexers", isIndexersUpdated);
@@ -82,31 +99,60 @@ function Body(props: BodyProps) {
     const preflightTitle = tabTitle("Preflight", isPreflightUpdated);
     const advancedTitle = tabTitle("Advanced", isAdvancedUpdated);
 
-    const invalidSection = findInvalidSection([
-        { active: validationSections.has("sabnzbd"), label: "SABnzbd", validate: () => isSabnzbdSettingsValid(newConfig) },
-        { active: validationSections.has("webdav"), label: "WebDAV", validate: () => isWebdavSettingsValid(newConfig) },
-        { active: validationSections.has("arrs"), label: "Arrs", validate: () => isArrsSettingsValid(newConfig) },
-        { active: validationSections.has("indexers"), label: "Indexers", validate: () => isIndexersSettingsValid(newConfig) },
-        { active: validationSections.has("profiles"), label: "Search Profiles", validate: () => isProfilesSettingsValid(newConfig) },
-        { active: validationSections.has("usenet"), label: "Usenet", validate: () => isUsenetSettingsValid(newConfig) },
-        { active: validationSections.has("watchdog"), label: "Watchdog", validate: () => isWatchdogSettingsValid(newConfig) },
-        { active: validationSections.has("preflight"), label: "Preflight", validate: () => isPreflightSettingsValid(newConfig) },
-        { active: validationSections.has("rclone"), label: "Rclone", validate: () => isRcloneSettingsValid(newConfig) },
-        { active: validationSections.has("plex"), label: "Plex", validate: () => isPlexSettingsValid(newConfig) },
-        { active: validationSections.has("repairs"), label: "Repairs", validate: () => isRepairsSettingsValid(newConfig) },
-        { active: validationSections.has("maintenance"), label: "Maintenance", validate: () => isMaintenanceSettingsValid(newConfig) },
+    const invalidSection = findInvalidSection(validationSections, [
+        ["sabnzbd", () => isSabnzbdSettingsValid(newConfig)],
+        ["webdav", () => isWebdavSettingsValid(newConfig)],
+        ["arrs", () => isArrsSettingsValid(newConfig)],
+        ["indexers", () => isIndexersSettingsValid(newConfig)],
+        ["profiles", () => isProfilesSettingsValid(newConfig)],
+        ["usenet", () => isUsenetSettingsValid(newConfig)],
+        ["watchdog", () => isWatchdogSettingsValid(newConfig)],
+        ["preflight", () => isPreflightSettingsValid(newConfig)],
+        ["rclone", () => isRcloneSettingsValid(newConfig)],
+        ["plex", () => isPlexSettingsValid(newConfig)],
+        ["repairs", () => isRepairsSettingsValid(newConfig)],
+        ["maintenance", () => isMaintenanceSettingsValid(newConfig)],
     ]);
-    const saveButtonLabel = isSaving ? "Saving..."
-        : !isUpdated && isSaved ? "Saved ✅"
-        : !isUpdated && !isSaved ? "There are no changes to save"
-        : invalidSection ? `Invalid ${invalidSection} settings`
-        : "Save";
-    const saveButtonVariant = saveButtonLabel === "Save" ? "primary"
-        : saveButtonLabel === "Saved ✅" ? "success"
-        : "secondary";
-    const isSaveButtonDisabled = saveButtonLabel !== "Save";
 
     // events
+    const selectTab = useCallback((tab: SettingsTab) => {
+        setSearchParams(prev => {
+            const next = new URLSearchParams(prev);
+            next.set("tab", tab);
+            return next;
+        }, { replace: true, preventScrollReset: true });
+    }, [setSearchParams]);
+
+    // Bring the section that blocks saving into view: switch tab, open its
+    // accordion item, then focus the first field it marks as invalid.
+    const onRevealInvalid = useCallback((section: SettingsSection) => {
+        const tab = getSettingsSectionTab(section);
+        if (tab !== activeTab) selectTab(tab);
+        if (tab === "advanced") setOpenAdvanced(open => open.includes(section) ? open : [...open, section]);
+        setRevealing(section);
+    }, [activeTab, selectTab]);
+
+    useEffect(() => {
+        if (!revealing) return;
+        // Let a newly opened accordion item finish expanding before scrolling.
+        const timer = setTimeout(() => {
+            setRevealing(null);
+            const container = document.querySelector(`[data-settings-section="${revealing}"]`);
+            if (!container) return;
+            const field = container.querySelector<HTMLElement>(INVALID_FIELD_SELECTOR);
+            (field ?? container).scrollIntoView({ behavior: "smooth", block: "center" });
+            field?.focus({ preventScroll: true });
+        }, getSettingsSectionTab(revealing) === "advanced" ? 380 : 50);
+        return () => clearTimeout(timer);
+    }, [revealing]);
+
+    // A save confirmation only needs to be seen, not dismissed.
+    useEffect(() => {
+        if (!isSaved) return;
+        const timer = setTimeout(() => setIsSaved(false), 4000);
+        return () => clearTimeout(timer);
+    }, [isSaved]);
+
     const onClear = useCallback(() => {
         setNewConfig(config);
         setIsSaved(false);
@@ -167,23 +213,33 @@ function Body(props: BodyProps) {
         <div className={styles.container}>
             <Tabs
                 activeKey={activeTab}
-                onSelect={x => setActiveTab(x!)}
+                onSelect={x => selectTab(normalizeSettingsTab(x))}
                 className={styles.tabs}
             >
                 <Tab eventKey="usenet" title={usenetTitle}>
-                    <UsenetSettings savedConfig={config} config={newConfig} setNewConfig={setNewConfig} />
+                    <div data-settings-section="usenet">
+                        <UsenetSettings savedConfig={config} config={newConfig} setNewConfig={setNewConfig} />
+                    </div>
                 </Tab>
                 <Tab eventKey="indexers" title={indexersTitle}>
-                    <IndexersSettings config={newConfig} setNewConfig={setNewConfig} />
+                    <div data-settings-section="indexers">
+                        <IndexersSettings config={newConfig} setNewConfig={setNewConfig} />
+                    </div>
                 </Tab>
                 <Tab eventKey="profiles" title={profilesTitle}>
-                    <ProfilesSettings config={newConfig} setNewConfig={setNewConfig} />
+                    <div data-settings-section="profiles">
+                        <ProfilesSettings config={newConfig} setNewConfig={setNewConfig} />
+                    </div>
                 </Tab>
                 <Tab eventKey="watchdog" title={watchdogTitle}>
-                    <WatchdogSettings config={newConfig} setNewConfig={setNewConfig} />
+                    <div data-settings-section="watchdog">
+                        <WatchdogSettings config={newConfig} setNewConfig={setNewConfig} />
+                    </div>
                 </Tab>
                 <Tab eventKey="preflight" title={preflightTitle}>
-                    <PreflightSettings config={newConfig} setNewConfig={setNewConfig} />
+                    <div data-settings-section="preflight">
+                        <PreflightSettings config={newConfig} setNewConfig={setNewConfig} />
+                    </div>
                 </Tab>
                 <Tab eventKey="appearance" title="Appearance">
                     <Appearance />
@@ -196,7 +252,11 @@ function Body(props: BodyProps) {
                                 Integrations, server access, and maintenance. Expand a section to view its options.
                             </div>
                         </div>
-                        <Accordion className={styles.advancedAccordion} alwaysOpen>
+                        <Accordion
+                            className={styles.advancedAccordion}
+                            alwaysOpen
+                            activeKey={openAdvanced}
+                            onSelect={keys => setOpenAdvanced(Array.isArray(keys) ? keys : keys ? [keys] : [])}>
                             <AdvancedItem
                                 eventKey="webdav"
                                 title="WebDAV"
@@ -254,26 +314,16 @@ function Body(props: BodyProps) {
                     </div>
                 </Tab>
             </Tabs>
-            <hr />
-            {saveError && (
-                <Alert variant="danger" dismissible onClose={() => setSaveError(null)}>
-                    Settings were not saved: {saveError}. Review the error and try again.
-                </Alert>
-            )}
-            {isUpdated && <Button
-                className={styles.button}
-                variant="secondary"
-                disabled={!isUpdated}
-                onClick={() => onClear()}>
-                Clear
-            </Button>}
-            <Button
-                className={styles.button}
-                variant={saveButtonVariant}
-                disabled={isSaveButtonDisabled}
-                onClick={onSave}>
-                {saveButtonLabel}
-            </Button>
+            <SaveBar
+                dirtySections={[...dirtySections]}
+                invalidSection={invalidSection}
+                isSaving={isSaving}
+                isSaved={isSaved && !isUpdated}
+                saveError={saveError}
+                onRevealInvalid={onRevealInvalid}
+                onDiscard={onClear}
+                onSave={onSave}
+                onDismissError={() => setSaveError(null)} />
             <ConfirmModal
                 show={navigationBlocker.showConfirmation}
                 title="Unsaved Changes"
@@ -326,7 +376,7 @@ type AdvancedItemProps = {
 
 function AdvancedItem({ eventKey, title, description, isUpdated, children }: AdvancedItemProps) {
     return (
-        <Accordion.Item eventKey={eventKey} className={styles.advancedItem}>
+        <Accordion.Item eventKey={eventKey} className={styles.advancedItem} data-settings-section={eventKey}>
             <Accordion.Header className={styles.advancedItemHeader}>
                 <div className={styles.advancedItemHeaderInner}>
                     <div className={styles.advancedItemTitleRow}>
@@ -345,15 +395,62 @@ function AdvancedItem({ eventKey, title, description, isUpdated, children }: Adv
     );
 }
 
-type ValidationCheck = {
-    active: boolean,
-    label: string,
-    validate: () => boolean,
+type SaveBarProps = {
+    dirtySections: SettingsSection[],
+    invalidSection: SettingsSection | null,
+    isSaving: boolean,
+    isSaved: boolean,
+    saveError: string | null,
+    onRevealInvalid: (section: SettingsSection) => void,
+    onDiscard: () => void,
+    onSave: () => void,
+    onDismissError: () => void,
 };
 
-function findInvalidSection(checks: ValidationCheck[]): string | null {
-    for (const check of checks) {
-        if (check.active && !check.validate()) return check.label;
+/** Sticks to the bottom of the viewport while there is something to save or report. */
+function SaveBar(props: SaveBarProps) {
+    const { dirtySections, invalidSection, isSaving, isSaved, saveError } = props;
+    const isDirty = dirtySections.length > 0;
+    if (!isDirty && !isSaving && !isSaved && !saveError) return null;
+
+    const status = saveError
+        ? <span className={styles.saveBarError}>
+            Settings were not saved: {saveError}
+            <button type="button" className={styles.saveBarLink} onClick={props.onDismissError}>Dismiss</button>
+        </span>
+        : isSaving ? <span>Saving…</span>
+        : invalidSection
+            ? <span className={styles.saveBarWarning}>
+                {SETTINGS_SECTION_LABELS[invalidSection]} settings need attention before saving.
+                <button type="button" className={styles.saveBarLink} onClick={() => props.onRevealInvalid(invalidSection)}>
+                    Show problem
+                </button>
+            </span>
+        : isDirty ? <span>Unsaved changes in {dirtySections.map(x => SETTINGS_SECTION_LABELS[x]).join(", ")}</span>
+        : <span className={styles.saveBarSuccess}>Settings saved.</span>;
+
+    return (
+        <div className={styles.saveBar} role="region" aria-label="Unsaved settings">
+            <div className={styles.saveBarStatus} role="status">{status}</div>
+            {isDirty && <div className={styles.saveBarActions}>
+                <Button variant="secondary" disabled={isSaving} onClick={props.onDiscard}>Discard</Button>
+                <Button variant="primary" disabled={isSaving || !!invalidSection} onClick={props.onSave}>
+                    {isSaving ? "Saving…" : "Save"}
+                </Button>
+            </div>}
+        </div>
+    );
+}
+
+// Fields mark themselves invalid through react-bootstrap's `isInvalid` or `aria-invalid`.
+const INVALID_FIELD_SELECTOR = ".is-invalid, [aria-invalid='true']";
+
+function findInvalidSection(
+    sections: ReadonlySet<SettingsSection>,
+    checks: [SettingsSection, () => boolean][],
+): SettingsSection | null {
+    for (const [section, isValid] of checks) {
+        if (sections.has(section) && !isValid()) return section;
     }
     return null;
 }
@@ -373,7 +470,9 @@ function getChangedConfig(
 }
 
 function useNavigationBlocker(isConfigUpdated: boolean) {
-    const blocker = useBlocker(isConfigUpdated);
+    // Tab changes only rewrite `?tab=`, so only leaving Settings needs confirming.
+    const blocker = useBlocker(({ currentLocation, nextLocation }) =>
+        isConfigUpdated && currentLocation.pathname !== nextLocation.pathname);
 
     const onConfirmNavigation = useCallback(() => {
         if (blocker.state === "blocked") {
@@ -392,4 +491,17 @@ function useNavigationBlocker(isConfigUpdated: boolean) {
         onConfirmNavigation,
         onCancelNavigation
     }
+}
+
+// The router blocker cannot see reloads, closed tabs or typed URLs.
+function useUnloadWarning(isConfigUpdated: boolean) {
+    useEffect(() => {
+        if (!isConfigUpdated) return;
+        const onBeforeUnload = (event: BeforeUnloadEvent) => {
+            event.preventDefault();
+            event.returnValue = "";
+        };
+        window.addEventListener("beforeunload", onBeforeUnload);
+        return () => window.removeEventListener("beforeunload", onBeforeUnload);
+    }, [isConfigUpdated]);
 }

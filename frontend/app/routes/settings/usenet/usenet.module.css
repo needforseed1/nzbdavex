@@ -444,7 +444,29 @@
 
 .modal-footer-left {
     display: flex;
+    align-items: center;
     gap: 10px;
+}
+
+.modal-staged-hint {
+    color: var(--text-muted);
+    font-size: 12px;
+    line-height: 1.35;
+}
+
+.provider-unsaved {
+    display: inline-block;
+    margin-left: 8px;
+    padding: 2px 7px;
+    color: var(--warning);
+    background: color-mix(in srgb, var(--warning) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent);
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    vertical-align: middle;
 }
 
 .modal-footer-right {
@@ -1013,6 +1035,15 @@
     .modal-footer-left button,
     .modal-footer-right button {
         flex: 1;
+    }
+
+    .modal-footer-left {
+        flex-wrap: wrap;
+    }
+
+    .modal-staged-hint {
+        flex-basis: 100%;
+        order: -1;
     }
 
     .advanced-summary-note {

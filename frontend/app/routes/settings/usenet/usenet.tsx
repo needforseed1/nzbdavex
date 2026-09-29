@@ -370,6 +370,12 @@ export function UsenetSettings({ savedConfig, config, setNewConfig }: UsenetSett
     const [connections, setConnections] = useState<Record<string, ConnectionCounts>>({});
     const [usage, setUsage] = useState<Record<string, ProviderUsage>>({});
     const providerConfig = useMemo(() => parseProviderConfig(config["usenet.providers"]), [config]);
+    // Provider edits are applied to the page first and only persist on Save.
+    const savedProviders = useMemo(() => new Map(
+        parseProviderConfig(savedConfig["usenet.providers"]).Providers.map(p => [p.Id, JSON.stringify(p)])),
+        [savedConfig]);
+    const isProviderUnsaved = (provider: ConnectionDetails) =>
+        !provider.Id || savedProviders.get(provider.Id) !== JSON.stringify(provider);
     const providerConfigJsonValid = isProviderConfigJsonValid(config["usenet.providers"]);
     const cascadeEnabled = config["usenet.cascade.enabled"] === "true";
     const invalidSettingKeys = getInvalidUsenetSettingKeys(config);
@@ -619,6 +625,12 @@ export function UsenetSettings({ savedConfig, config, setNewConfig }: UsenetSett
                                                                 </span>
                                                             )}
                                                             {provider.Nickname?.trim() || `Provider ${index + 1}`}
+                                                            {isProviderUnsaved(provider) && (
+                                                                <span className={styles["provider-unsaved"]}
+                                                                    title="Applied to this page. Save settings to keep it.">
+                                                                    Unsaved
+                                                                </span>
+                                                            )}
                                                         </div>
                                                     </div>
                                                     <div className={styles["provider-header-actions"]}>
@@ -860,6 +872,7 @@ function ConcurrencyAndSchedulingSettings({
                     inputMode="numeric"
                     id="max-download-connections-input"
                     className={`${styles["form-input"]} ${!isValidMaxDownloadConnections(config["usenet.max-download-connections"]) ? styles.error : ""}`}
+                    aria-invalid={(!isValidMaxDownloadConnections(config["usenet.max-download-connections"])) || undefined}
                     placeholder="15"
                     value={config["usenet.max-download-connections"]}
                     onChange={event => setNewConfig(prev => ({ ...prev, "usenet.max-download-connections": event.target.value }))} />
@@ -874,6 +887,7 @@ function ConcurrencyAndSchedulingSettings({
                     inputMode="numeric"
                     id="playback-reserved-connections-input"
                     className={`${styles["form-input"]} ${!isOptionalIntegerInRange(playbackReservedConnections, 0, MAX_INT32) ? styles.error : ""}`}
+                    aria-invalid={(!isOptionalIntegerInRange(playbackReservedConnections, 0, MAX_INT32)) || undefined}
                     placeholder="Automatic (20)"
                     value={playbackReservedConnections}
                     onChange={event => setNewConfig(prev => ({
@@ -893,6 +907,7 @@ function ConcurrencyAndSchedulingSettings({
                     inputMode="numeric"
                     id="streaming-priority-input"
                     className={`${styles["form-input"]} ${!isValidStreamingPriority(config["usenet.streaming-priority"]) ? styles.error : ""}`}
+                    aria-invalid={(!isValidStreamingPriority(config["usenet.streaming-priority"])) || undefined}
                     placeholder="80"
                     value={config["usenet.streaming-priority"]}
                     onChange={event => setNewConfig(prev => ({ ...prev, "usenet.streaming-priority": event.target.value }))} />
@@ -927,6 +942,7 @@ function ConcurrencyAndSchedulingSettings({
                     id="primary-ready-connections-input"
                     disabled={!readyConnectionPrewarmingEnabled}
                     className={`${styles["form-input"]} ${!isIntegerInRange(primaryReadyConnections, 0, MAX_INT32) ? styles.error : ""}`}
+                    aria-invalid={(!isIntegerInRange(primaryReadyConnections, 0, MAX_INT32)) || undefined}
                     placeholder="5"
                     value={primaryReadyConnections}
                     onChange={event => setNewConfig(prev => ({
@@ -944,6 +960,7 @@ function ConcurrencyAndSchedulingSettings({
                     id="health-ready-connections-input"
                     disabled={!readyConnectionPrewarmingEnabled}
                     className={`${styles["form-input"]} ${!isIntegerInRange(healthReadyConnections, 0, MAX_INT32) ? styles.error : ""}`}
+                    aria-invalid={(!isIntegerInRange(healthReadyConnections, 0, MAX_INT32)) || undefined}
                     placeholder="10"
                     value={healthReadyConnections}
                     onChange={event => setNewConfig(prev => ({
@@ -968,6 +985,7 @@ function ReadAheadSettings({ config, setNewConfig }: PerformanceSettingsProps) {
                     inputMode="numeric"
                     id="read-ahead-mib-input"
                     className={`${styles["form-input"]} ${!isValidReadAheadMiB(config["usenet.read-ahead-mb"] ?? "") ? styles.error : ""}`}
+                    aria-invalid={(!isValidReadAheadMiB(config["usenet.read-ahead-mb"] ?? "")) || undefined}
                     placeholder="32"
                     value={config["usenet.read-ahead-mb"] ?? ""}
                     onChange={event => setNewConfig(prev => ({ ...prev, "usenet.read-ahead-mb": event.target.value }))} />
@@ -1013,6 +1031,7 @@ function CacheSettings({ config, setNewConfig }: PerformanceSettingsProps) {
                             inputMode="numeric"
                             id="segment-cache-max-gb-input"
                             className={`${styles["form-input"]} ${!isValidSegmentCacheSize(config["usenet.segment-cache.max-gb"]) ? styles.error : ""}`}
+                            aria-invalid={(!isValidSegmentCacheSize(config["usenet.segment-cache.max-gb"])) || undefined}
                             placeholder="10"
                             value={config["usenet.segment-cache.max-gb"]}
                             onChange={event => setNewConfig(prev => ({ ...prev, "usenet.segment-cache.max-gb": event.target.value }))} />
@@ -1026,6 +1045,7 @@ function CacheSettings({ config, setNewConfig }: PerformanceSettingsProps) {
                             type="text"
                             id="segment-cache-path-input"
                             className={`${styles["form-input"]} ${!isValidSegmentCachePath(config["usenet.segment-cache.path"]) ? styles.error : ""}`}
+                            aria-invalid={(!isValidSegmentCachePath(config["usenet.segment-cache.path"])) || undefined}
                             placeholder="/config/segment-cache"
                             value={config["usenet.segment-cache.path"]}
                             onChange={event => setNewConfig(prev => ({ ...prev, "usenet.segment-cache.path": event.target.value }))} />
@@ -1069,6 +1089,7 @@ function PipeliningSettings({ config, setNewConfig }: PerformanceSettingsProps) 
                         id="pipelining-depth"
                         disabled={!playbackEnabled && isIntegerInRange(config["usenet.pipelining.depth"], 1, MAX_PIPELINING_DEPTH)}
                         className={`${styles["form-input"]} ${!isIntegerInRange(config["usenet.pipelining.depth"] ?? "", 1, MAX_PIPELINING_DEPTH) ? styles.error : ""}`}
+                        aria-invalid={(!isIntegerInRange(config["usenet.pipelining.depth"] ?? "", 1, MAX_PIPELINING_DEPTH)) || undefined}
                         placeholder="8"
                         value={config["usenet.pipelining.depth"] ?? ""}
                         onChange={event => setNewConfig(prev => ({ ...prev, "usenet.pipelining.depth": event.target.value }))} />
@@ -1103,6 +1124,7 @@ function PipeliningSettings({ config, setNewConfig }: PerformanceSettingsProps) 
                         id="health-pipelining-depth"
                         disabled={!articleChecksEnabled && isIntegerInRange(config["usenet.pipelining.health.depth"], 1, MAX_PIPELINING_DEPTH)}
                         className={`${styles["form-input"]} ${!isIntegerInRange(config["usenet.pipelining.health.depth"] ?? "", 1, MAX_PIPELINING_DEPTH) ? styles.error : ""}`}
+                        aria-invalid={(!isIntegerInRange(config["usenet.pipelining.health.depth"] ?? "", 1, MAX_PIPELINING_DEPTH)) || undefined}
                         placeholder="32"
                         value={config["usenet.pipelining.health.depth"] ?? ""}
                         onChange={event => setNewConfig(prev => ({ ...prev, "usenet.pipelining.health.depth": event.target.value }))} />
@@ -1645,6 +1667,7 @@ function ProviderModal({
                                 type="text"
                                 id="provider-port"
                                 className={`${styles["form-input"]} ${!isPositiveInteger(port) && port !== "" ? styles.error : ""}`}
+                                aria-invalid={(!isPositiveInteger(port) && port !== "") || undefined}
                                 placeholder="563"
                                 value={port}
                                 onChange={(e) => {
@@ -1723,6 +1746,7 @@ function ProviderModal({
                                 type="text"
                                 id="provider-max-connections"
                                 className={`${styles["form-input"]} ${(!isPositiveInteger(maxConnections) || Number(maxConnections) > 1024) && maxConnections !== "" ? styles.error : ""}`}
+                                aria-invalid={((!isPositiveInteger(maxConnections) || Number(maxConnections) > 1024) && maxConnections !== "") || undefined}
                                 placeholder="20"
                                 value={maxConnections}
                                 onChange={(e) => setMaxConnections(e.target.value)}
@@ -1774,6 +1798,7 @@ function ProviderModal({
                                             inputMode="numeric"
                                             id="provider-pipelining-depth"
                                             className={`${styles["form-input"]} ${!isPipeliningDepthValid ? styles.error : ""}`}
+                                            aria-invalid={(!isPipeliningDepthValid) || undefined}
                                             placeholder={defaultPipeliningDepth || "8"}
                                             value={pipeliningDepth}
                                             onChange={event => {
@@ -1792,6 +1817,7 @@ function ProviderModal({
                                             inputMode="numeric"
                                             id="provider-health-pipelining-depth"
                                             className={`${styles["form-input"]} ${!isHealthPipeliningDepthValid ? styles.error : ""}`}
+                                            aria-invalid={(!isHealthPipeliningDepthValid) || undefined}
                                             placeholder={defaultHealthPipeliningDepth || "32"}
                                             value={healthPipeliningDepth}
                                             onChange={event => {
@@ -1832,6 +1858,7 @@ function ProviderModal({
                                     type="text"
                                     inputMode="decimal"
                                     className={`${styles["form-input"]} ${!isByteLimitValid ? styles.error : ""}`}
+                                    aria-invalid={(!isByteLimitValid) || undefined}
                                     placeholder="Leave blank for no cap"
                                     value={limitValue}
                                     onChange={(e) => setLimitValue(e.target.value)}
@@ -1863,6 +1890,7 @@ function ProviderModal({
                                         type="text"
                                         inputMode="decimal"
                                         className={`${styles["form-input"]} ${!isInitialUsedValid ? styles.error : ""}`}
+                                        aria-invalid={(!isInitialUsedValid) || undefined}
                                         placeholder="0"
                                         value={initialUsedValue}
                                         onChange={(e) => setInitialUsedValue(e.target.value)}
@@ -1960,6 +1988,9 @@ function ProviderModal({
                 <div className={styles["modal-footer"]}>
                     <div className={styles["modal-footer-left"]}>
                         <Button variant="secondary" onClick={onClose}>Cancel</Button>
+                        <span className={styles["modal-staged-hint"]}>
+                            Apply updates the page. Save settings to keep it.
+                        </span>
                     </div>
                     <div className={styles["modal-footer-right"]}>
                         <Button
@@ -1970,7 +2001,7 @@ function ProviderModal({
                             {isTestingConnection ? "Testing..." : "Test Connection"}
                         </Button>
                         <Button variant="primary" onClick={handleSave} disabled={!canSave}>
-                            Save Provider
+                            Apply
                         </Button>
                     </div>
                 </div>

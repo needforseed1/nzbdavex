@@ -34,6 +34,7 @@ declare const styles: {
   readonly "delete": string;
   readonly "provider-name": string;
   readonly "provider-order": string;
+  readonly "provider-unsaved": string;
   readonly "provider-type-badge": string;
   readonly "disabled": string;
   readonly "backup": string;
@@ -58,6 +59,7 @@ declare const styles: {
   readonly "modal-body": string;
   readonly "modal-footer": string;
   readonly "modal-footer-left": string;
+  readonly "modal-staged-hint": string;
   readonly "modal-footer-right": string;
   readonly "form-grid": string;
   readonly "form-group": string;

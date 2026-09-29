@@ -34,8 +34,64 @@
     background: rgba(255, 255, 255, 0.16);
 }
 
-.button {
-    margin-right: 10px;
+.saveBar {
+    position: sticky;
+    bottom: 16px;
+    z-index: 20;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px 20px;
+    margin-top: 28px;
+    padding: 12px 14px 12px 18px;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    background-color: var(--bg-elevated);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    color: var(--text-secondary);
+}
+
+.saveBarStatus {
+    flex: 1 1 260px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.saveBarActions {
+    display: flex;
+    gap: 10px;
+    margin-left: auto;
+}
+
+.saveBarWarning {
+    color: var(--warning);
+}
+
+.saveBarError {
+    color: var(--danger-muted);
+}
+
+.saveBarSuccess {
+    color: var(--success);
+}
+
+.saveBarLink {
+    margin-left: 10px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--text-primary);
+    font: inherit;
+    font-weight: 500;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    cursor: pointer;
+}
+
+.saveBarLink:hover,
+.saveBarLink:focus-visible {
+    color: var(--accent);
 }
 
 .tabLabel {

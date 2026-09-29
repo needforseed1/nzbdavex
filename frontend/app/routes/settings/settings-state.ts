@@ -39,3 +39,22 @@ export function getValidationSections(
     if (changedKeys.has("general.base-url")) sections.add("sabnzbd");
     return sections;
 }
+
+export const SETTINGS_TABS = ["usenet", "indexers", "profiles", "watchdog", "preflight", "appearance", "advanced"] as const;
+export type SettingsTab = typeof SETTINGS_TABS[number];
+
+/** The `?tab=` value to show; unknown or missing values fall back to Usenet. */
+export function normalizeSettingsTab(value: string | null | undefined): SettingsTab {
+    return SETTINGS_TABS.find(tab => tab === value) ?? "usenet";
+}
+
+export const SETTINGS_SECTION_LABELS: Record<SettingsSection, string> = {
+    usenet: "Usenet", indexers: "Indexers", profiles: "Search Profiles", watchdog: "Watchdog",
+    preflight: "Preflight", webdav: "WebDAV", sabnzbd: "SABnzbd", arrs: "Radarr / Sonarr",
+    repairs: "Library health", rclone: "Rclone", plex: "Plex", maintenance: "Maintenance",
+};
+
+/** Sections without a tab of their own live in the Advanced tab's accordion. */
+export function getSettingsSectionTab(section: SettingsSection): SettingsTab {
+    return SETTINGS_TABS.find(tab => tab === section) ?? "advanced";
+}

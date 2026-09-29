@@ -43,6 +43,7 @@ export function SabnzbdSettings({ config, setNewConfig }: SabnzbdSettingsProps) 
                 <Form.Label htmlFor="categories-input">Categories</Form.Label>
                 <TagInput
                     className={!isValidCategories(config["api.categories"]) ? `${styles.error} ${styles.input}` : styles.input}
+                    aria-invalid={!isValidCategories(config["api.categories"]) || undefined}
                     id="categories-input"
                     aria-describedby="categories-help"
                     value={config["api.categories"]}

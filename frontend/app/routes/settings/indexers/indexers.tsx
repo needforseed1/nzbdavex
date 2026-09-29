@@ -262,6 +262,7 @@ export function IndexersSettings({ config, setNewConfig }: IndexersSettingsProps
                             type="text"
                             id="indexers-default-proxy"
                             className={`${styles["form-input"]} ${!proxyValid ? styles.error : ""}`}
+                            aria-invalid={(!proxyValid) || undefined}
                             placeholder="http://proxy:8888"
                             value={proxyUrl}
                             onChange={e => handleProxyChange(e.target.value)}
@@ -307,6 +308,7 @@ export function IndexersSettings({ config, setNewConfig }: IndexersSettingsProps
                             type="text"
                             id="indexers-default-timeout"
                             className={`${styles["form-input"]} ${!isTimeoutValid(globalTimeoutRaw) ? styles.error : ""}`}
+                            aria-invalid={(!isTimeoutValid(globalTimeoutRaw)) || undefined}
                             placeholder={DEFAULT_TIMEOUT_SECONDS.toString()}
                             value={globalTimeoutRaw}
                             onChange={e => handleTimeoutChange(e.target.value)}
@@ -320,6 +322,7 @@ export function IndexersSettings({ config, setNewConfig }: IndexersSettingsProps
                             type="text"
                             id="indexers-default-search-limit"
                             className={`${styles["form-input"]} ${!isTimeoutValid(globalSearchLimitRaw) ? styles.error : ""}`}
+                            aria-invalid={(!isTimeoutValid(globalSearchLimitRaw)) || undefined}
                             placeholder={DEFAULT_SEARCH_RESULT_LIMIT.toString()}
                             value={globalSearchLimitRaw}
                             onChange={e => handleSearchLimitChange(e.target.value)}
@@ -878,6 +881,7 @@ function IndexerModal({ show, indexer, otherIndexerNames, onClose, onSave }: Ind
                                 type="text"
                                 id="indexer-name"
                                 className={`${styles["form-input"]} ${!isNameUnique && name.trim() !== "" ? styles.error : ""}`}
+                                aria-invalid={(!isNameUnique && name.trim() !== "") || undefined}
                                 placeholder="e.g. My Indexer"
                                 value={name}
                                 onChange={e => setName(e.target.value)}
@@ -893,6 +897,7 @@ function IndexerModal({ show, indexer, otherIndexerNames, onClose, onSave }: Ind
                                 type="text"
                                 id="indexer-url"
                                 className={`${styles["form-input"]} ${!isUrlValid && url !== "" ? styles.error : ""}`}
+                                aria-invalid={(!isUrlValid && url !== "") || undefined}
                                 placeholder="https://api.example.com"
                                 value={url}
                                 onChange={e => setUrl(e.target.value)}
@@ -946,6 +951,7 @@ function IndexerModal({ show, indexer, otherIndexerNames, onClose, onSave }: Ind
                                 type="text"
                                 id="indexer-proxy"
                                 className={`${styles["form-input"]} ${!isProxyValid && proxyUrl !== "" ? styles.error : ""}`}
+                                aria-invalid={(!isProxyValid && proxyUrl !== "") || undefined}
                                 placeholder="Leave blank to use global default"
                                 value={proxyUrl}
                                 onChange={e => setProxyUrl(e.target.value)}
@@ -960,6 +966,7 @@ function IndexerModal({ show, indexer, otherIndexerNames, onClose, onSave }: Ind
                                 type="text"
                                 id="indexer-rpm"
                                 className={`${styles["form-input"]} ${!isRpmValid && maxRpm !== "" ? styles.error : ""}`}
+                                aria-invalid={(!isRpmValid && maxRpm !== "") || undefined}
                                 placeholder="0"
                                 value={maxRpm}
                                 onChange={e => setMaxRpm(e.target.value)}
@@ -974,6 +981,7 @@ function IndexerModal({ show, indexer, otherIndexerNames, onClose, onSave }: Ind
                                 type="text"
                                 id="indexer-timeout"
                                 className={`${styles["form-input"]} ${!isTimeoutFieldValid && timeoutSeconds !== "" ? styles.error : ""}`}
+                                aria-invalid={(!isTimeoutFieldValid && timeoutSeconds !== "") || undefined}
                                 placeholder="Use global default"
                                 value={timeoutSeconds}
                                 onChange={e => setTimeoutSeconds(e.target.value.replace(/[^0-9]/g, ""))}
@@ -988,6 +996,7 @@ function IndexerModal({ show, indexer, otherIndexerNames, onClose, onSave }: Ind
                                 type="text"
                                 id="indexer-search-limit"
                                 className={`${styles["form-input"]} ${!isSearchResultLimitValid ? styles.error : ""}`}
+                                aria-invalid={(!isSearchResultLimitValid) || undefined}
                                 placeholder="Use global default"
                                 value={searchResultLimit}
                                 onChange={e => setSearchResultLimit(e.target.value.replace(/[^0-9]/g, ""))}
@@ -1002,6 +1011,7 @@ function IndexerModal({ show, indexer, otherIndexerNames, onClose, onSave }: Ind
                                 type="text"
                                 id="indexer-hit-limit"
                                 className={`${styles["form-input"]} ${!isHitLimitValid ? styles.error : ""}`}
+                                aria-invalid={(!isHitLimitValid) || undefined}
                                 placeholder="Unlimited"
                                 value={hitLimit}
                                 onChange={e => setHitLimit(e.target.value.replace(/[^0-9]/g, ""))}
@@ -1016,6 +1026,7 @@ function IndexerModal({ show, indexer, otherIndexerNames, onClose, onSave }: Ind
                                 type="text"
                                 id="indexer-download-limit"
                                 className={`${styles["form-input"]} ${!isDownloadLimitValid ? styles.error : ""}`}
+                                aria-invalid={(!isDownloadLimitValid) || undefined}
                                 placeholder="Unlimited"
                                 value={downloadLimit}
                                 onChange={e => setDownloadLimit(e.target.value.replace(/[^0-9]/g, ""))}
@@ -1030,6 +1041,7 @@ function IndexerModal({ show, indexer, otherIndexerNames, onClose, onSave }: Ind
                                 type="text"
                                 id="indexer-hit-reset-time"
                                 className={`${styles["form-input"]} ${!isHitResetValid ? styles.error : ""}`}
+                                aria-invalid={(!isHitResetValid) || undefined}
                                 placeholder="Rolling 24h"
                                 value={hitResetTime}
                                 onChange={e => setHitResetTime(e.target.value.replace(/[^0-9]/g, ""))}
@@ -1074,6 +1086,7 @@ function IndexerModal({ show, indexer, otherIndexerNames, onClose, onSave }: Ind
                                 type="text"
                                 id="indexer-extra-movie-cats"
                                 className={`${styles["form-input"]} ${!isExtraMovieCategoriesValid ? styles.error : ""}`}
+                                aria-invalid={(!isExtraMovieCategoriesValid) || undefined}
                                 placeholder="e.g. 2100,2200"
                                 value={extraMovieCategories}
                                 onChange={e => setExtraMovieCategories(e.target.value)}
@@ -1089,6 +1102,7 @@ function IndexerModal({ show, indexer, otherIndexerNames, onClose, onSave }: Ind
                                 type="text"
                                 id="indexer-extra-tv-cats"
                                 className={`${styles["form-input"]} ${!isExtraTvCategoriesValid ? styles.error : ""}`}
+                                aria-invalid={(!isExtraTvCategoriesValid) || undefined}
                                 placeholder="e.g. 5100,5200"
                                 value={extraTvCategories}
                                 onChange={e => setExtraTvCategories(e.target.value)}
@@ -1274,8 +1288,9 @@ function IndexerModal({ show, indexer, otherIndexerNames, onClose, onSave }: Ind
                     </div>
                     <div className={styles["modal-footer-right"]}>
                         <Button variant="secondary" onClick={onClose}>Cancel</Button>
-                        <Button variant="primary" onClick={handleSave} disabled={!isFormValid}>
-                            {indexer ? "Save Indexer" : "Add Indexer"}
+                        <Button variant="primary" onClick={handleSave} disabled={!isFormValid}
+                            title="Updates the page. Save settings to keep it.">
+                            Apply
                         </Button>
                     </div>
                 </div>

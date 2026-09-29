@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getDirtySettingsSections, getSettingsSection, getValidationSections } from "./settings-state";
+import {
+    getDirtySettingsSections,
+    getSettingsSection,
+    getSettingsSectionTab,
+    getValidationSections,
+    normalizeSettingsTab,
+} from "./settings-state";
 
 test("assigns representative keys to every settings section", () => {
     const expected = new Map([
@@ -47,4 +53,17 @@ test("derives cross-section validation dependencies", () => {
     assert.deepEqual([...validation].sort(), [
         "arrs", "indexers", "profiles", "repairs", "maintenance", "sabnzbd",
     ].sort());
+});
+
+test("reads the settings tab from the URL, falling back to Usenet", () => {
+    assert.equal(normalizeSettingsTab("indexers"), "indexers");
+    assert.equal(normalizeSettingsTab("advanced"), "advanced");
+    assert.equal(normalizeSettingsTab("webdav"), "usenet");
+    assert.equal(normalizeSettingsTab(null), "usenet");
+});
+
+test("finds the tab that holds each section", () => {
+    assert.equal(getSettingsSectionTab("preflight"), "preflight");
+    assert.equal(getSettingsSectionTab("webdav"), "advanced");
+    assert.equal(getSettingsSectionTab("maintenance"), "advanced");
 });
