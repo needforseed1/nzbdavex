@@ -8,10 +8,13 @@ namespace NzbWebDAV.Clients.Usenet.Contexts;
 /// from being cancelled by an outer deadline that was consumed while the
 /// attempt was still waiting for capacity. `ResponseInactivityTimeout`, when
 /// set for a pipelined command, bounds the silence between responses without
-/// replacing the absolute command timeout.
+/// replacing the absolute command timeout. `CommandTimeoutPerResponse`, when
+/// set for a pipelined command, extends the command window by that much for
+/// each expected response, so a large batch of slow answers can finish.
 /// </summary>
 internal sealed record ProviderAttemptContext(
     TimeSpan AcquisitionTimeout,
     TimeSpan CommandTimeout,
     Action? ArmCommandTimeout = null,
-    TimeSpan? ResponseInactivityTimeout = null);
+    TimeSpan? ResponseInactivityTimeout = null,
+    TimeSpan? CommandTimeoutPerResponse = null);

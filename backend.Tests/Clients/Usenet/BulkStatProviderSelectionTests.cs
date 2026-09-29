@@ -61,11 +61,12 @@ public class BulkStatProviderSelectionTests
     public void RecoveryBudgetGrowsWithTheIndeterminateWorkload()
     {
         var small = MultiProviderNntpClient.ResolveIndeterminateRecoveryBudget(4);
-        var medium = MultiProviderNntpClient.ResolveIndeterminateRecoveryBudget(5_000);
+        var medium = MultiProviderNntpClient.ResolveIndeterminateRecoveryBudget(476);
         var huge = MultiProviderNntpClient.ResolveIndeterminateRecoveryBudget(1_000_000);
 
         Assert.Equal(TimeSpan.FromSeconds(25), small);
-        Assert.Equal(TimeSpan.FromSeconds(65), medium);
+        // 476 misses over 8 connections, each possibly a 0.75 s slow miss.
+        Assert.Equal(TimeSpan.FromSeconds(60), medium);
         // Capped: one slow provider must not hold a health check open forever.
         Assert.Equal(TimeSpan.FromSeconds(120), huge);
         Assert.True(medium > small);

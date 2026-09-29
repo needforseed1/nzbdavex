@@ -203,6 +203,33 @@ public class BulkStatTransportTests
     }
 
     [Fact]
+    public async Task BulkStatYieldsCompletedResponsesBeforeReportingCancellation()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var server = RunPartiallyStallingServerAsync(listener, serverTimeout.Token);
+
+        using var client = new BaseNntpClient();
+        await client.ConnectAsync("127.0.0.1", port, false, serverTimeout.Token);
+        await client.AuthenticateAsync("user", "pass", serverTimeout.Token);
+        // Expires before the transport's two-second inactivity limit, like a
+        // caller's command window closing on a slow but still answering server.
+        using var commandWindow = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+        await using var results = client
+            .StatsPipelinedAsync(["a", "b"], 2, commandWindow.Token)
+            .GetAsyncEnumerator(commandWindow.Token);
+
+        Assert.True(await results.MoveNextAsync());
+        Assert.Equal("a", results.Current.SegmentId);
+        Assert.True(results.Current.Exists);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => results.MoveNextAsync().AsTask());
+        serverTimeout.Cancel();
+        await server;
+    }
+
+    [Fact]
     public async Task BulkStatTimesOutWhenAResponseStalls()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);

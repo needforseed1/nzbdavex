@@ -69,6 +69,30 @@ public class PipelinedFallbackTests
     }
 
     [Fact]
+    public async Task SlowSteadyMissesFinishInsteadOfTimingOutTheBatch()
+    {
+        // Some backends answer each miss in ~0.5 s, one after another. Ten
+        // 30 ms misses outlast the 100 ms base window but fit once the window
+        // grows by a fifth of the attempt timeout per requested article.
+        var slowClient = new CoveragePipelineClient(
+            _ => false, responseDelay: TimeSpan.FromMilliseconds(30));
+        using var client = new MultiProviderNntpClient([
+            CreateProvider(slowClient, ProviderType.Pooled, "slow-misses", 0),
+        ],
+            new ProviderUsageTracker(),
+            providerAttemptTimeout: TimeSpan.FromMilliseconds(250),
+            providerOperationTimeout: TimeSpan.FromMilliseconds(100));
+        var segments = Enumerable.Range(0, 10).Select(index => $"s{index}").ToArray();
+
+        var results = await CollectAsync(
+            client.StatsPipelinedAsync(segments, segments.Length, CancellationToken.None));
+
+        Assert.Equal(segments, results.Select(result => result.SegmentId));
+        Assert.All(results, result => Assert.False(result.Exists));
+        Assert.Single(slowClient.Batches);
+    }
+
+    [Fact]
     public async Task TimedOutBatchRetriesOnlyResponsesThatWereNotResolved()
     {
         var stalledClient = new RecordingPipelineClient(
@@ -1568,7 +1592,8 @@ public class PipelinedFallbackTests
     private sealed class CoveragePipelineClient(
         Func<string, bool> exists,
         Func<int, CancellationToken, Task>? beforeBatch = null,
-        Func<int, int, Exception?>? responseFailure = null) : NntpClient
+        Func<int, int, Exception?>? responseFailure = null,
+        TimeSpan responseDelay = default) : NntpClient
     {
         private int _batchCount;
 
@@ -1603,6 +1628,7 @@ public class PipelinedFallbackTests
                 cancellationToken.ThrowIfCancellationRequested();
                 if (responseFailure?.Invoke(batch, received) is { } exception)
                     throw exception;
+                if (responseDelay > TimeSpan.Zero) await Task.Delay(responseDelay, cancellationToken);
                 var segmentId = segmentIds[received];
                 yield return new PipelinedStatResult { SegmentId = segmentId, Exists = exists(segmentId) };
                 await Task.Yield();

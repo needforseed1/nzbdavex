@@ -54,7 +54,9 @@ public class MultiProviderNntpClient(
     private const int HealthQuarantinedRecoveryIdleFloor = 8;
     private const int HealthRecoveryConnectionReserve = 4;
     private const int HealthRecoveryMaxConnectionsPerProvider = 8;
-    private const int HealthRecoverySegmentsPerConnection = 512;
+    // Recovery targets are usually misses, which some backends answer in
+    // ~0.5 s each. Spread them so each connection finishes within the budget.
+    private const int HealthRecoverySegmentsPerConnection = 64;
     private const int HealthSequentialRecoverySegmentLimit = 8;
     // Deliberately loose. The qualification probe samples a limited subset, so
     // its coverage estimate carries sampling error. A tighter bar here would
@@ -84,6 +86,7 @@ public class MultiProviderNntpClient(
     private static readonly TimeSpan IndeterminateRecoveryBudgetPerThousandSegments =
         TimeSpan.FromSeconds(10);
     private static readonly TimeSpan MaxIndeterminateRecoveryBudget = TimeSpan.FromSeconds(120);
+    private static readonly TimeSpan SlowStatMissAllowance = TimeSpan.FromMilliseconds(750);
     // Cumulative, not consecutive: concurrent lanes complete out of order, so a
     // stale success must not erase a burst of failures. See RecordAttempt.
     private const int QuarantineFailureThreshold = 2;
@@ -151,6 +154,11 @@ public class MultiProviderNntpClient(
     private TimeSpan ProviderOperationTimeout => providerOperationTimeout ?? DefaultProviderOperationTimeout;
     private TimeSpan? PipelinedStatResponseInactivityTimeout =>
         pipelinedStatResponseInactivityTimeout;
+    // Some backends answer each "no such article" STAT in ~0.5 s, one after
+    // another, so a batch of misses outlasts a fixed window and never finishes.
+    // Allow a fifth of the attempt timeout per article (1 s by default). A
+    // silent socket is still cut by the transport's response inactivity limit.
+    private TimeSpan PipelinedStatCommandTimeoutPerResponse => ProviderAttemptTimeout / 5;
     private TimeSpan BodyProgressInactivityTimeout =>
         bodyProgressInactivityTimeout ?? DefaultBodyProgressInactivityTimeout;
     private TimeSpan BulkProbeTimeout => bulkStatProbeTimeout ?? BulkStatProbeTimeout;
@@ -170,6 +178,13 @@ public class MultiProviderNntpClient(
         var thousands = (segmentCount + 999) / 1000;
         var scaled = DefaultIndeterminateRecoveryBudget +
                      thousands * IndeterminateRecoveryBudgetPerThousandSegments;
+        // Each provider splits its targets over at most
+        // HealthRecoveryMaxConnectionsPerProvider connections; allow every
+        // segment on the busiest connection to be a slow miss.
+        var perConnection = (segmentCount + HealthRecoveryMaxConnectionsPerProvider - 1) /
+                            HealthRecoveryMaxConnectionsPerProvider;
+        var slowMisses = DefaultIndeterminateRecoveryBudget + perConnection * SlowStatMissAllowance;
+        if (slowMisses > scaled) scaled = slowMisses;
         return scaled < MaxIndeterminateRecoveryBudget ? scaled : MaxIndeterminateRecoveryBudget;
     }
 
@@ -3192,7 +3207,8 @@ public class MultiProviderNntpClient(
             attemptCts.SetContext(new ProviderAttemptContext(
                 acquisitionTimeout,
                 commandTimeout,
-                ResponseInactivityTimeout: PipelinedStatResponseInactivityTimeout));
+                ResponseInactivityTimeout: PipelinedStatResponseInactivityTimeout,
+                CommandTimeoutPerResponse: PipelinedStatCommandTimeoutPerResponse));
             var attempted = pending;
             var batch = attempted.Select(index => segmentIds[index]).ToArray();
             var stillPending = new List<int>(attempted.Count);

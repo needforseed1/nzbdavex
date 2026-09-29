@@ -526,7 +526,10 @@ public class MultiConnectionNntpClient(
             using var commandCts = attempt is null
                 ? null
                 : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            commandCts?.CancelAfter(attempt!.CommandTimeout);
+            var commandWindow = attempt is null
+                ? TimeSpan.Zero
+                : attempt.CommandTimeout + (attempt.CommandTimeoutPerResponse ?? TimeSpan.Zero) * expectedCount;
+            commandCts?.CancelAfter(commandWindow);
             using var inactivityCts = attempt?.ResponseInactivityTimeout is null
                 ? null
                 : CancellationTokenSource.CreateLinkedTokenSource(
@@ -599,7 +602,7 @@ public class MultiConnectionNntpClient(
                         connectionLock.Replace("pipeline-command-timeout");
                         throw new TimeoutException(
                             $"Provider {Host} did not complete the pipelined batch within " +
-                            $"{attempt!.CommandTimeout.TotalSeconds:0.#} seconds after acquiring a connection; " +
+                            $"{commandWindow.TotalSeconds:0.#} seconds after acquiring a connection; " +
                             $"{DescribePipelinedAttempt()}.",
                             e);
                     }

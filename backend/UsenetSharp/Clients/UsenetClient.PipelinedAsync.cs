@@ -152,6 +152,15 @@ public partial class UsenetClient
                 responses.AsSpan(0, received).ToArray(),
                 ExceptionDispatchInfo.Capture(failure));
         }
+        catch (OperationCanceledException e) when (cancellationToken.IsCancellationRequested)
+        {
+            // A caller's command window can expire while a slow but steady
+            // server is still answering (misses can take ~0.5 s each). Keep the
+            // answers already read so the retry covers only the unread tail.
+            return new BulkStatBatchResult(
+                responses.AsSpan(0, received).ToArray(),
+                ExceptionDispatchInfo.Capture(e));
+        }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             // Operational errors do not establish article absence. Preserve
