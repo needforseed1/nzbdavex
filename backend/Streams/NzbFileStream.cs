@@ -79,11 +79,12 @@ public class NzbFileStream(
     }
 
     private async Task<InterpolationSearch.Result> SeekSegment(long byteOffset, CancellationToken ct,
-        long? authoritativeSize = null)
+        long? authoritativeSize = null, bool estimateTransientFailures = true)
     {
         var searchSize = authoritativeSize ?? SegmentSearchSize;
         var avg = fileSegmentIds.Length > 0 ? Math.Max(1, searchSize / fileSegmentIds.Length) : 0;
-        return await InterpolationSearch.Find(
+        HashSet<int>? transientEstimates = null;
+        var result = await InterpolationSearch.Find(
             byteOffset,
             new LongRange(0, fileSegmentIds.Length),
             new LongRange(0, searchSize),
@@ -112,10 +113,12 @@ public class NzbFileStream(
                     var end = Math.Min(searchSize, start + avg);
                     return new LongRange(start, end);
                 }
-                catch (Exception e) when (!authoritativeSize.HasValue && readAheadBytes > 0 && !ct.IsCancellationRequested)
+                catch (Exception e) when (estimateTransientFailures && !authoritativeSize.HasValue &&
+                                          readAheadBytes > 0 && !ct.IsCancellationRequested)
                 {
                     Log.Warning(e,
                         "Seek probe transient failure on segment index {Index}. Using estimated range.", guess);
+                    (transientEstimates ??= []).Add(guess);
                     var start = guess * avg;
                     var end = Math.Min(searchSize, start + avg);
                     return new LongRange(start, end);
@@ -123,6 +126,18 @@ public class NzbFileStream(
             },
             ct
         ).ConfigureAwait(false);
+        if (transientEstimates?.Contains(result.FoundIndex) != true) return result;
+
+        // An estimated range may steer the search, but serving from it would
+        // shift real bytes by up to a segment. Confirm the chosen segment; if
+        // it is still unreachable, fail the request rather than guess.
+        var header = await usenetClient.GetYencHeadersAsync(fileSegmentIds[result.FoundIndex], ct)
+            .ConfigureAwait(false);
+        var actual = new LongRange(header.PartOffset, header.PartOffset + header.PartSize);
+        if (header.PartSize > 0 && actual.Contains(byteOffset))
+            return new InterpolationSearch.Result(result.FoundIndex, actual);
+        return await SeekSegment(byteOffset, ct, authoritativeSize, estimateTransientFailures: false)
+            .ConfigureAwait(false);
     }
 
     private async Task<Stream> GetFileStream(long rangeStart, CancellationToken cancellationToken)
@@ -250,16 +265,17 @@ public class NzbFileStream(
                 await body.DisposeAsync().ConfigureAwait(false);
             }
 
-            return new CombinedStream(SpliceHeadThenRest(head, index + 1, ct));
+            // Start read-ahead for the following segments now. The head is already
+            // in memory, so waiting until it drains would add a serial fetch to
+            // every seek. The wrapper owns the rest in case playback stops early.
+            var rest = GetMultiSegmentStream(index + 1, failFastOnFirstSegment: false, ct);
+            return new DisposableCallbackStream(
+                new CombinedStream([Task.FromResult<Stream>(head), Task.FromResult(rest)]),
+                onDispose: rest.Dispose,
+                onDisposeAsync: rest.DisposeAsync);
         }
 
         return null;
-    }
-
-    private IEnumerable<Task<Stream>> SpliceHeadThenRest(Stream head, int restFirstIndex, CancellationToken ct)
-    {
-        yield return Task.FromResult(head);
-        yield return Task.FromResult(GetMultiSegmentStream(restFirstIndex, failFastOnFirstSegment: false, ct));
     }
 
     private Stream GetMultiSegmentStream(int firstSegmentIndex, bool failFastOnFirstSegment,
