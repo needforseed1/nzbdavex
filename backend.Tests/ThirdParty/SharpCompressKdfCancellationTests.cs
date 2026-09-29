@@ -116,14 +116,15 @@ public class SharpCompressKdfCancellationTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void CancelledActualRar3DerivationCanRetryWithSameAndChangedSalt()
+    public async Task CancelledActualRar3DerivationCanRetryWithSameAndChangedSalt()
     {
         using var cache = new Rar3DerivedKeyCache();
         using var cts = new CancellationTokenSource();
         var password = new string('p', 128);
         var salt = new byte[8];
-        cts.CancelAfter(TimeSpan.FromMilliseconds(10));
-        Assert.ThrowsAny<OperationCanceledException>(() => new CryptKey3(password, cache).Transformer(salt, cts.Token));
+        var derivation = Task.Run(() => new CryptKey3(password, cache).Transformer(salt, cts.Token));
+        CancelOnceDerivationStarts(() => cache.DerivationCount, derivation, cts);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => derivation);
         foreach (var nextSalt in new[] { salt, Enumerable.Repeat((byte)1, 8).ToArray() })
         {
             using var cached = new CryptKey3(password, cache).Transformer(nextSalt);
@@ -146,7 +147,7 @@ public class SharpCompressKdfCancellationTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void CancelledActualRar5DerivationCanRetryWithSameAndChangedParameters()
+    public async Task CancelledActualRar5DerivationCanRetryWithSameAndChangedParameters()
     {
         using var cache = new Rar5DerivedKeyCache();
         using var cts = new CancellationTokenSource();
@@ -154,8 +155,9 @@ public class SharpCompressKdfCancellationTests(ITestOutputHelper output)
         info.LG2Count = 18;
         info.Salt = new byte[16];
         info.InitV = new byte[16];
-        cts.CancelAfter(TimeSpan.FromMilliseconds(10));
-        Assert.ThrowsAny<OperationCanceledException>(() => new CryptKey5("test", info, cache).Transformer(info.Salt, cts.Token));
+        var derivation = Task.Run(() => new CryptKey5("test", info, cache).Transformer(info.Salt, cts.Token));
+        CancelOnceDerivationStarts(() => cache.DerivationCount, derivation, cts);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => derivation);
         for (var attempt = 0; attempt < 3; attempt++)
         {
             if (attempt == 1) info.Salt[0]++;
@@ -166,6 +168,23 @@ public class SharpCompressKdfCancellationTests(ITestOutputHelper output)
             Assert.Equal(fresh.TransformFinalBlock(ciphertext, 0, ciphertext.Length),
                 cached.TransformFinalBlock(ciphertext, 0, ciphertext.Length));
         }
+    }
+
+    /// <summary>
+    /// Cancels while the key is being derived, without a timer. Under a busy
+    /// test run a 10 ms timer could fire after a 50-150 ms derivation had
+    /// already finished, so nothing was cancelled. The cache counts a
+    /// derivation just before it starts; cancelling from then on always lands
+    /// in the derivation or in the check before its key is published. The
+    /// wait spins on this thread: a thread-pool continuation could be delayed
+    /// just like the timer was.
+    /// </summary>
+    private static void CancelOnceDerivationStarts(
+        Func<int> derivationCount, Task derivation, CancellationTokenSource cts)
+    {
+        Assert.True(SpinWait.SpinUntil(() => derivationCount() > 0 || derivation.IsCompleted,
+            TimeSpan.FromSeconds(5)), "The key derivation never started.");
+        cts.Cancel();
     }
 
     private static Rar3DerivedKeyMaterial Material3() => new(new byte[16], new byte[16]);
