@@ -41,6 +41,10 @@ public class UrgentReadMarkingTests
         await stream.CopyToAsync(Stream.Null);
 
         Assert.True(client.Bodies["5"]);
+        // A fast seek already holds the target segment, so the read-ahead it
+        // starts is not urgent, including its first segment.
+        Assert.False(client.Permits["6"]);
+        Assert.False(client.Bodies["6"]);
         Assert.False(client.Bodies["7"]);
     }
 

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text;
 using NzbWebDAV.Clients.Usenet;
 using NzbWebDAV.Clients.Usenet.Models;
@@ -32,7 +33,26 @@ public class ShortArticleTests
         Assert.All(bytes[(2 * PartSize)..], b => Assert.Equal((byte)'C', b));
     }
 
-    private sealed class ShortPartClient(int shortIndex, int missingBytes) : WrappingNntpClient(null!)
+    // The first part is fetched with fail-fast at playback start. A short copy
+    // is real data, so it is padded there too, whether or not pipelining is on.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task ShortFirstPartIsPaddedAtPlaybackStart(int pipeliningDepth)
+    {
+        var client = new ShortPartClient(shortIndex: 0, missingBytes: 1, pipeliningDepth);
+        await using var stream = new NzbFileStream(client.Ids, 3 * PartSize, client, readAheadBytes: 3 * PartSize);
+
+        var bytes = new byte[3 * PartSize];
+        await stream.ReadExactlyAsync(bytes);
+
+        Assert.All(bytes[..(PartSize - 1)], b => Assert.Equal((byte)'A', b));
+        Assert.Equal(0, bytes[PartSize - 1]);
+        Assert.All(bytes[PartSize..(2 * PartSize)], b => Assert.Equal((byte)'B', b));
+    }
+
+    private sealed class ShortPartClient(int shortIndex, int missingBytes, int pipeliningDepth = 0)
+        : WrappingNntpClient(null!)
     {
         public string[] Ids { get; } = ["0", "1", "2"];
 
@@ -56,7 +76,17 @@ public class ShortArticleTests
         public override Task<UsenetDecodedBodyResponse> DecodedBodyAsync(SegmentId id,
             UsenetExclusiveConnection connection, CancellationToken ct) => DecodedBodyAsync(id, ct);
 
-        public override int PipeliningDepth => 0;
+        public override int PipeliningDepth => pipeliningDepth;
+
+        public override async IAsyncEnumerable<PipelinedBodyResult> DecodedBodiesPipelinedAsync(
+            IReadOnlyList<string> ids, int depth, [EnumeratorCancellation] CancellationToken ct)
+        {
+            foreach (var id in ids)
+            {
+                var body = await DecodedBodyAsync(id, ct);
+                yield return new PipelinedBodyResult { SegmentId = id, Found = true, Stream = body.Stream };
+            }
+        }
 
         // Like the posts seen in the wild: no =yend, and the final data line is
         // missing its last characters.

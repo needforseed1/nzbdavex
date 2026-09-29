@@ -1,4 +1,5 @@
-﻿using System.Threading.Channels;
+﻿using System.Runtime.ExceptionServices;
+using System.Threading.Channels;
 using NzbWebDAV.Clients.Usenet;
 using NzbWebDAV.Clients.Usenet.Concurrency;
 using NzbWebDAV.Clients.Usenet.Contexts;
@@ -21,6 +22,7 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
     private readonly long _expectedSegmentSize;
     private readonly long _readAheadTargetBytes;
     private readonly bool _failFastOnFirstSegment;
+    private readonly bool _urgentFirstSegment;
     private readonly int _pipeliningDepth;
     private readonly Channel<Task<Stream>> _streamTasks;
     private readonly ContextualCancellationTokenSource _cts;
@@ -36,14 +38,15 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
         long readAheadTargetBytes,
         long expectedSegmentSize,
         bool failFastOnFirstSegment,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        bool urgentFirstSegment = true
     )
     {
         if (bufferedArticleCapacity == 0)
             return new UnbufferedMultiSegmentStream(segmentIds, usenetClient, expectedSegmentSize);
 
         return new MultiSegmentStream(segmentIds, usenetClient, bufferedArticleCapacity, usenetClient.PipeliningDepth,
-            readAheadTargetBytes, expectedSegmentSize, failFastOnFirstSegment, cancellationToken);
+            readAheadTargetBytes, expectedSegmentSize, failFastOnFirstSegment, urgentFirstSegment, cancellationToken);
     }
 
     private MultiSegmentStream
@@ -55,6 +58,7 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
         long readAheadTargetBytes,
         long expectedSegmentSize,
         bool failFastOnFirstSegment,
+        bool urgentFirstSegment,
         CancellationToken cancellationToken
     )
     {
@@ -64,6 +68,7 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
         _readAheadTargetBytes = Math.Max(1, readAheadTargetBytes);
         _expectedSegmentSize = expectedSegmentSize;
         _failFastOnFirstSegment = failFastOnFirstSegment;
+        _urgentFirstSegment = urgentFirstSegment;
         _streamTasks = Channel.CreateBounded<Task<Stream>>(bufferedArticleCapacity);
         _cts = ContextualCancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _playbackDiagnostics = PlaybackDiagnosticContext.Current;
@@ -86,7 +91,7 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
                 // The reader is blocked only on the first segment; the rest is
                 // read-ahead. Set this explicitly: a stream created inside a
                 // seek's urgent scope must not make all its read-ahead urgent.
-                using var urgency = UrgentRead.Scope(i == 0);
+                using var urgency = UrgentRead.Scope(i == 0 && _urgentFirstSegment);
                 var connection = await _usenetClient.AcquireExclusiveConnectionAsync(segmentId, cancellationToken);
                 var streamTask = DownloadSegmentTracked(
                     segmentId, connection, isFirstSegment: i == 0, cancellationToken);
@@ -264,12 +269,12 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
             }
             catch (Exception e) when (!cancellationToken.IsCancellationRequested)
             {
-                if (_failFastOnFirstSegment && isFirstSegment) throw;
                 // A body that started and then broke — a wedged socket, or a part
                 // that decoded short — is refetchable. Substituting zeros on the
                 // first failure corrupts the file for a fault the sequential path
                 // routinely recovers from on the next attempt.
-                return await RefetchSegmentAsync(result.SegmentId, e, cancellationToken)
+                return await RefetchSegmentAsync(result.SegmentId, e,
+                        failFast: _failFastOnFirstSegment && isFirstSegment, cancellationToken)
                     .ConfigureAwait(false);
             }
         }
@@ -283,11 +288,14 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
     /// <summary>
     /// Fetches a segment again outside the pipeline after its pipelined body
     /// failed to materialize, giving it the same retry budget the sequential
-    /// path has before any zeros are served.
+    /// path has before any zeros are served. With <paramref name="failFast"/>,
+    /// a segment that would be zero-filled fails the stream instead, as the
+    /// sequential path does at playback start; a short copy is still padded.
     /// </summary>
     private async Task<Stream> RefetchSegmentAsync(
         string segmentId,
         Exception cause,
+        bool failFast,
         CancellationToken cancellationToken)
     {
         ShortSegment? shortest = null;
@@ -303,11 +311,15 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
                     .DecodedBodyAsync(segmentId, cancellationToken)
                     .ConfigureAwait(false);
                 if (response.Stream is null)
+                {
+                    if (failFast) throw new UsenetArticleNotFoundException(segmentId);
                     return ZeroFillSegment(segmentId);
+                }
                 return await DrainSegmentAsync(response.Stream, cancellationToken).ConfigureAwait(false);
             }
             catch (UsenetArticleNotFoundException e)
             {
+                if (failFast) throw;
                 return ZeroFillSegment(segmentId, e);
             }
             catch (Exception e) when (!cancellationToken.IsCancellationRequested)
@@ -317,9 +329,14 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
             }
         }
 
-        return shortest is not null
-            ? PadShortSegment(segmentId, shortest, cause)
-            : ZeroFillSegment(segmentId, cause);
+        if (shortest is not null) return PadShortSegment(segmentId, shortest, cause);
+        if (failFast)
+        {
+            Log.Warning(cause, "Segment {SegmentId} unavailable at playback start after {Attempts} attempts. " +
+                               "Failing the stream so the player surfaces an error.", segmentId, MaxBodyRetries + 1);
+            ExceptionDispatchInfo.Capture(cause).Throw();
+        }
+        return ZeroFillSegment(segmentId, cause);
     }
 
     /// <summary>

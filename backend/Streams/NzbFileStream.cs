@@ -268,7 +268,9 @@ public class NzbFileStream(
             // Start read-ahead for the following segments now. The head is already
             // in memory, so waiting until it drains would add a serial fetch to
             // every seek. The wrapper owns the rest in case playback stops early.
-            var rest = GetMultiSegmentStream(index + 1, failFastOnFirstSegment: false, ct);
+            // The player is not blocked on the rest, so none of it is urgent.
+            var rest = GetMultiSegmentStream(index + 1, failFastOnFirstSegment: false, ct,
+                urgentFirstSegment: false);
             return new DisposableCallbackStream(
                 new CombinedStream([Task.FromResult<Stream>(head), Task.FromResult(rest)]),
                 onDispose: rest.Dispose,
@@ -279,7 +281,7 @@ public class NzbFileStream(
     }
 
     private Stream GetMultiSegmentStream(int firstSegmentIndex, bool failFastOnFirstSegment,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool urgentFirstSegment = true)
     {
         var segmentIds = fileSegmentIds.AsMemory()[firstSegmentIndex..];
         var bufferedArticleCapacity = CalculateBufferedArticleCapacity(readAheadBytes, ExpectedSegmentSize);
@@ -289,7 +291,7 @@ public class NzbFileStream(
             : ExpectedSegmentSize * effectiveArticleCapacity;
         var effectiveTargetBytes = Math.Min(readAheadBytes, capacityBytes);
         return MultiSegmentStream.Create(segmentIds, usenetClient, bufferedArticleCapacity, effectiveTargetBytes,
-            ExpectedSegmentSize, failFastOnFirstSegment, cancellationToken);
+            ExpectedSegmentSize, failFastOnFirstSegment, cancellationToken, urgentFirstSegment);
     }
 
     internal static int CalculateBufferedArticleCapacity(long targetBytes, long expectedSegmentSize)
