@@ -250,9 +250,8 @@ public class HealthCheckService(
             {
                 EnsureAllowed(job, options, providers, work);
                 Log.Warning(e, "Health check was incomplete for {Path}", item.Path);
-                await Complete(db, job, item, HealthCheckResult.HealthResult.Unverified,
-                    $"Availability could not be verified: {e.Message} File retained. Retry due in one hour.",
-                    Details(e), work.Token).ConfigureAwait(false);
+                var (result, message) = IncompleteVerdict(damage.MissingArticles.Length, e);
+                await Complete(db, job, item, result, message, Details(e), work.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -341,6 +340,16 @@ public class HealthCheckService(
         try { await websocket.SendMessage(topic, message).ConfigureAwait(false); }
         catch (Exception e) { Log.Debug(e, "Health notification could not be delivered"); }
     }
+
+    // Misses are only recorded after every provider said no, so a later
+    // provider error cannot make the file healthy again.
+    internal static (HealthCheckResult.HealthResult Result, string Message) IncompleteVerdict(
+        int confirmedMissing, Exception error) => confirmedMissing > 0
+        ? (HealthCheckResult.HealthResult.Unhealthy,
+            $"Check stopped early after confirming {confirmedMissing} missing articles: {error.Message} " +
+            "File retained; replacement needs attention.")
+        : (HealthCheckResult.HealthResult.Unverified,
+            $"Availability could not be verified: {error.Message} File retained. Retry due in one hour.");
 
     internal static void ValidateSegments(IReadOnlyList<string> segments)
     {

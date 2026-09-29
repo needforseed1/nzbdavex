@@ -92,6 +92,14 @@ public class HealthRecheckTests
     }
 
     [Fact]
+    public void ProviderErrorAfterConfirmedMissesStillFailsTheFile()
+    {
+        var error = new TimeoutException("Article availability check timed out.");
+        Assert.Equal(HealthCheckResult.HealthResult.Unhealthy, HealthCheckService.IncompleteVerdict(1383, error).Result);
+        Assert.Equal(HealthCheckResult.HealthResult.Unverified, HealthCheckService.IncompleteVerdict(0, error).Result);
+    }
+
+    [Fact]
     public async Task CheckpointSurvivesReloadAndStaleCompletionCannotOverwriteCancellation()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
