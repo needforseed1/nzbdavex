@@ -1172,6 +1172,8 @@ export type GetLogsResponse = {
     oldestSequence: number,
     newestSequence: number,
     capacity: number,
+    // When the oldest entry still in the buffer was logged; null while empty.
+    oldestTimestampUnixMs?: number | null,
 }
 
 export type LogBroadcastMessage = {

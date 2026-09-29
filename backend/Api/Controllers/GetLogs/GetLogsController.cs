@@ -35,6 +35,7 @@ public class GetLogsController(LogBufferSink sink) : BaseApiController
             OldestSequence = snapshot.OldestSequence,
             NewestSequence = snapshot.NewestSequence,
             Capacity = sink.Capacity,
+            OldestTimestampUnixMs = snapshot.OldestTimestampUnixMs,
         }));
     }
 }

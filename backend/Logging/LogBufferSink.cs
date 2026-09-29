@@ -71,12 +71,15 @@ public sealed class LogBufferSink : ILogEventSink
 
         var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var matches = new List<LogEntry>(Math.Min(limit, _capacity));
+        long? oldestTimestamp = null;
 
         for (var i = 0; i < copy.Length; i++)
         {
             var entry = copy[i];
             if (entry is null) continue;
             counts[entry.Level] = counts.GetValueOrDefault(entry.Level) + 1;
+            if (oldestTimestamp is null || entry.TimestampUnixMs < oldestTimestamp)
+                oldestTimestamp = entry.TimestampUnixMs;
         }
 
         foreach (var entry in copy
@@ -96,7 +99,7 @@ public sealed class LogBufferSink : ILogEventSink
         }
 
         matches.Reverse();
-        return new LogSnapshot(matches, counts, oldest, newest);
+        return new LogSnapshot(matches, counts, oldest, newest, oldestTimestamp);
     }
 
     private static bool MatchesSearch(LogEntry entry, string search)
@@ -129,4 +132,6 @@ public sealed record LogSnapshot(
     IReadOnlyList<LogEntry> Entries,
     IReadOnlyDictionary<string, int> CountsByLevel,
     long OldestSequence,
-    long NewestSequence);
+    long NewestSequence,
+    // When the oldest entry still in the buffer was logged; null while empty.
+    long? OldestTimestampUnixMs = null);

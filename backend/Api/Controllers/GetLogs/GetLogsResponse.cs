@@ -10,4 +10,5 @@ public class GetLogsResponse : BaseApiResponse
     [JsonPropertyName("oldestSequence")] public required long OldestSequence { get; init; }
     [JsonPropertyName("newestSequence")] public required long NewestSequence { get; init; }
     [JsonPropertyName("capacity")] public required int Capacity { get; init; }
+    [JsonPropertyName("oldestTimestampUnixMs")] public long? OldestTimestampUnixMs { get; init; }
 }

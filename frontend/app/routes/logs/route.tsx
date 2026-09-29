@@ -46,6 +46,7 @@ export default function Logs({ loaderData }: Route.ComponentProps) {
     const [entries, setEntries] = useState<LogEntry[]>(loaderData.entries);
     const [counts, setCounts] = useState<Record<string, number>>(loaderData.countsByLevel);
     const [capacity] = useState<number>(loaderData.capacity);
+    const [oldestLoggedAt, setOldestLoggedAt] = useState<number | null>(loaderData.oldestTimestampUnixMs ?? null);
     const [enabledLevels, setEnabledLevels] = useState<Set<LogLevel>>(
         () => new Set(filters.levels),
     );
@@ -126,6 +127,7 @@ export default function Logs({ loaderData }: Route.ComponentProps) {
                 if (cancelled) return;
                 setEntries(data.entries ?? []);
                 setCounts(data.countsByLevel ?? {});
+                setOldestLoggedAt(data.oldestTimestampUnixMs ?? null);
                 setErrorText(null);
                 if (followLatestRef.current) requestAnimationFrame(scrollToTop);
             })
@@ -398,7 +400,12 @@ export default function Logs({ loaderData }: Route.ComponentProps) {
                         <div>
                             {totalInBuffer === 0
                                 ? "Nothing has been logged yet."
-                                : "Try widening your filters."}
+                                : search
+                                    ? <>Nothing in the buffer mentions “{search}”. Only the
+                                        last {capacity.toLocaleString()} entries are kept
+                                        {oldestLoggedAt ? <>, back to {new Date(oldestLoggedAt).toLocaleString()}</> : null},
+                                        and they are cleared on restart. Older entries are only in the container log.</>
+                                    : "Try widening your filters."}
                         </div>
                     </div>
                 ) : (
