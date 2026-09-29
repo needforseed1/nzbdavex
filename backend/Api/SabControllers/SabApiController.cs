@@ -80,6 +80,13 @@ public class SabApiController(
                 Error = e.Message
             });
         }
+        catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
+        {
+            // The client gave up, for example on a slow indexer during addurl.
+            // Nobody reads the response, and a timeout is not a server error.
+            Log.Debug("SAB API request mode={Mode} was cancelled by the client.", queryMode ?? "form");
+            return new EmptyResult();
+        }
         catch (Exception e)
         {
             // The response carries only the outer message, which for database
