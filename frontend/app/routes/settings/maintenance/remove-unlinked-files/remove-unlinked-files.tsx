@@ -1,7 +1,8 @@
-import { Alert, Button, Form } from "react-bootstrap";
+import { Alert, Button } from "react-bootstrap";
 import styles from "./remove-unlinked-files.module.css"
 import { useCallback, useEffect, useState } from "react";
 import { connectWebsocket, receiveMessage } from "~/utils/websocket-util";
+import { ConfirmModal } from "~/components/confirm-modal/confirm-modal";
 
 const cleanupTaskTopic = { 'ctp': 'state' };
 
@@ -35,6 +36,10 @@ type CleanupRun = {
     skippedCount: number;
     message: string | null;
     candidates: CleanupCandidate[];
+    // Null for scans recorded before these were kept.
+    linkFolders?: { folder: string; links: number }[] | null;
+    unrecognizedLinkCount?: number | null;
+    unrecognizedLinks?: { linkPath: string; target: string }[] | null;
 };
 
 type CleanupResponse = {
@@ -56,20 +61,42 @@ async function readCleanupResponse(response: Response): Promise<CleanupResponse>
     return payload;
 }
 
+const formatCount = (value: number) => value.toLocaleString();
+
+/** Share of mounted files, never shown as 0% while any file would be removed. */
+function formatShare(count: number, total: number): string | null {
+    if (total <= 0) return null;
+    const percent = (count * 100) / total;
+    return count > 0 && percent < 1 ? "less than 1%" : `${Math.round(percent)}%`;
+}
+
+/**
+ * Mounted files live under /content/<category>/<release>/. A movie's file is
+ * usually named like its release, so the release is shown only when it adds
+ * something, such as the season pack an episode came from.
+ */
+function describeCandidate(path: string): { fileName: string, release: string | null } {
+    const parts = path.split("/").filter(Boolean);
+    const fileName = parts.at(-1) ?? path;
+    const release = parts.length >= 2 ? parts[parts.length - 2] : null;
+    const stem = fileName.replace(/\.[^.]+$/, "");
+    return { fileName, release: release && release !== stem ? release : null };
+}
+
 export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
     const [connected, setConnected] = useState<boolean>(false);
     const [progress, setProgress] = useState<string | null>(null);
     const [isFetching, setIsFetching] = useState<boolean>(false);
     const [run, setRun] = useState<CleanupRun | null>(null);
     const [error, setError] = useState<string | null>(null);
-    const [checkedLibrary, setCheckedLibrary] = useState<boolean>(false);
+    const [isConfirming, setIsConfirming] = useState<boolean>(false);
 
     const libraryDir = savedConfig["media.library-dir"];
     const canStartScan = !!libraryDir && connected && !isFetching;
-    // Mirrors the backend: most mounted files lacking a link usually means the scan missed the library.
-    const mostlyUnlinked = !!run && run.mountedFileCount > 0 && run.candidateCount * 2 > run.mountedFileCount;
-    const canDelete = !!run && run.state === "Ready" && run.candidateCount > 0 && !isFetching
-        && (!mostlyUnlinked || checkedLibrary);
+    const canDelete = !!run && run.state === "Ready" && run.candidateCount > 0 && !isFetching;
+    const removalCount = run ? formatCount(run.candidateCount) : "";
+    const removalNoun = run?.candidateCount === 1 ? "file" : "files";
+    const removalShare = run ? formatShare(run.candidateCount, run.mountedFileCount) : null;
     const auditUrl = run
         ? `/api/remove-unlinked-files/audit?runId=${encodeURIComponent(run.runId)}`
         : null;
@@ -82,12 +109,21 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
         });
     }, []);
 
+    // Show the most recent scan, including one made by the daily schedule.
+    useEffect(() => {
+        let cancelled = false;
+        fetch("/api/remove-unlinked-files/latest")
+            .then(response => response.ok ? response.json() as Promise<CleanupResponse> : null)
+            .then(payload => { if (!cancelled && payload?.run) setRun(current => current ?? payload.run!); })
+            .catch(() => { /* The report is optional; a new scan still works. */ });
+        return () => { cancelled = true; };
+    }, []);
+
     const onDryRun = useCallback(async () => {
         setIsFetching(true);
         setError(null);
         setProgress(null);
         setRun(null);
-        setCheckedLibrary(false);
         try {
             const response = await fetch("/api/remove-unlinked-files/dry-run", { method: "POST" });
             const payload = await readCleanupResponse(response);
@@ -100,16 +136,15 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
     }, []);
 
     const onDeleteReviewed = useCallback(async () => {
+        setIsConfirming(false);
         if (!run || !canDelete) return;
-        if (!window.confirm(`Remove up to ${run.candidateCount} orphaned files from this scan?`)) return;
 
         const reviewedRunId = run.runId;
         setIsFetching(true);
         setError(null);
         try {
-            const confirm = mostlyUnlinked ? "&confirmMostlyUnlinked=1" : "";
             const response = await fetch(
-                `/api/remove-unlinked-files?runId=${encodeURIComponent(reviewedRunId)}${confirm}`,
+                `/api/remove-unlinked-files?runId=${encodeURIComponent(reviewedRunId)}`,
                 { method: "POST" });
             const payload = await readCleanupResponse(response);
             setRun(payload.run!);
@@ -122,99 +157,188 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
         } finally {
             setIsFetching(false);
         }
-    }, [run, canDelete, mostlyUnlinked]);
+    }, [run, canDelete]);
 
-    const auditText = run
-        ? run.candidates.map(candidate => {
-            const detail = candidate.reason ? ` — ${candidate.reason}` : "";
-            return `${candidate.outcome}: ${candidate.path} [${candidate.davItemId}]${detail}`;
-        }).join("\n") || "No orphaned files found."
-        : null;
+    const checkedCount = run && run.mountedFileCount > 0 ? formatCount(run.mountedFileCount) : null;
+    // Signs that the scan missed part of the library, so some listed files are still in use.
+    const emptyFolders = run?.linkFolders?.filter(folder => folder.links === 0) ?? [];
+    const unrecognizedCount = run?.unrecognizedLinkCount ?? 0;
+    const showScanWarning = !!run && run.state === "Ready" && run.candidateCount > 0
+        && (emptyFolders.length > 0 || unrecognizedCount > 0);
+    // The final "Done." line repeats what the report shows; keep failures and live progress.
+    const showProgress = !!progress && (isFetching || !progress.includes("Done."));
 
     return (
         <>
             {!libraryDir &&
-                <Alert className={styles.alert} variant="warning">
-                    Warning
-                    <ul className={styles.list}>
-                        <li className={styles["list-item"]}>
-                            You must first configure the Library Directory setting before running this task.
-                            Configure it under Advanced → Repairs.
-                        </li>
-                    </ul>
+                <Alert className="mb-2" variant="warning">
+                    Set the Library Directory under Advanced → Repairs before scanning.
                 </Alert>
             }
 
             <div className={styles.task}>
-                <Form.Group>
-                    <div className={styles.workflow}>
-                        <div className={styles.run}>
-                            <Button
-                                className={styles["run-button"]}
-                                variant={canStartScan ? "success" : "secondary"}
-                                onClick={onDryRun}
-                                disabled={!canStartScan}
-                            >
-                                {isFetching && !run ? "Scanning…" : "Scan"}
-                            </Button>
-                            {run && <span>
-                                Found {run.candidateCount} candidate{run.candidateCount === 1 ? "" : "s"}.
-                            </span>}
+                <p className={styles.intro}>
+                    Finds files in nzbdavex that nothing in your library links to. Scanning never removes anything,
+                    including the daily scheduled scan.
+                </p>
+
+                <div className={styles.toolbar}>
+                    <Button
+                        className={styles["run-button"]}
+                        variant={canStartScan ? "success" : "secondary"}
+                        onClick={onDryRun}
+                        disabled={!canStartScan}
+                    >
+                        {isFetching && !run ? "Scanning…" : "Scan now"}
+                    </Button>
+                    {run && <span className={styles.meta}>
+                        Last scan {new Date(run.createdAt).toLocaleString()}
+                        {auditUrl && <> · <a href={auditUrl} target="_blank" rel="noreferrer">JSON report</a></>}
+                    </span>}
+                </div>
+
+                {showProgress && <div className={styles["task-progress"]}>{progress}</div>}
+                {error && <Alert className={styles.alert} variant="danger">{error}</Alert>}
+
+                {showScanWarning &&
+                    <Alert className={styles.alert} variant="warning">
+                        <div className={styles.sectionTitle}>The scan may have missed part of your library</div>
+                        {unrecognizedCount > 0 && <>
+                            <p className={styles.warningText}>
+                                {formatCount(unrecognizedCount)} library {unrecognizedCount === 1 ? "link points" : "links point"} into
+                                nzbdavex but {unrecognizedCount === 1 ? "does" : "do"} not name a file the scan can match, usually
+                                because {unrecognizedCount === 1 ? "it uses" : "they use"} an old mount path or a /content/ path.
+                                Those files are listed below and would be removed.
+                            </p>
+                            <ul className={styles.warningList}>
+                                {(run!.unrecognizedLinks ?? []).slice(0, 3).map(link =>
+                                    <li key={link.linkPath}>{link.linkPath} → {link.target}</li>)}
+                            </ul>
+                        </>}
+                        {emptyFolders.length > 0 &&
+                            <p className={styles.warningText}>
+                                No links found in {emptyFolders.map(folder => folder.folder).join(", ")}. If this is a
+                                library folder, its bind mount may be missing, empty, or pointing at the wrong host path.
+                            </p>
+                        }
+                    </Alert>
+                }
+
+                {run && run.state === "Ready" && run.candidateCount > 0 &&
+                    <Alert className={styles.alert} variant="danger">
+                        <div className={styles.removalCount} role="status">
+                            {removalCount} {removalNoun} will be removed
                         </div>
-
-                        {run &&
-                            <section aria-label="Audit report">
-                                <div className={styles.auditSummary}>
-                                    State: {run.state}. Candidates: {run.candidateCount}
-                                    {run.mountedFileCount > 0 && <> of {run.mountedFileCount} mounted files</>}.
-                                    {" "}Deleted: {run.deletedCount}. Skipped: {run.skippedCount}.
-                                    {auditUrl && <> <a href={auditUrl} target="_blank" rel="noreferrer">JSON</a></>}
-                                </div>
-                                <div className={styles.auditSummary}>
-                                    Library links found: {run.rawLinkCount} pointing to {run.uniqueLinkedFileCount} files.
-                                    This should roughly match the number of movies and episodes in your Arr library.
-                                </div>
-                                <pre className={styles.audit}>{auditText}</pre>
-                            </section>
+                        {checkedCount &&
+                            <div className={styles.removalShare}>
+                                {removalCount} of {checkedCount} checked files ({removalShare})
+                            </div>
                         }
+                        <p className={styles.removalWarning}>
+                            These files have no symlink or STRM file in your library. If the scan missed a library
+                            folder, its files show up here too, and removing them breaks playback.
+                        </p>
+                        <Button
+                            variant="danger"
+                            onClick={() => setIsConfirming(true)}
+                            disabled={!canDelete}
+                        >
+                            {isFetching ? "Removing…" : `Remove ${removalCount} ${removalNoun}`}
+                        </Button>
+                    </Alert>
+                }
 
-                        {run && run.state === "Ready" && run.candidateCount > 0 &&
-                            <Alert className={styles.alert} variant="danger">
-                                {mostlyUnlinked && <>
-                                    <div>
-                                        Most mounted files have no library link. This usually means the scan missed part
-                                        of your library: the Library Directory setting or container binds leave out some
-                                        Arr library folders, or your media server reads the WebDAV mount directly.
-                                        Removing them would break playback. Check a few listed titles in Radarr or
-                                        Sonarr before continuing.
-                                    </div>
-                                    <Form.Check id="cleanup-checked-library" className="my-2"
-                                        label="I checked that these files are not in my library"
-                                        checked={checkedLibrary} disabled={isFetching}
-                                        onChange={e => setCheckedLibrary(e.target.checked)} />
-                                </>}
-                                <div>Only files in this report will be removed, after a fresh safety check.</div>
-                                <Button
-                                    className={styles.deleteButton}
-                                    variant="danger"
-                                    onClick={onDeleteReviewed}
-                                    disabled={!canDelete}
-                                >
-                                    {isFetching ? "Removing…" : "Remove orphaned files"}
-                                </Button>
-                            </Alert>
+                {run && run.state === "Ready" && run.candidateCount === 0 &&
+                    <Alert className={styles.alert} variant="success">
+                        No orphaned files{checkedCount && <>: all {checkedCount} checked files are linked from your library</>}.
+                    </Alert>
+                }
+
+                {run && run.state === "Processing" &&
+                    <Alert className={styles.alert} variant="info">Removing files from this scan…</Alert>
+                }
+
+                {run && run.state === "Consumed" &&
+                    <Alert className={styles.alert} variant="success">
+                        Removed {formatCount(run.deletedCount)} {run.deletedCount === 1 ? "file" : "files"}
+                        {run.completedAt && <> on {new Date(run.completedAt).toLocaleString()}</>}.
+                        {run.skippedCount > 0 && <> {formatCount(run.skippedCount)} skipped because they were linked
+                            or changed since the scan.</>}
+                    </Alert>
+                }
+
+                {run && (run.state === "Aborted" || run.state === "Failed") &&
+                    <Alert className={styles.alert} variant="warning">
+                        {run.message ?? "This scan could not be used."} Run a new scan.
+                    </Alert>
+                }
+
+                {run && run.candidates.length > 0 &&
+                    <section aria-label={run.state === "Ready" ? "Files to remove" : "Files in this scan"}>
+                        <div className={styles.sectionTitle}>
+                            {run.state === "Ready" ? "Files to remove" : "Files in this scan"}
+                        </div>
+                        <ul className={styles.fileList}>
+                            {run.candidates.map(candidate => {
+                                const { fileName, release } = describeCandidate(candidate.path);
+                                return (
+                                    <li key={candidate.davItemId} className={styles.fileItem} title={candidate.path}>
+                                        <div className={styles.fileName}>{fileName}</div>
+                                        {release && <div className={styles.fileFolder}>{release}</div>}
+                                        {candidate.outcome !== "Pending" &&
+                                            <div className={styles.fileOutcome}>
+                                                {candidate.outcome === "Deleted" ? "Removed" : "Skipped"}
+                                                {candidate.outcome === "Skipped" && candidate.reason && <>: {candidate.reason}</>}
+                                            </div>
+                                        }
+                                    </li>
+                                );
+                            })}
+                        </ul>
+                    </section>
+                }
+
+                {run &&
+                    <ul className={styles.details}>
+                        <li>
+                            Your library has {formatCount(run.rawLinkCount)} links
+                            to {formatCount(run.uniqueLinkedFileCount)} nzbdavex files. If that is far below the file
+                            count in Radarr and Sonarr, the scan missed a library folder.
+                        </li>
+                        {run.linkFolders && run.linkFolders.length > 0 &&
+                            <li>
+                                Links per library folder: {run.linkFolders.map((folder, index) => <span key={folder.folder}>
+                                    {index > 0 && " · "}{folder.folder} {formatCount(folder.links)}
+                                </span>)}
+                            </li>
                         }
-                    </div>
-
-                    {error && <Alert className={styles.alert} variant="danger">{error}</Alert>}
-                    {progress && <div className={styles["task-progress"]}>{progress}</div>}
-
-                    <Form.Text id="cleanup-task-progress-help" muted>
-                        <br />
-                        Scanning does not delete files. Removal uses this scan once and protects files in History.
-                    </Form.Text>
-                </Form.Group>
+                        {checkedCount &&
+                            <li>{checkedCount} files were checked. Files still in download History are never removed.</li>
+                        }
+                    </ul>
+                }
             </div>
+
+            {run &&
+                <ConfirmModal
+                    show={isConfirming}
+                    title={`Remove ${removalCount} ${removalNoun}?`}
+                    message={<>
+                        <strong>{removalCount} {removalNoun}</strong>
+                        {removalShare && <> ({removalShare} of checked files)</>} will
+                        be removed from nzbdavex.
+                        This cannot be undone. Files linked in your library or added to History since the scan are
+                        skipped.
+                        {showScanWarning && <>
+                            {" "}<strong>The scan may have missed part of your library.</strong> Check the warning above
+                            before you continue.
+                        </>}
+                    </>}
+                    cancelText="Cancel"
+                    confirmText={`Remove ${removalCount} ${removalNoun}`}
+                    onCancel={() => setIsConfirming(false)}
+                    onConfirm={onDeleteReviewed} />
+            }
         </>
     );
 }

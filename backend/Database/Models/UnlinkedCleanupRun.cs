@@ -17,6 +17,8 @@ public sealed class UnlinkedCleanupRun
     public int DeletedCount { get; set; }
     public int SkippedCount { get; set; }
     public string? Message { get; set; }
+    /// <summary>Links per library folder and unrecognized links, as JSON; null for runs recorded before this was tracked.</summary>
+    public string? ScanDetailsJson { get; set; }
 
     internal static void Configure(ModelBuilder b) => b.Entity<UnlinkedCleanupRun>(e =>
     {
@@ -32,6 +34,7 @@ public sealed class UnlinkedCleanupRun
             x => x.HasValue ? DateTimeOffset.FromUnixTimeSeconds(x.Value) : null);
         e.Property(x => x.Status).HasConversion<string>().IsRequired();
         e.Property(x => x.Message).IsRequired(false);
+        e.Property(x => x.ScanDetailsJson).IsRequired(false);
         e.HasIndex(x => x.CreatedAt);
     });
 }

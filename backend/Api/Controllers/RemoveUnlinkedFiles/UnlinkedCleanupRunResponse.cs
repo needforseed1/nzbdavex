@@ -15,7 +15,11 @@ public sealed record UnlinkedCleanupRunResponse(
     int DeletedCount,
     int SkippedCount,
     string? Message,
-    IReadOnlyList<UnlinkedCleanupCandidateResponse> Candidates)
+    IReadOnlyList<UnlinkedCleanupCandidateResponse> Candidates,
+    // Null for runs recorded before the scan kept these details.
+    IReadOnlyList<UnlinkedCleanupFolderResponse>? LinkFolders,
+    int? UnrecognizedLinkCount,
+    IReadOnlyList<UnlinkedCleanupUnrecognizedLinkResponse>? UnrecognizedLinks)
 {
     internal static UnlinkedCleanupRunResponse From(UnlinkedFileCleanup.SnapshotReport report) => new(
         report.RunId,
@@ -38,8 +42,16 @@ public sealed record UnlinkedCleanupRunResponse(
             candidate.CapturedCreatedAt,
             candidate.Outcome.ToString(),
             candidate.Reason,
-            candidate.ProcessedAt)).ToList());
+            candidate.ProcessedAt)).ToList(),
+        report.Details?.Folders.Select(x => new UnlinkedCleanupFolderResponse(x.Folder, x.Links)).ToList(),
+        report.Details?.UnrecognizedLinkCount,
+        report.Details?.UnrecognizedLinks
+            .Select(x => new UnlinkedCleanupUnrecognizedLinkResponse(x.LinkPath, x.Target)).ToList());
 }
+
+public sealed record UnlinkedCleanupFolderResponse(string Folder, int Links);
+
+public sealed record UnlinkedCleanupUnrecognizedLinkResponse(string LinkPath, string Target);
 
 public sealed record UnlinkedCleanupCandidateResponse(
     Guid DavItemId,

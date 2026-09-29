@@ -12,7 +12,7 @@ public class UnlinkedFileCleanupTests
     private static readonly DateTime Cutoff = new(2026, 1, 1);
 
     [Fact]
-    public async Task BatchedDeletionMatchesDryRunAndPreservesLinkedRecentAndHistoryFiles()
+    public async Task CandidatesExcludeLinkedRecentAndHistoryFiles()
     {
         await using var fixture = await Fixture.CreateAsync();
         var linked = await fixture.AddAsync();
@@ -25,38 +25,18 @@ public class UnlinkedFileCleanupTests
         Assert.Equal(105, await UnlinkedFileCleanup.CountAsync(fixture.Db, Cutoff, CancellationToken.None));
         var preview = await UnlinkedFileCleanup.FindAsync(fixture.Db, Cutoff, CancellationToken.None);
         Assert.Equal(expected.Order(), preview.Select(row => row.Id).Order());
-        var deleted = new List<UnlinkedFileCleanup.Item>();
-        while (true)
-        {
-            var batch = await UnlinkedFileCleanup.RemoveFilesAsync(fixture.Db, Cutoff, CancellationToken.None);
-            if (batch.Count == 0) break;
-            Assert.InRange(batch.Count, 1, 100);
-            deleted.AddRange(batch);
-        }
-
-        Assert.Equal(expected.Order(), deleted.Select(row => row.Id).Order());
-        Assert.Equal(3, await fixture.Db.Database.SqlQuery<int>($"SELECT COUNT(*) AS Value FROM DavItems").SingleAsync());
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task RechecksEligibilityWhenAFileOrDirectoryChangesBeforeDeletion(bool directory)
+    [Fact]
+    public async Task RechecksEligibilityWhenADirectoryChangesBeforeDeletion()
     {
         var interceptor = new BeforeDelete();
         await using var fixture = await Fixture.CreateAsync(interceptor);
-        var id = await fixture.AddAsync(directory: directory);
+        var id = await fixture.AddAsync(directory: true);
         await UnlinkedFileCleanup.StageLinkedIdsAsync(fixture.Db, [], CancellationToken.None);
-        interceptor.Action = async () =>
-        {
-            if (directory) await fixture.AddAsync(parentId: id);
-            else await fixture.Db.Database.ExecuteSqlInterpolatedAsync(
-                $"UPDATE DavItems SET HistoryItemId = {Guid.NewGuid()} WHERE Id = {id}");
-        };
+        interceptor.Action = async () => await fixture.AddAsync(parentId: id);
 
-        var deleted = directory
-            ? await UnlinkedFileCleanup.RemoveEmptyDirectoriesAsync(fixture.Db, Cutoff, CancellationToken.None)
-            : await UnlinkedFileCleanup.RemoveFilesAsync(fixture.Db, Cutoff, CancellationToken.None);
+        var deleted = await UnlinkedFileCleanup.RemoveEmptyDirectoriesAsync(fixture.Db, Cutoff, CancellationToken.None);
 
         Assert.True(interceptor.Invoked);
         Assert.Empty(deleted);

@@ -33,29 +33,59 @@ public sealed class UnlinkedCleanupSnapshotTests
         Assert.Equal(2, report.MountedFileCount);
     }
 
-    [Theory]
-    [InlineData(1, 2, true)]
-    [InlineData(1, 1, false)]
-    [InlineData(2, 1, false)]
-    public async Task MostlyUnlinkedSnapshotCannotBeClaimedWithoutConfirmation(int linkedCount, int candidateCount, bool mostlyUnlinked)
+    [Fact]
+    public async Task LatestReportIsTheNewestScan()
     {
-        // A scan that misses the library (wrong binds, media server reading the mount) flags most files.
         await using var fixture = await Fixture.CreateAsync();
-        var linked = new List<Guid>();
-        for (var i = 0; i < linkedCount; i++) linked.Add(await fixture.AddFileAsync($"/content/linked-{i}.mkv"));
-        for (var i = 0; i < candidateCount; i++) await fixture.AddFileAsync($"/content/candidate-{i}.mkv");
-        var report = await fixture.CreateSnapshotAsync(linked);
+        Assert.Null(await UnlinkedFileCleanup.GetLatestSnapshotReportAsync(fixture.Db, CancellationToken.None));
+        await fixture.AddFileAsync("/content/orphan.mkv");
+        var older = await fixture.CreateSnapshotAsync([], DateTimeOffset.UtcNow.AddDays(-1));
+        var newer = await fixture.CreateSnapshotAsync([], DateTimeOffset.UtcNow);
 
-        var unconfirmed = await UnlinkedFileCleanup.ClaimSnapshotAsync(
-            fixture.Db, report.RunId, DateTimeOffset.UtcNow, false, CancellationToken.None);
+        var latest = await UnlinkedFileCleanup.GetLatestSnapshotReportAsync(fixture.Db, CancellationToken.None);
 
-        Assert.Equal(!mostlyUnlinked, unconfirmed.Claimed);
-        Assert.Equal(mostlyUnlinked, unconfirmed.NeedsConfirmation);
-        if (!mostlyUnlinked) return;
-        Assert.Equal(UnlinkedCleanupRunStatus.Ready, unconfirmed.Status);
-        var confirmed = await UnlinkedFileCleanup.ClaimSnapshotAsync(
-            fixture.Db, report.RunId, DateTimeOffset.UtcNow, true, CancellationToken.None);
-        Assert.True(confirmed.Claimed);
+        Assert.NotEqual(older.RunId, newer.RunId);
+        Assert.Equal(newer.RunId, latest!.RunId);
+        Assert.Single(latest.Candidates);
+    }
+
+    [Fact]
+    public async Task ReportKeepsWhatTheScanSaw()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.AddFileAsync("/content/orphan.mkv");
+        var details = new UnlinkedFileCleanup.ScanDetails(
+            [new("/user/media/movie", 254), new("/user/media/tv", 0)],
+            1,
+            [new("/user/media/movie/a.mkv", "/old/mount/.ids/1/2/3/4/5/x")]);
+
+        var created = await fixture.CreateSnapshotAsync([], details: details);
+        var reloaded = await UnlinkedFileCleanup.GetSnapshotReportAsync(fixture.Db, created.RunId, CancellationToken.None);
+
+        Assert.Equal(details.Folders, reloaded!.Details!.Folders);
+        Assert.Equal(1, reloaded.Details.UnrecognizedLinkCount);
+        Assert.Equal(details.UnrecognizedLinks, reloaded.Details.UnrecognizedLinks);
+    }
+
+    [Fact]
+    public async Task OldReportsArePrunedButOneBeingProcessedIsKept()
+    {
+        // A daily scheduled scan adds a report every day.
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.AddFileAsync("/content/orphan.mkv");
+        var start = DateTimeOffset.UtcNow.AddDays(-100);
+        var processing = await fixture.CreateSnapshotAsync([], start);
+        var expired = await fixture.CreateSnapshotAsync([], start.AddDays(1));
+        Assert.True((await UnlinkedFileCleanup.ClaimSnapshotAsync(
+            fixture.Db, processing.RunId, DateTimeOffset.UtcNow, CancellationToken.None)).Claimed);
+
+        for (var day = 2; day < UnlinkedFileCleanup.RetainedSnapshots + 2; day++)
+            await fixture.CreateSnapshotAsync([], start.AddDays(day));
+
+        Assert.NotNull(await UnlinkedFileCleanup.GetSnapshotReportAsync(fixture.Db, processing.RunId, CancellationToken.None));
+        Assert.Null(await UnlinkedFileCleanup.GetSnapshotReportAsync(fixture.Db, expired.RunId, CancellationToken.None));
+        Assert.Equal(UnlinkedFileCleanup.RetainedSnapshots + 1, await fixture.Db.UnlinkedCleanupRuns.CountAsync());
+        Assert.False(await fixture.Db.UnlinkedCleanupCandidates.AnyAsync(x => x.RunId == expired.RunId));
     }
 
     [Fact]
@@ -141,9 +171,9 @@ public sealed class UnlinkedCleanupSnapshotTests
         await fixture.ProcessSnapshotAsync(report.RunId, []);
 
         var reused = await UnlinkedFileCleanup.ClaimSnapshotAsync(
-            fixture.Db, report.RunId, DateTimeOffset.UtcNow, true, CancellationToken.None);
+            fixture.Db, report.RunId, DateTimeOffset.UtcNow, CancellationToken.None);
         var missing = await UnlinkedFileCleanup.ClaimSnapshotAsync(
-            fixture.Db, Guid.NewGuid(), DateTimeOffset.UtcNow, true, CancellationToken.None);
+            fixture.Db, Guid.NewGuid(), DateTimeOffset.UtcNow, CancellationToken.None);
 
         Assert.False(reused.Claimed);
         Assert.True(reused.Exists);
@@ -209,24 +239,27 @@ public sealed class UnlinkedCleanupSnapshotTests
             return id;
         }
 
-        public async Task<UnlinkedFileCleanup.SnapshotReport> CreateSnapshotAsync(IReadOnlyCollection<Guid> linked)
+        public async Task<UnlinkedFileCleanup.SnapshotReport> CreateSnapshotAsync(
+            IReadOnlyCollection<Guid> linked, DateTimeOffset? createdAt = null,
+            UnlinkedFileCleanup.ScanDetails? details = null)
         {
             await UnlinkedFileCleanup.StageLinkedIdsAsync(Db, linked, CancellationToken.None);
             return await UnlinkedFileCleanup.CreateSnapshotAsync(
                 Db,
                 Guid.NewGuid(),
-                DateTimeOffset.UtcNow,
+                createdAt ?? DateTimeOffset.UtcNow,
                 Cutoff,
                 linked.Count,
                 Math.Max(5, linked.Count),
-                CancellationToken.None);
+                CancellationToken.None,
+                details);
         }
 
         public async Task<UnlinkedFileCleanup.SnapshotReport> ProcessSnapshotAsync(
             Guid runId, IReadOnlyCollection<Guid> linked)
         {
             var claim = await UnlinkedFileCleanup.ClaimSnapshotAsync(
-                Db, runId, DateTimeOffset.UtcNow, true, CancellationToken.None);
+                Db, runId, DateTimeOffset.UtcNow, CancellationToken.None);
             Assert.True(claim.Claimed);
             await UnlinkedFileCleanup.StageLinkedIdsAsync(Db, linked, CancellationToken.None);
             await UnlinkedFileCleanup.DeleteSnapshotCandidatesAsync(

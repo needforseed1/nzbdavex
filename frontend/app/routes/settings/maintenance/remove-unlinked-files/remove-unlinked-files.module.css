@@ -1,68 +1,107 @@
-.container {
-    max-width: 600px;
-}
-
 .task {
-    background-color: transparent;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
     padding: 4px 0;
     color: var(--text-secondary);
 }
 
+.intro {
+    margin: 0;
+}
+
 .alert {
-    margin-top: 8px;
+    margin: 0;
 }
 
-.run {
-    margin-top: 12px;
+.toolbar {
     display: flex;
-    flex-direction: row;
-    gap: 10px;
+    flex-wrap: wrap;
     align-items: center;
-}
-
-.workflow {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
+    gap: 12px;
 }
 
 .run-button {
     flex-shrink: 0;
 }
 
-.dryrun-button {
-    padding: 0 5px;
-}
-
-.auditSummary {
-    font-size: 12px;
-}
-
-.audit {
-    max-height: 320px;
-    margin: 0;
-    padding: 10px;
-    overflow: auto;
-    color: var(--text-secondary);
-    background: var(--bg-surface);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-    white-space: pre-wrap;
-}
-
-.deleteButton {
-    margin-top: 8px;
+.meta {
+    font-size: 13px;
+    color: var(--text-muted);
 }
 
 .task-progress {
-    font-size:12px;
+    font-size: 12px;
     white-space: pre-line;
+    color: var(--text-muted);
 }
 
-.list {
-    margin-bottom: 0;
+.removalCount {
+    font-size: 1.5rem;
+    font-weight: 600;
+    line-height: 1.2;
 }
 
-.list-item {
-    margin-top: 5px
+.removalShare {
+    font-size: 1rem;
+    margin-top: 2px;
+}
+
+.removalWarning {
+    margin: 10px 0 12px;
+}
+
+.sectionTitle {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin-bottom: 6px;
+}
+
+.fileList {
+    max-height: 320px;
+    overflow: auto;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+}
+
+.fileItem {
+    padding: 8px 10px;
+    overflow-wrap: anywhere;
+}
+
+.fileItem + .fileItem {
+    border-top: 1px solid var(--border-default);
+}
+
+.fileName {
+    color: var(--text-primary);
+}
+
+.fileFolder,
+.fileOutcome {
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.details {
+    margin: 0;
+    padding-left: 18px;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.warningText {
+    margin: 0 0 6px;
+}
+
+.warningList {
+    margin: 0 0 6px;
+    padding-left: 18px;
+    font-size: 12px;
+    overflow-wrap: anywhere;
 }

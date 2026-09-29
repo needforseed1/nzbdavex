@@ -8,7 +8,8 @@ using Serilog;
 namespace NzbWebDAV.Services;
 
 /// <summary>
-/// Runs the RemoveUnlinkedFilesTask daily at the configured time when scheduling is enabled.
+/// Scans for orphaned files daily at the configured time when scheduling is enabled.
+/// The scan only saves a report; removing files always needs a person to review it.
 /// </summary>
 public class RemoveOrphanedFilesSchedulerService : BackgroundService
 {
@@ -59,11 +60,9 @@ public class RemoveOrphanedFilesSchedulerService : BackgroundService
                     .CreateLinkedTokenSource(stoppingToken, _rescheduleCts.Token);
                 await Task.Delay(delay, delayLinked.Token).ConfigureAwait(false);
 
-                Log.Information("RemoveOrphanedFilesScheduler: running scheduled Remove Orphaned Files task");
-                // Scheduled cleanup intentionally remains a live destructive scan. It never
-                // resolves or consumes a user-reviewed manual snapshot.
+                Log.Information("RemoveOrphanedFilesScheduler: running scheduled orphaned-file scan");
                 var task = new RemoveUnlinkedFilesTask(
-                    _configManager, _websocketManager, RemoveUnlinkedFilesMode.ScheduledLiveCleanup);
+                    _configManager, _websocketManager, RemoveUnlinkedFilesMode.ScheduledScan);
                 await task.Execute().ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (SigtermUtil.IsSigtermTriggered())

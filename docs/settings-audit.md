@@ -175,7 +175,7 @@ Usenet concurrency, scheduling, buffering, and cache controls were moved to Usen
 | Setting(s) | Verdict | Review result |
 |---|---|---|
 | Startup VACUUM | **Working** | The container migration/startup path consumes it. It remains opt-in because VACUUM can be expensive. |
-| Daily orphan cleanup enabled/time | **Fixed / validated** | Enabled requires a library directory and valid local minutes 0–1439; an invalid stored time is not silently scheduled. |
+| Daily orphan scan enabled/time | **Fixed / validated** | Enabled requires a library directory and valid local minutes 0–1439; an invalid stored time is not silently scheduled. Since 1.7.0 the schedule only scans and saves a report; removal is always manual. |
 | Remove Orphans, STRM→symlink, blob migration actions | **Working / fixed visibility** | Text/navigation typos were corrected. Blob migration remains automatic; its status accordion is now shown only while legacy rows remain and disappears on completion. Destructive actions should consistently require confirmation. |
 
 ## Operational environment and container settings

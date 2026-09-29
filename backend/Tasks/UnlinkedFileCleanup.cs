@@ -1,6 +1,8 @@
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using NzbWebDAV.Database.Models;
+using NzbWebDAV.Utils;
 
 namespace NzbWebDAV.Tasks;
 
@@ -8,8 +10,7 @@ internal static class UnlinkedFileCleanup
 {
     internal sealed record Item(Guid Id, int Type, string Path);
     internal sealed record SnapshotItem(Guid Id, int Type, int SubType, string Path, DateTime CreatedAt);
-    internal sealed record SnapshotClaim(bool Claimed, bool Exists, UnlinkedCleanupRunStatus? Status,
-        bool NeedsConfirmation = false);
+    internal sealed record SnapshotClaim(bool Claimed, bool Exists, UnlinkedCleanupRunStatus? Status);
     internal sealed record SnapshotReport(
         Guid RunId,
         DateTimeOffset CreatedAt,
@@ -23,7 +24,33 @@ internal static class UnlinkedFileCleanup
         int DeletedCount,
         int SkippedCount,
         string? Message,
-        IReadOnlyList<SnapshotCandidateReport> Candidates);
+        IReadOnlyList<SnapshotCandidateReport> Candidates,
+        ScanDetails? Details = null);
+
+    internal sealed record FolderLinks(string Folder, int Links);
+    internal sealed record UnrecognizedLinkSample(string LinkPath, string Target);
+
+    /// <summary>
+    /// What the library scan saw, kept with the report so a scan that missed part of the
+    /// library shows it: a mounted folder with no links, or links into nzbdavex it could not match.
+    /// </summary>
+    internal sealed record ScanDetails(
+        IReadOnlyList<FolderLinks> Folders,
+        int UnrecognizedLinkCount,
+        IReadOnlyList<UnrecognizedLinkSample> UnrecognizedLinks)
+    {
+        internal const int MaxUnrecognizedSamples = 10;
+
+        public static ScanDetails From(LibraryLinkScanner.ScanResult scan)
+        {
+            var unrecognized = scan.Unrecognized ?? [];
+            return new ScanDetails(
+                (scan.Folders ?? []).Select(x => new FolderLinks(x.Folder, x.Links)).ToList(),
+                unrecognized.Count,
+                unrecognized.Take(MaxUnrecognizedSamples)
+                    .Select(x => new UnrecognizedLinkSample(x.LinkPath, x.Target)).ToList());
+        }
+    }
     internal sealed record SnapshotCandidateReport(
         Guid DavItemId,
         string Path,
@@ -71,13 +98,6 @@ internal static class UnlinkedFileCleanup
               AND i.HistoryItemId IS NULL AND i.CreatedAt < {createdBefore}
             """).SingleAsync(ct);
 
-    /// <summary>
-    /// Most eligible files lacking a link usually means the scan missed the library (container binds,
-    /// library setting, or a media server reading the mount directly), not that they are orphans.
-    /// </summary>
-    public static bool IsMostlyUnlinked(int candidateCount, int mountedFileCount) =>
-        mountedFileCount > 0 && candidateCount * 2 > mountedFileCount;
-
     public static Task<List<Item>> FindAsync(DbContext db, DateTime createdBefore, CancellationToken ct) =>
         db.Database.SqlQuery<Item>($"""
             SELECT Id, Type, Path FROM DavItems i
@@ -102,7 +122,8 @@ internal static class UnlinkedFileCleanup
         DateTime createdBefore,
         int rawLinkCount,
         int uniqueLinkedFileCount,
-        CancellationToken ct)
+        CancellationToken ct,
+        ScanDetails? details = null)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
         var items = await FindSnapshotItemsAsync(db, createdBefore, ct).ConfigureAwait(false);
@@ -116,6 +137,7 @@ internal static class UnlinkedFileCleanup
             UniqueLinkedFileCount = uniqueLinkedFileCount,
             CandidateCount = items.Count,
             MountedFileCount = mountedFileCount,
+            ScanDetailsJson = details is null ? null : JsonSerializer.Serialize(details),
         };
         db.Set<UnlinkedCleanupRun>().Add(run);
         db.Set<UnlinkedCleanupCandidate>().AddRange(items.Select(item => new UnlinkedCleanupCandidate
@@ -129,8 +151,43 @@ internal static class UnlinkedFileCleanup
             Outcome = UnlinkedCleanupCandidateOutcome.Pending,
         }));
         await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        await PruneOldSnapshotsAsync(db, ct).ConfigureAwait(false);
         await transaction.CommitAsync(ct).ConfigureAwait(false);
         return (await GetSnapshotReportAsync(db, runId, ct).ConfigureAwait(false))!;
+    }
+
+    /// <summary>
+    /// A daily scheduled scan adds a report every day. Keep the newest few for
+    /// review and audit; a report being processed is never removed.
+    /// </summary>
+    internal const int RetainedSnapshots = 20;
+
+    private static async Task PruneOldSnapshotsAsync(DbContext db, CancellationToken ct)
+    {
+        var expired = await db.Set<UnlinkedCleanupRun>().AsNoTracking()
+            .OrderByDescending(x => x.CreatedAt)
+            .ThenByDescending(x => x.Id)
+            .Skip(RetainedSnapshots)
+            .Where(x => x.Status != UnlinkedCleanupRunStatus.Processing)
+            .Select(x => x.Id)
+            .ToListAsync(ct).ConfigureAwait(false);
+        if (expired.Count == 0) return;
+
+        await db.Set<UnlinkedCleanupCandidate>().Where(x => expired.Contains(x.RunId))
+            .ExecuteDeleteAsync(ct).ConfigureAwait(false);
+        await db.Set<UnlinkedCleanupRun>().Where(x => expired.Contains(x.Id))
+            .ExecuteDeleteAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The most recent scan, manual or scheduled, so a report survives a page reload.</summary>
+    public static async Task<SnapshotReport?> GetLatestSnapshotReportAsync(DbContext db, CancellationToken ct)
+    {
+        var runId = await db.Set<UnlinkedCleanupRun>().AsNoTracking()
+            .OrderByDescending(x => x.CreatedAt)
+            .ThenByDescending(x => x.Id)
+            .Select(x => (Guid?)x.Id)
+            .FirstOrDefaultAsync(ct).ConfigureAwait(false);
+        return runId is { } id ? await GetSnapshotReportAsync(db, id, ct).ConfigureAwait(false) : null;
     }
 
     public static async Task<SnapshotReport?> GetSnapshotReportAsync(DbContext db, Guid runId, CancellationToken ct)
@@ -167,28 +224,26 @@ internal static class UnlinkedFileCleanup
             run.DeletedCount,
             run.SkippedCount,
             run.Message,
-            candidates);
+            candidates,
+            run.ScanDetailsJson is { } json ? JsonSerializer.Deserialize<ScanDetails>(json) : null);
     }
 
     public static async Task<SnapshotClaim> ClaimSnapshotAsync(
-        DbContext db, Guid runId, DateTimeOffset consumedAt, bool confirmedMostlyUnlinked, CancellationToken ct)
+        DbContext db, Guid runId, DateTimeOffset consumedAt, CancellationToken ct)
     {
-        // Mirrors IsMostlyUnlinked inside the claim, so an unconfirmed request can never start deleting.
         var claimed = await db.Set<UnlinkedCleanupRun>()
-            .Where(x => x.Id == runId && x.Status == UnlinkedCleanupRunStatus.Ready
-                && (confirmedMostlyUnlinked || x.MountedFileCount == 0 || x.CandidateCount * 2 <= x.MountedFileCount))
+            .Where(x => x.Id == runId && x.Status == UnlinkedCleanupRunStatus.Ready)
             .ExecuteUpdateAsync(update => update
                 .SetProperty(x => x.Status, UnlinkedCleanupRunStatus.Processing)
                 .SetProperty(x => x.ConsumedAt, consumedAt), ct)
             .ConfigureAwait(false);
         if (claimed == 1) return new SnapshotClaim(true, true, UnlinkedCleanupRunStatus.Processing);
 
-        var run = await db.Set<UnlinkedCleanupRun>().AsNoTracking()
+        var status = await db.Set<UnlinkedCleanupRun>().AsNoTracking()
             .Where(x => x.Id == runId)
-            .Select(x => new { x.Status, x.CandidateCount, x.MountedFileCount })
+            .Select(x => (UnlinkedCleanupRunStatus?)x.Status)
             .SingleOrDefaultAsync(ct).ConfigureAwait(false);
-        return new SnapshotClaim(false, run is not null, run?.Status,
-            run?.Status == UnlinkedCleanupRunStatus.Ready && IsMostlyUnlinked(run.CandidateCount, run.MountedFileCount));
+        return new SnapshotClaim(false, status.HasValue, status);
     }
 
     public static async Task<IReadOnlyList<Item>> DeleteSnapshotCandidatesAsync(
@@ -289,17 +344,6 @@ internal static class UnlinkedFileCleanup
                 .SetProperty(x => x.Message, message), ct)
             .ConfigureAwait(false);
     }
-
-    public static Task<List<Item>> RemoveFilesAsync(DbContext db, DateTime createdBefore, CancellationToken ct) =>
-        db.Database.SqlQuery<Item>($"""
-            DELETE FROM DavItems WHERE Id IN (
-                SELECT i.Id FROM DavItems i
-                WHERE i.Type = {(int)DavItem.ItemType.UsenetFile}
-                  AND i.HistoryItemId IS NULL AND i.CreatedAt < {createdBefore}
-                  AND NOT EXISTS (SELECT 1 FROM TMP_LINKED_FILES t WHERE t.Id = i.Id)
-                LIMIT 100
-            ) RETURNING Id, Type, Path
-            """).ToListAsync(ct);
 
     public static Task<List<Item>> RemoveEmptyDirectoriesAsync(DbContext db, DateTime createdBefore, CancellationToken ct) =>
         db.Database.SqlQuery<Item>($"""

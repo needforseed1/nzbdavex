@@ -7,7 +7,7 @@ namespace NzbWebDAV.Database.Migrations;
 [Migration("20260924000000_Add-Unlinked-Cleanup-Mounted-Count")]
 public sealed class AddUnlinkedCleanupMountedCount : Migration
 {
-    // Earlier runs keep 0: their share of unlinked files is unknown, so they need no extra confirmation.
+    // Earlier runs keep 0: the mounted total was not recorded when they were scanned.
     protected override void Up(MigrationBuilder migrationBuilder) => migrationBuilder.Sql("""
         ALTER TABLE "UnlinkedCleanupRuns" ADD COLUMN "MountedFileCount" INTEGER NOT NULL DEFAULT 0;
         """);

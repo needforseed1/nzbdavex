@@ -246,6 +246,7 @@ namespace NzbWebDAV.Database.Migrations
                     b.Property<int>("DeletedCount").HasColumnType("INTEGER");
                     b.Property<int>("SkippedCount").HasColumnType("INTEGER");
                     b.Property<string>("Message").HasColumnType("TEXT");
+                    b.Property<string>("ScanDetailsJson").HasColumnType("TEXT");
                     b.HasKey("Id");
                     b.HasIndex("CreatedAt");
                     b.ToTable("UnlinkedCleanupRuns", (string)null);

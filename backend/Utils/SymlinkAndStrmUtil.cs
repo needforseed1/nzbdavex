@@ -96,12 +96,9 @@ public static class SymlinkAndStrmUtil
     internal static IReadOnlyList<string> LibraryTraversalArguments(string directoryPath, string mountInfo)
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directoryPath));
-        var mounts = mountInfo.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-            .Select(line => line.Split(" - ", 2))
-            .Where(parts => parts.Length == 2 && parts[1].StartsWith("fuse.rclone ", StringComparison.Ordinal))
-            .Select(parts => parts[0].Split(' ')[4])
-            .Select(path => System.Text.RegularExpressions.Regex.Replace(path, @"\\([0-7]{3})",
-                match => ((char)Convert.ToInt32(match.Groups[1].Value, 8)).ToString()))
+        var mounts = ParseMountInfo(mountInfo)
+            .Where(mount => mount.FsType == "fuse.rclone")
+            .Select(mount => mount.MountPoint)
             .Distinct(StringComparer.Ordinal).ToArray();
         if (mounts.Any(mount => root == mount || root.StartsWith(mount.TrimEnd('/') + "/", StringComparison.Ordinal)))
             throw new InvalidOperationException("The library directory must not be inside an rclone download mount.");
@@ -147,6 +144,17 @@ public static class SymlinkAndStrmUtil
 
     private static bool IsSymLink(FileInfo x) =>
         x.Attributes.HasFlag(FileAttributes.ReparsePoint) && x.LinkTarget is not null;
+
+    /// <summary>Mount points and filesystem types from /proc/self/mountinfo, with octal escapes decoded.</summary>
+    internal static IReadOnlyList<(string MountPoint, string FsType)> ParseMountInfo(string mountInfo) =>
+        mountInfo.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Split(" - ", 2))
+            .Where(parts => parts.Length == 2 && parts[0].Split(' ').Length > 4)
+            .Select(parts => (
+                MountPoint: System.Text.RegularExpressions.Regex.Replace(parts[0].Split(' ')[4], @"\\([0-7]{3})",
+                    match => ((char)Convert.ToInt32(match.Groups[1].Value, 8)).ToString()),
+                FsType: parts[1].Split(' ')[0]))
+            .ToArray();
 
     public interface ISymlinkOrStrmInfo;
 

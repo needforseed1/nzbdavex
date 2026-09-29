@@ -11,15 +11,16 @@ public enum RemoveUnlinkedFilesMode
 {
     ManualDryRun,
     ManualDeleteReviewed,
-    ScheduledLiveCleanup,
+    // Scans on a schedule and saves a report. Removal always needs a person to
+    // review that report: one wrong mount would otherwise delete a library.
+    ScheduledScan,
 }
 
 public class RemoveUnlinkedFilesTask(
     ConfigManager configManager,
     WebsocketManager websocketManager,
     RemoveUnlinkedFilesMode mode,
-    Guid? reviewedRunId = null,
-    bool confirmedMostlyUnlinked = false
+    Guid? reviewedRunId = null
 ) : BaseTask
 {
     private readonly object _reportLock = new();
@@ -38,13 +39,11 @@ public class RemoveUnlinkedFilesTask(
             switch (mode)
             {
                 case RemoveUnlinkedFilesMode.ManualDryRun:
-                    await CreateManualSnapshotAsync().ConfigureAwait(false);
+                case RemoveUnlinkedFilesMode.ScheduledScan:
+                    await CreateSnapshotAsync().ConfigureAwait(false);
                     break;
                 case RemoveUnlinkedFilesMode.ManualDeleteReviewed:
                     await DeleteReviewedSnapshotAsync().ConfigureAwait(false);
-                    break;
-                case RemoveUnlinkedFilesMode.ScheduledLiveCleanup:
-                    await RunScheduledLiveCleanupAsync().ConfigureAwait(false);
                     break;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(mode), mode, null);
@@ -79,11 +78,16 @@ public class RemoveUnlinkedFilesTask(
         }
     }
 
-    private async Task CreateManualSnapshotAsync()
+    private async Task CreateSnapshotAsync()
     {
         var cutoff = DateTime.Now;
         var scan = await ScanLibraryAsync().ConfigureAwait(false);
-        if (!await ValidateLinkedFileGuardAsync(scan).ConfigureAwait(false)) return;
+        if (!await ValidateLinkedFileGuardAsync(scan).ConfigureAwait(false))
+        {
+            if (mode == RemoveUnlinkedFilesMode.ScheduledScan)
+                Log.Warning("Scheduled orphaned-file scan stopped: {Reason}", ErrorMessage);
+            return;
+        }
 
         await using var dbContext = new DavDatabaseContext();
         await UnlinkedFileCleanup.StageLinkedIdsAsync(dbContext, scan.UniqueDavItemIds, CancellationToken)
@@ -101,8 +105,14 @@ public class RemoveUnlinkedFilesTask(
             cutoff,
             scan.RawLinkCount,
             scan.UniqueDavItemIds.Count,
-            CancellationToken).ConfigureAwait(false);
+            CancellationToken,
+            UnlinkedFileCleanup.ScanDetails.From(scan)).ConfigureAwait(false);
         Succeeded = true;
+        if (mode == RemoveUnlinkedFilesMode.ScheduledScan)
+            Log.Information(
+                "Scheduled orphaned-file scan found {Candidates} of {Mounted} mounted files without a library link. " +
+                "Nothing was removed; review them under Settings > Advanced > Maintenance.",
+                SnapshotReport.CandidateCount, SnapshotReport.MountedFileCount);
         await Report($"Done. Captured {SnapshotReport.CandidateCount} reviewed candidates in dry-run {SnapshotId}.")
             .ConfigureAwait(false);
     }
@@ -119,8 +129,7 @@ public class RemoveUnlinkedFilesTask(
         SnapshotId = reviewedRunId;
         await using var dbContext = new DavDatabaseContext();
         var claim = await UnlinkedFileCleanup.ClaimSnapshotAsync(
-            dbContext, reviewedRunId.Value, DateTimeOffset.UtcNow, confirmedMostlyUnlinked, CancellationToken)
-            .ConfigureAwait(false);
+            dbContext, reviewedRunId.Value, DateTimeOffset.UtcNow, CancellationToken).ConfigureAwait(false);
         if (!claim.Claimed)
         {
             if (claim.Exists)
@@ -128,10 +137,7 @@ public class RemoveUnlinkedFilesTask(
                 SnapshotReport = await UnlinkedFileCleanup.GetSnapshotReportAsync(
                     dbContext, reviewedRunId.Value, CancellationToken).ConfigureAwait(false);
             }
-            ErrorMessage = claim.NeedsConfirmation
-                ? $"{SnapshotReport!.CandidateCount} of {SnapshotReport.MountedFileCount} mounted files have no library link. " +
-                  "Confirm that you checked them before removing."
-                : claim.Exists
+            ErrorMessage = claim.Exists
                 ? $"Dry-run {reviewedRunId} cannot be used because its state is {claim.Status}."
                 : $"Dry-run {reviewedRunId} does not exist.";
             await Report($"Aborted: {ErrorMessage}").ConfigureAwait(false);
@@ -191,52 +197,6 @@ public class RemoveUnlinkedFilesTask(
                      $"skipped {SnapshotReport.SkippedCount} because their state changed.").ConfigureAwait(false);
     }
 
-    private async Task RunScheduledLiveCleanupAsync()
-    {
-        var cutoff = DateTime.Now;
-        var scan = await ScanLibraryAsync().ConfigureAwait(false);
-        if (!await ValidateLinkedFileGuardAsync(scan).ConfigureAwait(false)) return;
-
-        await using var dbContext = new DavDatabaseContext();
-        await UnlinkedFileCleanup.StageLinkedIdsAsync(dbContext, scan.UniqueDavItemIds, CancellationToken)
-            .ConfigureAwait(false);
-        await Report("Searching for unlinked webdav items...").ConfigureAwait(false);
-        var totalCount = await UnlinkedFileCleanup.CountAsync(dbContext, cutoff, CancellationToken).ConfigureAwait(false);
-        var mountedCount = await UnlinkedFileCleanup.CountMountedAsync(dbContext, cutoff, CancellationToken)
-            .ConfigureAwait(false);
-        // Nobody reviews a scheduled run, so it never removes most of the mounted files.
-        if (UnlinkedFileCleanup.IsMostlyUnlinked(totalCount, mountedCount))
-        {
-            ErrorMessage = $"{totalCount} of {mountedCount} mounted files have no library link. " +
-                           "Scheduled cleanup removed nothing; run a scan and review it before removing files.";
-            await Report($"Aborted: {ErrorMessage}").ConfigureAwait(false);
-            Log.Warning("Scheduled unlinked-file cleanup aborted: {Unlinked} of {Mounted} mounted files have no library link",
-                totalCount, mountedCount);
-            return;
-        }
-        await Report($"Found {totalCount} webdav items to remove.").ConfigureAwait(false);
-
-        var removed = 0;
-        while (true)
-        {
-            var items = await UnlinkedFileCleanup.RemoveFilesAsync(dbContext, cutoff, CancellationToken)
-                .ConfigureAwait(false);
-            if (items.Count == 0) break;
-            _ = DavDatabaseContext.RcloneVfsForget(items.Select(x => new DavItem
-            {
-                Id = x.Id,
-                Type = (DavItem.ItemType)x.Type,
-                Path = x.Path
-            }).ToList());
-            removed += items.Count;
-            await Report($"Removing unlinked items...\nRemoved {removed}/{totalCount}...").ConfigureAwait(false);
-        }
-
-        await RemoveEmptyDirectoriesAsync(cutoff).ConfigureAwait(false);
-        Succeeded = true;
-        await Report($"Done. Removed {removed} unlinked files during scheduled cleanup.").ConfigureAwait(false);
-    }
-
     private async Task<LibraryLinkScanner.ScanResult> ScanLibraryAsync()
     {
         await Report("Scanning all linked files...").ConfigureAwait(false);
@@ -286,7 +246,12 @@ public class RemoveUnlinkedFilesTask(
 
     private Task Report(string message)
     {
-        var prefix = mode == RemoveUnlinkedFilesMode.ManualDryRun ? "Dry Run - " : string.Empty;
+        var prefix = mode switch
+        {
+            RemoveUnlinkedFilesMode.ManualDryRun => "Dry Run - ",
+            RemoveUnlinkedFilesMode.ScheduledScan => "Scheduled Scan - ",
+            _ => string.Empty,
+        };
         lock (_reportLock)
         {
             var previous = _reportQueue;

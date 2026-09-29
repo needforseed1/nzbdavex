@@ -24,6 +24,57 @@ public sealed class LibraryLinkScannerTests
     }
 
     [Fact]
+    public async Task LinksIntoNzbdavexThatNameNoFileAreReported()
+    {
+        // These leave their files looking orphaned: a content path inside the mount, an
+        // .ids link under another mount directory, and a /view/ URL that is not /view/.ids/.
+        using var fixture = new LibraryFixture();
+        var id = Guid.Parse("44444444-4444-4444-4444-444444444444");
+        fixture.AddAbsoluteSymlink("recognized.mkv", id);
+        var contentPath = fixture.AddSymlinkTo("content-path.mkv", Path.Combine(fixture.MountDirectory, "content", "tv", "a.mkv"));
+        var otherMount = fixture.AddSymlinkTo("old-mount.mkv", $"/old/mount/.ids/5/5/5/5/5/{Guid.NewGuid()}");
+        var viewContent = fixture.AddStrm("view-content.strm", "http://nzbdavex:3000/view/content/tv/a.mkv");
+        fixture.AddSymlinkTo("real-file.mkv", "/downloads/complete/a.mkv");
+        fixture.AddStrm("other-service.strm", "http://jellyfin:8096/videos/abc/stream");
+
+        var result = await LibraryLinkScanner.ScanAsync(fixture.Config);
+
+        Assert.True(result.IsComplete, result.ErrorMessage);
+        Assert.Equal([id], result.UniqueDavItemIds);
+        Assert.Equal([contentPath, otherMount, viewContent], result.Unrecognized!.Select(x => x.LinkPath).Order());
+    }
+
+    [Fact]
+    public void LinksAreCountedPerMountedLibraryFolder()
+    {
+        const string mountInfo = """
+            1 0 0:1 / /user/media/tv ro - fuse.shfs shfs rw
+            2 0 0:2 / /user/media/movie ro - fuse.shfs shfs rw
+            3 0 0:3 / /user/media/barnefilm ro - fuse.shfs shfs rw
+            4 0 0:4 / /user/media/remote rw - xfs /dev/sdb1 rw
+            5 0 0:5 / /user/media/remote/mount rw - fuse.rclone davex: rw
+            6 0 0:6 / /proc rw - proc proc rw
+            """;
+
+        var folders = LibraryLinkScanner.CountLinksPerFolder("/user/media", mountInfo, [
+            "/user/media/tv/Show/S01/a.mkv", "/user/media/tv/Show/S01/b.mkv", "/user/media/movie/Film/f.mkv",
+        ]);
+
+        // An empty bind shows as a folder with no links; the rclone alias is not a library.
+        Assert.Equal(
+            [("/user/media/barnefilm", 0), ("/user/media/movie", 1), ("/user/media/tv", 2)],
+            folders.Select(x => (x.Folder, x.Links)));
+    }
+
+    [Fact]
+    public void LinksOutsideMountedFoldersCountUnderTheLibraryRoot()
+    {
+        var folders = LibraryLinkScanner.CountLinksPerFolder("/library", "", ["/library/tv/a.mkv"]);
+
+        Assert.Equal([("/library", 1)], folders.Select(x => (x.Folder, x.Links)));
+    }
+
+    [Fact]
     public async Task ScanFailsClosedWhenLibraryTraversalCannotStart()
     {
         var config = new ConfigManager();
@@ -109,6 +160,15 @@ public sealed class LibraryLinkScannerTests
 
         public ConfigManager Config { get; }
 
+        public string MountDirectory => _mountDirectory;
+
+        public string AddSymlinkTo(string name, string target)
+        {
+            var linkPath = Path.Combine(_libraryDirectory, name);
+            File.CreateSymbolicLink(linkPath, target);
+            return linkPath;
+        }
+
         public string AddAbsoluteSymlink(string name, Guid davItemId)
         {
             var target = GetTarget(davItemId);
@@ -124,8 +184,12 @@ public sealed class LibraryLinkScannerTests
             File.CreateSymbolicLink(linkPath, target);
         }
 
-        public void AddStrm(string name, string contents) =>
-            File.WriteAllText(Path.Combine(_libraryDirectory, name), contents);
+        public string AddStrm(string name, string contents)
+        {
+            var path = Path.Combine(_libraryDirectory, name);
+            File.WriteAllText(path, contents);
+            return path;
+        }
 
         private string GetTarget(Guid davItemId)
         {

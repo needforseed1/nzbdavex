@@ -47,7 +47,7 @@ export function Maintenance({
                         type="switch"
                         id="remove-orphaned-schedule-enabled-checkbox"
                         aria-describedby="remove-orphaned-schedule-help"
-                        label={'Schedule "Remove Orphaned Files" Task Daily'}
+                        label="Scan for Orphaned Files Daily"
                         checked={scheduleEnabled}
                         disabled={!scheduleEnabled && !hasLibraryDirectory}
                         isInvalid={scheduleEnabled && (!hasLibraryDirectory || !scheduleTimeValid)}
@@ -113,8 +113,9 @@ export function Maintenance({
                             ? "Configure a Library Directory under Repairs before enabling this schedule."
                             : !scheduleTimeValid && scheduleEnabled
                                 ? "The stored schedule time is invalid. Choose a time between midnight and 23:59."
-                                : <>When enabled, the "Remove Orphaned Files" task will run every day at the specified time.
-                                    You may need to set the TZ env variable to ensure the correct timezone.</>}
+                                : <>When enabled, nzbdavex scans for orphaned files every day at the specified time. The scan
+                                    never removes files: review its report under "Remove Orphaned Files" below and remove
+                                    them yourself. You may need to set the TZ env variable to ensure the correct timezone.</>}
                     </Form.Text>
                 </Form.Group>
             </div>
