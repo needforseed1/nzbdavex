@@ -36,6 +36,7 @@ public class YencStream : FastReadOnlyNonSeekableStream
     private RapidYencDecoderState? _decoderState;
 
     private bool _endReached;
+    private YencPartTooShortException? _shortfall;
 
     // Completeness tracking. A body that decodes to fewer bytes than its part
     // declares is truncated, and accepting it would silently shift every later
@@ -105,6 +106,7 @@ public class YencStream : FastReadOnlyNonSeekableStream
 
         if (_endReached && _decodeBufferPosition >= _decodeBufferLength)
         {
+            if (_shortfall is not null) throw _shortfall;
             return 0; // End of stream
         }
 
@@ -128,7 +130,7 @@ public class YencStream : FastReadOnlyNonSeekableStream
                 if (lineMemory.Length == 0)
                 {
                     _endReached = true;
-                    ThrowIfIncomplete();
+                    RecordShortfall(trailerReceived: false);
                     break;
                 }
 
@@ -138,7 +140,7 @@ public class YencStream : FastReadOnlyNonSeekableStream
                 if (StartsWithYEnd(lineSpan))
                 {
                     _endReached = true;
-                    ThrowIfIncomplete();
+                    RecordShortfall(trailerReceived: true);
                     break;
                 }
 
@@ -167,6 +169,9 @@ public class YencStream : FastReadOnlyNonSeekableStream
             }
         }
 
+        // Hand over the bytes decoded in this call before reporting a short
+        // part, so the caller keeps every byte the article delivered.
+        if (totalRead == 0 && _shortfall is not null) throw _shortfall;
         return totalRead;
     }
 
@@ -337,11 +342,12 @@ public class YencStream : FastReadOnlyNonSeekableStream
     }
 
     /// <summary>
-    /// Rejects a body that stopped early. Only under-runs are treated as errors:
-    /// a part that decodes to more than its declared size cannot be truncated,
-    /// so an over-run is left to the caller rather than failing the download.
+    /// Records a body that ended short; the read after its last bytes reports
+    /// it. Only under-runs are treated as errors: a part that decodes to more
+    /// than its declared size cannot be truncated, so an over-run is left to
+    /// the caller rather than failing the download.
     /// </summary>
-    private void ThrowIfIncomplete()
+    private void RecordShortfall(bool trailerReceived)
     {
         // A missing =yend is deliberately not an error. Real articles reach EOF
         // without one often enough — observed on ngPost-posted parts that had
@@ -351,8 +357,7 @@ public class YencStream : FastReadOnlyNonSeekableStream
         // that actually means truncation.
         var declared = _yencHeaders?.PartSize ?? 0;
         if (declared > 0 && _decodedBytes < declared)
-            throw new InvalidDataException(
-                $"yEnc part decoded to {_decodedBytes} bytes but declares {declared}.");
+            _shortfall = new YencPartTooShortException(_decodedBytes, declared, trailerReceived);
     }
 
     private void EnsureDecodeBufferCapacity(int required)

@@ -1,4 +1,5 @@
 using System.Text;
+using UsenetSharp.Exceptions;
 using UsenetSharp.Streams;
 
 namespace NzbWebDAV.Tests.UsenetSharp.Streams;
@@ -41,7 +42,7 @@ public class YencStreamTests
         var truncated = Article(dataLines: 3, declaredLines: 5, includeTrailer: false);
         await using var stream = new YencStream(new MemoryStream(truncated));
 
-        await Assert.ThrowsAsync<InvalidDataException>(() => stream.CopyToAsync(new MemoryStream()));
+        await Assert.ThrowsAsync<YencPartTooShortException>(() => stream.CopyToAsync(new MemoryStream()));
     }
 
     [Fact]
@@ -66,7 +67,23 @@ public class YencStreamTests
         var short_ = Article(dataLines: 3, declaredLines: 5);
         await using var stream = new YencStream(new MemoryStream(short_));
 
-        await Assert.ThrowsAsync<InvalidDataException>(() => stream.CopyToAsync(new MemoryStream()));
+        await Assert.ThrowsAsync<YencPartTooShortException>(() => stream.CopyToAsync(new MemoryStream()));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShortPartReportsItsSizesAndWhetherTheTrailerArrived(bool includeTrailer)
+    {
+        var short_ = Article(dataLines: 3, declaredLines: 5, includeTrailer);
+        await using var stream = new YencStream(new MemoryStream(short_));
+
+        var error = await Assert.ThrowsAsync<YencPartTooShortException>(
+            () => stream.CopyToAsync(new MemoryStream()));
+
+        Assert.Equal(3 * LineLength, error.DecodedBytes);
+        Assert.Equal(5 * LineLength, error.DeclaredBytes);
+        Assert.Equal(includeTrailer, error.TrailerReceived);
     }
 
     [Fact]

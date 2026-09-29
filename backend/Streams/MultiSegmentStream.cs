@@ -7,6 +7,7 @@ using NzbWebDAV.Exceptions;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Services;
 using Serilog;
+using UsenetSharp.Exceptions;
 using UsenetSharp.Streams;
 
 namespace NzbWebDAV.Streams;
@@ -139,6 +140,7 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
         CancellationToken cancellationToken
     )
     {
+        ShortSegment? shortest = null;
         for (var attempt = 0; ; attempt++)
         {
             try
@@ -166,6 +168,7 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
             }
             catch (Exception e) when (!cancellationToken.IsCancellationRequested)
             {
+                ShortSegment.Keep(ref shortest, e);
                 if (attempt < MaxBodyRetries)
                 {
                     ReportRetry(segmentId, e, attempt + 1);
@@ -173,6 +176,10 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
                         .ConfigureAwait(false);
                     continue;
                 }
+
+                // Every attempt found the same short copy. Its bytes are real,
+                // so pad only what the post itself is missing.
+                if (shortest is not null) return PadShortSegment(segmentId, shortest, e);
 
                 if (_failFastOnFirstSegment && isFirstSegment)
                 {
@@ -283,6 +290,8 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
         Exception cause,
         CancellationToken cancellationToken)
     {
+        ShortSegment? shortest = null;
+        ShortSegment.Keep(ref shortest, cause);
         for (var attempt = 1; attempt <= MaxBodyRetries; attempt++)
         {
             ReportRetry(segmentId, cause, attempt);
@@ -303,11 +312,14 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
             }
             catch (Exception e) when (!cancellationToken.IsCancellationRequested)
             {
+                ShortSegment.Keep(ref shortest, e);
                 cause = e;
             }
         }
 
-        return ZeroFillSegment(segmentId, cause);
+        return shortest is not null
+            ? PadShortSegment(segmentId, shortest, cause)
+            : ZeroFillSegment(segmentId, cause);
     }
 
     /// <summary>
@@ -343,17 +355,60 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
 
     private async Task<Stream> DrainSegmentAsync(Stream source, CancellationToken cancellationToken)
     {
+        var capacity = _expectedSegmentSize is > 0 and <= int.MaxValue ? (int)_expectedSegmentSize : 0;
+        var buffer = new MemoryStream(capacity);
         try
         {
-            var capacity = _expectedSegmentSize is > 0 and <= int.MaxValue ? (int)_expectedSegmentSize : 0;
-            var buffer = new MemoryStream(capacity);
             await source.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
             buffer.Position = 0;
             return buffer;
         }
+        catch (Exception e) when (e.TryGetCausingException(out YencPartTooShortException? tooShort))
+        {
+            // The decoder only reports this once the whole article has arrived,
+            // so the buffer holds every byte the post actually has.
+            throw new ShortSegment.Exception(new ShortSegment(buffer, tooShort!.DeclaredBytes), e);
+        }
         finally
         {
             await source.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private Stream PadShortSegment(string segmentId, ShortSegment segment, Exception cause)
+    {
+        var decoded = segment.Decoded;
+        decoded.Position = 0;
+        var missing = Math.Max(0, segment.DeclaredBytes - decoded.Length);
+        if (missing == 0) return decoded;
+        return new CombinedStream([
+            Task.FromResult<Stream>(decoded),
+            Task.FromResult<Stream>(new ZeroFilledSegmentStream(missing, segmentId, _playbackDiagnostics, cause)),
+        ]);
+    }
+
+    /// <summary>
+    /// The bytes a short article did deliver, and the size its part header
+    /// declares. Kept across retries so a copy that is short everywhere is
+    /// served with only its missing tail padded.
+    /// </summary>
+    private sealed class ShortSegment(MemoryStream decoded, long declaredBytes)
+    {
+        public MemoryStream Decoded { get; } = decoded;
+        public long DeclaredBytes { get; } = declaredBytes;
+
+        public static void Keep(ref ShortSegment? kept, System.Exception failure)
+        {
+            if (!failure.TryGetCausingException(out Exception? shortFailure)) return;
+            var candidate = shortFailure!.Segment;
+            if (kept is null || candidate.Decoded.Length > kept.Decoded.Length)
+                kept = candidate;
+        }
+
+        public sealed class Exception(ShortSegment segment, System.Exception inner)
+            : System.Exception(inner.Message, inner)
+        {
+            public ShortSegment Segment { get; } = segment;
         }
     }
 
