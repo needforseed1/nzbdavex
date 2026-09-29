@@ -323,10 +323,17 @@ public class MultiConnectionNntpClient(
                     // Cancellation before dispatch leaves a synchronized, unused
                     // socket. Return it through the acquisition failure path.
                     ct.ThrowIfCancellationRequested();
+                    if (ct.GetContext<ProviderAttemptWireState>() is { } wire && !wire.TryMarkOnWire())
+                        throw new OperationCanceledException(ct);
                     attempt?.ArmCommandTimeout?.Invoke();
                 }
                 catch (Exception e) when (e.IsCancellationException())
                 {
+                    // A provider that could not connect before its attempt
+                    // deadline has failed. Without this, a hung connect never
+                    // counts, and each request after the cooldown waits it out.
+                    if (connectionLock is null && CouldNotConnectBeforeDeadline(ct))
+                        circuitBreaker.RecordFailure(halfOpenProbe);
                     LogException(() => connectionLock?.Dispose());
                     LogException(() => onConnectionReadyAgain?.Invoke(ArticleBodyResult.NotRetrieved));
                     throw;
@@ -662,6 +669,15 @@ public class MultiConnectionNntpClient(
             circuitBreaker.EndAttempt(halfOpenProbe);
         }
     }
+
+    // Only the attempt deadline counts, and only when the pool has no live
+    // connection. A caller abort proves nothing, and a busy pool is saturated,
+    // not unreachable.
+    private bool CouldNotConnectBeforeDeadline(CancellationToken ct) =>
+        ct.IsCancellationRequested &&
+        connectionPool.LiveConnections == 0 &&
+        ct.GetContext<ProviderAttemptCallerContext>() is { } caller &&
+        !caller.CallerToken.IsCancellationRequested;
 
     private async Task<ConnectionLock<INntpClient>> AcquireProviderConnectionAsync(
         SemaphorePriority priority,

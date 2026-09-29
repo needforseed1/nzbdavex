@@ -36,7 +36,8 @@ public class MultiProviderNntpClient(
     TimeSpan? bulkStatProbeTimeout = null,
     TimeSpan? pipelinedStatResponseInactivityTimeout = null,
     TimeSpan? bodyProgressInactivityTimeout = null,
-    WarmValidationCoordinator? validationCoordinator = null
+    WarmValidationCoordinator? validationCoordinator = null,
+    TimeSpan? abandonedBodyDrainGrace = null
 ) : NntpClient, IQueueConnectionWarmer
 {
     private enum HealthConnectionAllocationMode
@@ -71,7 +72,14 @@ public class MultiProviderNntpClient(
     // Silence, not slowness. A body that keeps delivering bytes is left alone
     // however slow it runs, because refetching costs more than finishing.
     private static readonly TimeSpan DefaultBodyProgressInactivityTimeout = TimeSpan.FromSeconds(5);
+    // A healthy socket finishes the rest of one article well within this. A
+    // slower one is not worth holding its connection and download permit for.
+    private static readonly TimeSpan DefaultAbandonedBodyDrainGrace = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan DefaultProviderOperationTimeout = TimeSpan.FromSeconds(15);
+    // Long enough to absorb a player retrying the same seek, short enough that
+    // a late-propagating article is found again soon.
+    private static readonly TimeSpan PlaybackMissLifetime = TimeSpan.FromMinutes(2);
+    private const int PlaybackMissCapacity = 4096;
     private const int StatRecoveryConcurrencyLimit = 4;
     private const int HealthLaneGrowthHeadroom =
         UsenetStreamingClient.ConcurrentConnectionAttemptLimit;
@@ -141,6 +149,7 @@ public class MultiProviderNntpClient(
     public static readonly AsyncLocal<ResponderAttribution?> AttributionContext = new();
 
     private readonly object _selectLock = new();
+    private readonly MissingArticleCache _playbackMisses = new(PlaybackMissLifetime, PlaybackMissCapacity);
     private int _prepSpreadCursor;
     private IReadOnlyList<MultiConnectionNntpClient> Providers => providers;
     private ConnectionLifetimeBudget? ConnectionBudget => connectionBudget;
@@ -161,6 +170,8 @@ public class MultiProviderNntpClient(
     private TimeSpan PipelinedStatCommandTimeoutPerResponse => ProviderAttemptTimeout / 5;
     private TimeSpan BodyProgressInactivityTimeout =>
         bodyProgressInactivityTimeout ?? DefaultBodyProgressInactivityTimeout;
+    private TimeSpan AbandonedBodyDrainGrace =>
+        abandonedBodyDrainGrace ?? DefaultAbandonedBodyDrainGrace;
     private TimeSpan BulkProbeTimeout => bulkStatProbeTimeout ?? BulkStatProbeTimeout;
     private TimeSpan GetIndeterminateRecoveryBudget(int segmentCount) =>
         indeterminateRecoveryBudget ?? ResolveIndeterminateRecoveryBudget(segmentCount);
@@ -716,6 +727,9 @@ public class MultiProviderNntpClient(
         var prepFallback = cancellationToken.GetContext<PrepFallbackContext>();
         var playbackAcquisition = playbackSegmentId is not null && prepFallback is null &&
             cancellationToken.GetContext<DownloadPriorityContext>()?.Priority == SemaphorePriority.High;
+        var playbackArticleRead = playbackAcquisition && !statOperation;
+        if (playbackArticleRead && _playbackMisses.Contains(playbackSegmentId!))
+            throw new UsenetArticleNotFoundException(playbackSegmentId!);
         var deferredPlaybackProviders = new HashSet<MultiConnectionNntpClient>();
         var orderedProviders = statOperation
             ? SelectOrderedProvidersForStat(cancellationToken, out var reserved)
@@ -848,8 +862,47 @@ public class MultiProviderNntpClient(
                 : maximumAttemptTime < remainingOperationTime
                 ? maximumAttemptTime
                 : remainingOperationTime;
-            var attemptCts =
-                ContextualCancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            // A playback read follows its caller only until the attempt ends. A
+            // body already streaming then survives the player aborting its range
+            // request, so the article can finish on the wire and keep the socket.
+            var attemptCts = playbackArticleRead
+                ? ContextualCancellationTokenSource.CreateLinkedTokenSource(CancellationToken.None)
+                : ContextualCancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var callerRegistration = default(CancellationTokenRegistration);
+            if (playbackArticleRead)
+            {
+                attemptCts.SetContext(cancellationToken.GetContext<DownloadPriorityContext>());
+                // Read-ahead is often abandoned while its BODY waits for the 222.
+                // Before dispatch, stop at once. After it, cancelling would leave
+                // the response unread and cost the socket, so give the command
+                // the same grace an abandoned body gets to finish on the wire.
+                var wire = new ProviderAttemptWireState();
+                attemptCts.SetContext(wire);
+                var attemptTimer = Stopwatch.StartNew();
+                var attemptLimit = attemptTimeout;
+                var grace = AbandonedBodyDrainGrace;
+                callerRegistration = cancellationToken.Register(() =>
+                {
+                    try
+                    {
+                        if (wire.TryAbandonBeforeDispatch())
+                        {
+                            attemptCts.Cancel();
+                            return;
+                        }
+
+                        var remaining = attemptLimit - attemptTimer.Elapsed;
+                        attemptCts.CancelAfter(remaining < grace
+                            ? remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero
+                            : grace);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // The attempt already ended.
+                    }
+                });
+            }
+            attemptCts.SetContext(new ProviderAttemptCallerContext(cancellationToken));
             var attemptLifetimeTransferred = false;
             if (phaseSplitFallback)
             {
@@ -1063,6 +1116,7 @@ public class MultiProviderNntpClient(
                     // Queue downloads tolerate a slow body; a playback read cannot,
                     // because one wedged socket starves the whole stream.
                     playback is null ? null : BodyProgressInactivityTimeout,
+                    playbackArticleRead ? AbandonedBodyDrainGrace : null,
                     onBodyCompleted,
                     onBodyFailure,
                     provider.Id,
@@ -1151,6 +1205,7 @@ public class MultiProviderNntpClient(
             finally
             {
                 hostFailureRegistration.Dispose();
+                callerRegistration.Dispose();
                 if (!attemptLifetimeTransferred) attemptCts.Dispose();
                 fallbackAdmission?.Dispose();
             }
@@ -1168,9 +1223,21 @@ public class MultiProviderNntpClient(
                 cause);
         }
 
+        if (playbackArticleRead &&
+            lastException?.SourceException.TryGetCausingException(out UsenetArticleNotFoundException? _) == true &&
+            AskedEveryPlaybackProvider(orderedProviders))
+            _playbackMisses.Add(playbackSegmentId!);
         lastException?.Throw();
         throw new Exception("There are no usenet providers configured.");
     }
+
+    // A breaker, byte limit, or other exclusion can leave a provider unasked.
+    // Its silence is not evidence, so that verdict is not remembered.
+    private bool AskedEveryPlaybackProvider(List<MultiConnectionNntpClient> asked) =>
+        providers
+            .Where(provider => provider.ProviderType is not (ProviderType.Disabled or ProviderType.HealthChecksOnly))
+            .Where(provider => !provider.PrepOnly)
+            .All(asked.Contains);
 
     private static async Task VerifyArticleExistsAsync(
         INntpClient provider,
@@ -1257,6 +1324,7 @@ public class MultiProviderNntpClient(
         ContextualCancellationTokenSource attemptCts,
         IDisposable? accompanyingLifetime,
         TimeSpan? bodyProgressTimeout,
+        TimeSpan? abandonedDrainGrace,
         Action? onBodyCompleted,
         Action<Exception, long>? onBodyFailure,
         string providerId,
@@ -1293,7 +1361,8 @@ public class MultiProviderNntpClient(
                         onBodyCompleted,
                         onBodyFailure,
                         providerId,
-                        providerHost),
+                        providerHost,
+                        abandonedDrainGrace),
                 });
             case UsenetDecodedArticleResponse article when article.Stream is not null:
                 attemptCts.CancelAfter(Timeout.InfiniteTimeSpan);
@@ -1308,7 +1377,8 @@ public class MultiProviderNntpClient(
                         onBodyCompleted,
                         onBodyFailure,
                         providerId,
-                        providerHost),
+                        providerHost,
+                        abandonedDrainGrace),
                 });
             default:
                 return result;

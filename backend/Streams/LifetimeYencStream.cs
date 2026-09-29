@@ -24,6 +24,7 @@ internal sealed class LifetimeYencStream : YencStream
     private readonly Action<Exception, long>? _onFailure;
     private readonly string? _providerId;
     private readonly string? _providerHost;
+    private readonly TimeSpan? _abandonedDrainGrace;
     private int _disposed;
     private int _lifetimeReleased;
     private int _terminalReported;
@@ -36,7 +37,8 @@ internal sealed class LifetimeYencStream : YencStream
         Action? onCompleted = null,
         Action<Exception, long>? onFailure = null,
         string? providerId = null,
-        string? providerHost = null) : base(Stream.Null)
+        string? providerHost = null,
+        TimeSpan? abandonedDrainGrace = null) : base(Stream.Null)
     {
         _inner = inner;
         _lifetime = lifetime;
@@ -45,6 +47,7 @@ internal sealed class LifetimeYencStream : YencStream
         _onFailure = onFailure;
         _providerId = providerId;
         _providerHost = providerHost;
+        _abandonedDrainGrace = abandonedDrainGrace;
         // Armed on the decoder, not here: one read of this stream can pull many
         // reads from the socket, so a deadline at this level would measure how
         // long a whole buffer takes to fill rather than how long the transfer
@@ -114,11 +117,30 @@ internal sealed class LifetimeYencStream : YencStream
             }
             finally
             {
-                ReleaseLifetime();
+                // Closed before its end without a failure: the transport is
+                // finishing the article on the wire to keep its socket. Give it
+                // the grace, then cancel the attempt as for a stall.
+                if (_abandonedDrainGrace is { } grace && Volatile.Read(ref _terminalReported) == 0)
+                    _ = ReleaseAfterDrainAsync(grace);
+                else
+                    ReleaseLifetime();
             }
         }
 
         base.Dispose(disposing);
+    }
+
+    private async Task ReleaseAfterDrainAsync(TimeSpan grace)
+    {
+        try
+        {
+            await Task.Delay(grace).ConfigureAwait(false);
+            _onStall?.Invoke();
+        }
+        finally
+        {
+            ReleaseLifetime();
+        }
     }
 
     private void ReleaseLifetime()

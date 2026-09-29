@@ -76,11 +76,12 @@ public class DownloadingNntpClient : WrappingNntpClient
         Action<ArticleBodyResult>? onConnectionReadyAgain, CancellationToken cancellationToken)
     {
         var semaphore = await AcquireExclusiveConnectionAsync(onConnectionReadyAgain, cancellationToken).ConfigureAwait(false);
+        var releasePermit = ReleaseOnceOrWhenCallerLeaves(_ => semaphore.Release(), cancellationToken);
         return await base.DecodedBodyAsync(segmentId, OnConnectionReadyAgain, cancellationToken).ConfigureAwait(false);
 
         void OnConnectionReadyAgain(ArticleBodyResult articleBodyResult)
         {
-            semaphore.Release();
+            releasePermit(articleBodyResult);
             onConnectionReadyAgain?.Invoke(articleBodyResult);
         }
     }
@@ -138,7 +139,9 @@ public class DownloadingNntpClient : WrappingNntpClient
     public override Task<UsenetDecodedBodyResponse> DecodedBodyAsync(SegmentId segmentId,
         UsenetExclusiveConnection exclusiveConnection, CancellationToken cancellationToken)
     {
-        var onConnectionReadyAgain = exclusiveConnection.OnConnectionReadyAgain;
+        var onConnectionReadyAgain = exclusiveConnection.OnConnectionReadyAgain is { } release
+            ? ReleaseOnceOrWhenCallerLeaves(release, cancellationToken)
+            : null;
         return base.DecodedBodyAsync(segmentId, onConnectionReadyAgain, cancellationToken);
     }
 
@@ -185,6 +188,30 @@ public class DownloadingNntpClient : WrappingNntpClient
         {
             semaphore.Release(priority);
         }
+    }
+
+    /// <summary>
+    /// A command already on the wire may finish after its caller has gone, so
+    /// the connection stays in sync. The caller's permit is not needed for
+    /// that. Hand it back when the caller leaves, and only once.
+    /// </summary>
+    private static Action<ArticleBodyResult> ReleaseOnceOrWhenCallerLeaves(
+        Action<ArticleBodyResult> release,
+        CancellationToken callerToken)
+    {
+        var released = 0;
+        var registration = default(CancellationTokenRegistration);
+
+        void ReleaseOnce(ArticleBodyResult result)
+        {
+            if (Interlocked.Exchange(ref released, 1) != 0) return;
+            registration.Unregister();
+            release(result);
+        }
+
+        if (callerToken.CanBeCanceled)
+            registration = callerToken.Register(() => ReleaseOnce(ArticleBodyResult.NotRetrieved));
+        return ReleaseOnce;
     }
 
     private static async Task WaitForPermitAsync(
