@@ -29,6 +29,14 @@ public sealed partial class HealthRecoveryService
         var saved = initiatingJob?.TargetJson is { } json ? JsonSerializer.Deserialize<Target>(json) : null;
         if (saved?.DeleteBeforeSearch == true && initiatingJob!.ResultId != resultId)
             throw new BadHttpRequestException("Retry the original recovery request to preserve its saved deletion target.");
+        // Without a saved target nothing was deleted, so a retry follows the file's current verdict:
+        // a later confirmed failure from a background recheck supersedes the attempted check.
+        if (saved?.DeleteBeforeSearch != true && initiatingJob?.ResultId == resultId && HealthRecovery.CanRetry(initiatingJob.State)
+            && await HealthCheckQueries.LatestResults(db.HealthCheckResults).AsNoTracking()
+                .SingleOrDefaultAsync(x => x.DavItemId == result.DavItemId, ct) is
+                { Result: HealthCheckResult.HealthResult.Unhealthy } current
+            && current.RepairStatus != HealthCheckResult.RepairAction.Replaced)
+            (result, resultId) = (current, current.Id);
         var resuming = saved?.DeleteBeforeSearch == true && initiatingJob!.ResultId == resultId
             && HealthRecovery.CanRetry(initiatingJob.State);
         var item = await db.Items.AsNoTracking().SingleOrDefaultAsync(x => x.Id == result.DavItemId

@@ -112,6 +112,69 @@ public class HealthRecoveryPreviewTests
         Assert.Empty(await fixture.Db.HealthRecoveries.ToListAsync());
     }
 
+    [Theory]
+    [InlineData("SeasonPack")]
+    [InlineData("Resolving")]
+    public async Task PruneDropsUnstartedRecoveryOfDeletedFileSoSiblingsCanBeRepaired(string scope)
+    {
+        await using var fixture = await Fixture.Create();
+        // A preflight failure saved no target; unlinked cleanup then deleted its file with raw SQL.
+        var (orphaned, orphanedFailure) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        var (_, siblingFailure) = await fixture.AddFile("Show.S22E13.mkv", HealthResult.Unhealthy);
+        fixture.AddJob(orphaned, orphanedFailure!, "Failed", scope);
+        // A saved deletion target must survive cleanup of its file.
+        var (saved, savedFailure) = await fixture.AddFile("Other.S01E01.mkv", HealthResult.Unhealthy, Guid.NewGuid());
+        var empty = JsonSerializer.SerializeToElement(new { });
+        fixture.AddJob(saved, savedFailure!, "NoMatch").TargetJson = JsonSerializer.Serialize(new HealthRecoveryArrClient.Target(
+            1, 11, "/library/11.mkv", "Other.S01", [111], [1], 1, empty, empty, DeleteBeforeSearch: true, SourceItemIds: [saved.Id]));
+        await fixture.Db.SaveChangesAsync();
+        foreach (var id in new[] { orphaned.Id, saved.Id })
+            await fixture.Db.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM DavItems WHERE Id = {id}");
+        fixture.Db.ChangeTracker.Clear();
+
+        await Assert.ThrowsAsync<BadHttpRequestException>(() => fixture.Service.EnqueueBatchAsync(
+            fixture.Db, siblingFailure!.Id, [siblingFailure.Id], "episode", null, default));
+        Assert.Equal(1, await fixture.Service.PruneOrphanedAsync(fixture.Db, default));
+
+        Assert.Equal(saved.Id, Assert.Single(await fixture.Db.HealthRecoveries.AsNoTracking().ToListAsync()).DavItemId);
+        var preview = await fixture.Service.PreviewAsync(fixture.Db, siblingFailure.Id, default);
+        Assert.Equal(siblingFailure.Id, Assert.Single(preview.Files, x => x.CanRepair).ResultId);
+        var queued = Assert.Single(await fixture.Service.EnqueueBatchAsync(
+            fixture.Db, siblingFailure.Id, [siblingFailure.Id], "episode", null, default));
+        Assert.Equal("Queued", queued.State);
+    }
+
+    [Theory]
+    [InlineData(HealthResult.Unhealthy)]
+    [InlineData(HealthResult.Unverified)]
+    [InlineData(HealthResult.Healthy)]
+    public async Task RetryWithoutSavedTargetFollowsTheLatestConfirmedFailure(HealthResult recheck)
+    {
+        await using var fixture = await Fixture.Create();
+        // The details panel retries with the job's original check; a background recheck has since superseded it.
+        var (item, attempted) = await fixture.AddFile("Show.S22E12.mkv", HealthResult.Unhealthy);
+        await fixture.AddFile("Show.S22E13.mkv", HealthResult.Unhealthy);
+        var failedRun = fixture.AddJob(item, attempted!, "Failed").RunId;
+        await fixture.Db.SaveChangesAsync();
+        var latest = await fixture.AddResult(item, recheck);
+
+        if (recheck != HealthResult.Unhealthy)
+        {
+            await Assert.ThrowsAsync<BadHttpRequestException>(() => fixture.Service.PreviewAsync(fixture.Db, attempted!.Id, default));
+            return;
+        }
+        var preview = await fixture.Service.PreviewAsync(fixture.Db, attempted!.Id, default);
+
+        Assert.Equal(latest.Id, preview.ResultId);
+        Assert.Equal(failedRun, preview.PreviousRunId);
+        Assert.Contains(preview.Files, x => x.ResultId == latest.Id && x.CanRepair);
+        // The frontend submits the preview's result, as the row's episode repair does.
+        var retried = Assert.Single(await fixture.Service.EnqueueBatchAsync(
+            fixture.Db, preview.ResultId, [preview.ResultId], "episode", preview.PreviousRunId, default));
+        Assert.Equal(("Queued", latest.Id), (retried.State, retried.ResultId));
+        Assert.NotEqual(failedRun, retried.RunId);
+    }
+
     [Fact]
     public async Task OldFailureCannotOfferRepairAfterSuccessfulRecheck()
     {

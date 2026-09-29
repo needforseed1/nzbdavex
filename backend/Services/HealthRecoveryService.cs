@@ -125,6 +125,23 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
         finally { _mutation.Release(); }
     }
 
+    /// <summary>
+    /// A recovery without a saved target never deleted anything in Arr. Once its file is gone
+    /// (unlinked cleanup, history removal), it can neither run nor be retried, yet it would still
+    /// block sibling repairs. Drop it; the historical health results remain.
+    /// </summary>
+    internal async Task<int> PruneOrphanedAsync(DavDatabaseContext db, CancellationToken ct)
+    {
+        await _mutation.WaitAsync(ct);
+        try
+        {
+            return await db.HealthRecoveries.Where(x => x.TargetJson == null && !db.Items.Any(item => item.Id == x.DavItemId
+                    && item.Type == DavItem.ItemType.UsenetFile && item.HistoryItemId == null))
+                .ExecuteDeleteAsync(ct);
+        }
+        finally { _mutation.Release(); }
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         // Saved deletion targets make preparing/searching restartable without deleting new files.
@@ -137,6 +154,7 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
             try
             {
                 await using var db = new DavDatabaseContext();
+                await PruneOrphanedAsync(db, stoppingToken);
                 await EnqueueAutomaticAsync(db, stoppingToken);
                 var ids = await db.HealthRecoveries.AsNoTracking()
                     .Where(x => x.State == "Queued" || x.State == "Submitting" || x.State == "Monitoring" || x.State == "Attention")

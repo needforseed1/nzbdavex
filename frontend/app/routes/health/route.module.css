@@ -54,6 +54,12 @@
     flex-shrink: 0;
 }
 
+/* Bootstrap disables pointer events, which hides the title explaining why an action is unavailable. */
+.actionButton:disabled {
+    pointer-events: auto !important;
+    cursor: not-allowed;
+}
+
 .detailsToggle {
     display: inline-flex;
     align-items: center;

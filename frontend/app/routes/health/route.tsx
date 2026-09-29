@@ -14,6 +14,8 @@ import { recoveryRequest, type RecoveryPreview } from "./recovery-selection";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { connectWebsocket, receiveMessage } from "~/utils/websocket-util";
 import { Alert, Button, Form, ProgressBar, Table } from "react-bootstrap";
+import { useSearchParams } from "react-router";
+import { mountedNzbName } from "~/utils/deep-links";
 
 export async function loader() {
     const [history, repaired] = await Promise.all([
@@ -26,10 +28,7 @@ export async function loader() {
 
 const date = (value: string | null) => value ? new Date(value).toLocaleString() : "Never";
 function NzbName({ path }: { path: string }) {
-    const parts = path.split("/").filter(Boolean);
-    // Mounted files live under /content/<category>/<NZB name>/...
-    const name = parts[0] === "content" && parts.length >= 4 ? parts[2] : parts.at(-1) || path;
-    return <span title={path}>{name}</span>;
+    return <span title={path}>{mountedNzbName(path)}</span>;
 }
 
 function HealthResultRow({ item, busy, recheck, recheckPending, recovery, recover, relatedRecoveries = [], retryRecovery, dismissRecovery, revision }: {
@@ -109,17 +108,30 @@ export default function Health({ loaderData }: Route.ComponentProps) {
     const [progressUnavailable, setProgressUnavailable] = useState(false);
     const [recoveries, setRecoveries] = useState<Recovery[]>(loaderData.recoveries);
     const [repairPreview, setRepairPreview] = useState<RecoveryPreview | null>(null);
-    const [searchInput, setSearchInput] = useState("");
-    const [search, setSearch] = useState("");
+    // Links from other pages open "Find NZBs to recheck" on a search.
+    const [searchParams] = useSearchParams();
+    const linkedSearch = searchParams.get("q")?.trim().slice(0, 200) ?? "";
+    const [searchInput, setSearchInput] = useState(linkedSearch);
+    const [search, setSearch] = useState(linkedSearch);
     const [offset, setOffset] = useState(0);
     const [selected, setSelected] = useState<Set<string>>(new Set());
     const [runNow, setRunNow] = useState(false);
     const [busy, setBusy] = useState(false);
-    const [loading, setLoading] = useState(false);
-    const [queueVisible, setQueueVisible] = useState(false);
+    const [loading, setLoading] = useState(linkedSearch !== "");
+    const [queueVisible, setQueueVisible] = useState(linkedSearch !== "");
     const [repairedVisible, setRepairedVisible] = useState(false);
     const [repairedLoading, setRepairedLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    // Row actions sit far below the page alert. Reveal their failures instead of appearing to do nothing.
+    const errorRef = useRef<HTMLDivElement>(null);
+    const [revealError, setRevealError] = useState(0);
+    const actionFailed = (e: unknown, fallback: string) => {
+        setError(e instanceof Error ? e.message : fallback);
+        setRevealError(value => value + 1);
+    };
+    useEffect(() => {
+        if (revealError > 0) errorRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, [revealError]);
     const [pendingRechecks, setPendingRechecks] = useState<RecheckRun[]>([]);
     const [submittingRechecks, setSubmittingRechecks] = useState<string[]>([]);
     const pendingRechecksRef = useRef(pendingRechecks);
@@ -127,7 +139,8 @@ export default function Health({ loaderData }: Route.ComponentProps) {
     const [refresh, setRefresh] = useState(0);
     const lastEventRefresh = useRef(Date.now());
     const snapshotKey = JSON.stringify({ offset, search, issueOffset, repairedOffset, queueVisible, repairedVisible, refresh });
-    const loadedSnapshot = useRef(snapshotKey);
+    // The loader never fetches the recheck finder, so a linked search loads it now.
+    const loadedSnapshot = useRef(linkedSearch ? "" : snapshotKey);
 
     // Live file progress is lightweight and independent of the slower history/library refresh.
     useEffect(() => {
@@ -235,7 +248,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
             }
             setRefresh(x => x + 1);
         } catch (e) {
-            setError(e instanceof Error ? e.message : "Recheck request failed.");
+            actionFailed(e, "Recheck request failed.");
         }
         finally { setBusy(false); if (action === "enqueue") setSubmittingRechecks([]); }
     };
@@ -260,7 +273,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
             const outcome = await submission.json();
             if (!submission.ok || outcome.status !== true) throw new Error(outcome.error || "Recovery request failed.");
             setRefresh(value => value + 1);
-        } catch (e) { setError(e instanceof Error ? e.message : "Recovery request failed."); }
+        } catch (e) { actionFailed(e, "Recovery request failed."); }
         finally { setBusy(false); }
     };
     const dismissRecovery = async (resultId: string, runId: string) => {
@@ -276,7 +289,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
                 throw new Error(result.error || "Could not dismiss replacement.");
             setRecoveries(current => current.filter(job => job.runId !== runId));
             setRefresh(value => value + 1);
-        } catch (e) { setError(e instanceof Error ? e.message : "Could not dismiss replacement."); }
+        } catch (e) { actionFailed(e, "Could not dismiss replacement."); }
         finally { setBusy(false); }
     };
     const changePage = (next: number) => { setOffset(next); setSelected(new Set()); setLoading(true); };
@@ -296,7 +309,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
             onRecovered={() => { setRepairPreview(null); setRefresh(value => value + 1); }} />}
         <div className={styles.section}>
             <h2>Health checks</h2>
-            {error && <Alert variant="danger" dismissible onClose={() => setError(null)}>{error}</Alert>}
+            {error && <Alert ref={errorRef} variant="danger" dismissible onClose={() => setError(null)}>{error}</Alert>}
             {recheckFeedbackText && <Alert variant="info" role="status">{recheckFeedbackText}</Alert>}
         </div>
         <div className={styles.section}><HealthStats stats={history.stats} attentionCount={history.totalCount} resolvedCount={repaired.totalCount} /></div>
