@@ -16,7 +16,8 @@ public class AddUrlController(
     ConfigManager configManager,
     WebsocketManager websocketManager,
     IndexerHitTracker hitTracker,
-    NewznabRateLimiter rateLimiter
+    NewznabRateLimiter rateLimiter,
+    SabUrlFetchCoalescer fetchCoalescer
 ) : SabApiController.BaseController(httpContext, configManager)
 {
     public async Task<AddUrlResponse> AddUrlAsync(AddUrlRequest request)
@@ -33,7 +34,7 @@ public class AddUrlController(
     protected override async Task<IActionResult> Handle()
     {
         var request = await AddUrlRequest
-            .New(httpContext, configManager, hitTracker, rateLimiter)
+            .New(httpContext, configManager, hitTracker, rateLimiter, fetchCoalescer)
             .ConfigureAwait(false);
         return Ok(await AddUrlAsync(request).ConfigureAwait(false));
     }

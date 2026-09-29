@@ -16,7 +16,8 @@ public class AddUrlRequest() : AddFileRequest
         HttpContext context,
         ConfigManager configManager,
         IndexerHitTracker hitTracker,
-        NewznabRateLimiter rateLimiter)
+        NewznabRateLimiter rateLimiter,
+        SabUrlFetchCoalescer fetchCoalescer)
     {
         var nzbUrl = context.GetRequestParam("name");
         var nzbName = context.GetRequestParam("nzbname");
@@ -26,29 +27,30 @@ public class AddUrlRequest() : AddFileRequest
         var userAgent = IndexerConfig.PerIndexerRetrieveUserAgent(matchedIndexer) ?? configManager.GetUserAgent();
         var proxyUrl = StringUtil.EmptyToNull(matchedIndexer?.ProxyUrl) ?? indexerConfig.ProxyUrl;
 
-        if (matchedIndexer is not null)
+        // Only the caller that starts a download spends indexer admission.
+        // Callers that join a running or just-finished download reuse it.
+        async Task<bool> Admit(CancellationToken ct)
         {
+            if (matchedIndexer is null) return true;
             await rateLimiter
-                .WaitAsync(matchedIndexer.Id, matchedIndexer.MaxRequestsPerMinute, context.RequestAborted)
+                .WaitAsync(matchedIndexer.Id, matchedIndexer.MaxRequestsPerMinute, ct)
                 .ConfigureAwait(false);
             var hitCheck = await hitTracker
                 .ReserveAsync(matchedIndexer.Id, IndexerApiHit.HitType.Download,
-                    matchedIndexer.DownloadLimit, matchedIndexer.HitLimitResetTime, context.RequestAborted)
+                    matchedIndexer.DownloadLimit, matchedIndexer.HitLimitResetTime, ct)
                 .ConfigureAwait(false);
-            if (hitCheck is { Allowed: false })
-            {
-                var reason = IndexerHitTracker.FormatSkipReason(hitCheck, IndexerApiHit.HitType.Download);
-                Log.Warning("AddUrl rejected for {Indexer}: {Reason}", matchedIndexer.Name, reason);
-                throw new BadHttpRequestException($"Indexer {matchedIndexer.Name} {reason}");
-            }
+            if (hitCheck is not { Allowed: false }) return true;
+            var reason = IndexerHitTracker.FormatSkipReason(hitCheck, IndexerApiHit.HitType.Download);
+            Log.Warning("AddUrl rejected for {Indexer}: {Reason}", matchedIndexer.Name, reason);
+            throw new BadHttpRequestException($"Indexer {matchedIndexer.Name} {reason}");
         }
 
         var timeoutSeconds = matchedIndexer is null
             ? IndexerConfig.DefaultTimeoutSeconds
             : indexerConfig.GetEffectiveTimeoutSeconds(matchedIndexer);
         var nzbFile = await GetNzbFile(
-            nzbUrl, nzbName, userAgent, proxyUrl,
-            TimeSpan.FromSeconds(timeoutSeconds), context.RequestAborted).ConfigureAwait(false);
+            nzbUrl, nzbName, userAgent, proxyUrl, TimeSpan.FromSeconds(timeoutSeconds),
+            fetchCoalescer, Admit, context.RequestAborted).ConfigureAwait(false);
         return new AddUrlRequest()
         {
             FileName = nzbFile.FileName,
@@ -88,43 +90,63 @@ public class AddUrlRequest() : AddFileRequest
         string userAgent,
         string? proxyUrl,
         TimeSpan timeout,
+        SabUrlFetchCoalescer fetchCoalescer,
+        Func<CancellationToken, Task<bool>> admit,
         CancellationToken ct)
     {
+        if (string.IsNullOrWhiteSpace(url))
+            throw new BadHttpRequestException($"Failed to fetch nzb-file url `{url}`: The url is invalid.");
+
+        SabUrlFetchCoalescer.FetchedNzb? fetched;
         try
         {
-            // validate url
-            if (string.IsNullOrWhiteSpace(url))
-                throw new Exception($"The url is invalid.");
-
-            // fetch url
-            var response = await GetAsync(url, userAgent, proxyUrl, timeout, ct).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-                throw new Exception($"Received status code {response.StatusCode}.");
-
-            // read the content type
-            var contentType = response.Content.Headers.ContentType?.MediaType;
-
-            // determine the filename
-            var fileName = AddNzbExtension(nzbName)
-                           ?? GetFilenameFromResponseHeader(response)
-                           ?? GetFilenameFromUrl(url)
-                           ?? throw new Exception("Nzb filename could not be determined.");
-
-            // read the file contents
-            var fileStream = await response.Content.ReadAsStreamAsync();
-
-            // return response
-            return new NzbFileResponse
-            {
-                FileName = fileName,
-                ContentType = contentType,
-                FileStream = fileStream
-            };
+            // The download runs on its own lifetime and per-indexer timeout. A
+            // client that gives up on a slow indexer only stops waiting; its
+            // retry joins the same download or reuses the finished result.
+            fetched = await fetchCoalescer.GetOrFetchAsync(
+                url,
+                admit,
+                fetchCt => FetchNzbAsync(url, userAgent, proxyUrl, timeout, fetchCt),
+                ct).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not BadHttpRequestException && !ct.IsCancellationRequested)
         {
             throw new BadHttpRequestException($"Failed to fetch nzb-file url `{url}`: {ex.Message}");
         }
+
+        if (fetched is null)
+            throw new BadHttpRequestException($"Failed to fetch nzb-file url `{url}`.");
+
+        var fileName = AddNzbExtension(nzbName)
+                       ?? fetched.ResponseFileName
+                       ?? GetFilenameFromUrl(url)
+                       ?? throw new BadHttpRequestException(
+                           $"Failed to fetch nzb-file url `{url}`: Nzb filename could not be determined.");
+
+        return new NzbFileResponse
+        {
+            FileName = fileName,
+            ContentType = fetched.ContentType,
+            FileStream = new MemoryStream(fetched.Bytes, writable: false)
+        };
+    }
+
+    private static async Task<SabUrlFetchCoalescer.FetchedNzb?> FetchNzbAsync(
+        string url,
+        string userAgent,
+        string? proxyUrl,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        using var response = await GetAsync(url, userAgent, proxyUrl, timeout, ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+            throw new Exception($"Received status code {response.StatusCode}.");
+
+        var bytes = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+        return new SabUrlFetchCoalescer.FetchedNzb(
+            bytes,
+            GetFilenameFromResponseHeader(response),
+            response.Content.Headers.ContentType?.MediaType);
     }
 
     private static string? AddNzbExtension(string? nzbName)

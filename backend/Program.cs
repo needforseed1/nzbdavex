@@ -134,6 +134,7 @@ class Program
             .AddSingleton<NzbResolutionCache>()
             .AddSingleton<PreferredOrderStore>()
             .AddSingleton<NzbFetchCoalescer>()
+            .AddSingleton<NzbWebDAV.Api.SabControllers.AddUrl.SabUrlFetchCoalescer>()
             .AddSingleton<PlayResolutionCoalescer>()
             .AddSingleton<CandidateNegativeCache>()
             .AddSingleton<PlaybackFastVerifier>()

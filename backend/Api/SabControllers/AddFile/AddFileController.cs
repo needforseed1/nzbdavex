@@ -37,8 +37,14 @@ public class AddFileController(
         var timer = Stopwatch.StartNew();
         Log.Information("queue-intake nzo={NzoId} file={FileName} stage=store start", id, request.FileName);
 
-        // write the file to the blob-store
+        // the same nzb may already be queued, for example by a concurrent add
         await using var stream = request.NzbFileStream;
+        var queuedId = await QueueIntakeStore
+            .FindQueuedAsync(dbClient.Ctx, request.Category, request.FileName, request.CancellationToken)
+            .ConfigureAwait(false);
+        if (queuedId is { } alreadyQueued) return AlreadyQueued(alreadyQueued, request.FileName, timer);
+
+        // write the file to the blob-store
         await BlobStore.WriteBlob(id, stream);
         var storeMs = timer.ElapsedMilliseconds;
 
@@ -93,10 +99,15 @@ public class AddFileController(
                 FileName = request.FileName
             };
 
-            // save
-            dbClient.Ctx.QueueItems.Add(queueItem);
-            dbClient.Ctx.NzbNames.Add(nzbName);
-            await dbClient.Ctx.SaveChangesAsync(request.CancellationToken).ConfigureAwait(false);
+            // save, unless a concurrent add of the same nzb queued it first
+            var savedId = await QueueIntakeStore
+                .AddOrGetQueuedAsync(dbClient.Ctx, queueItem, nzbName, request.CancellationToken)
+                .ConfigureAwait(false);
+            if (savedId != id)
+            {
+                BlobStore.Delete(id);
+                return AlreadyQueued(savedId, request.FileName, timer);
+            }
             _ = DavDatabaseContext.RcloneVfsForget(["/nzbs"]);
 
             Log.Information(
@@ -123,6 +134,19 @@ public class AddFileController(
         {
             Status = true,
             NzoIds = [queueItem.Id.ToString()],
+        };
+    }
+
+    private static AddFileResponse AlreadyQueued(Guid queuedId, string fileName, Stopwatch timer)
+    {
+        Log.Information(
+            "queue-intake nzo={NzoId} file={FileName} stage=already-queued totalMs={TotalMs}",
+            queuedId, fileName, timer.ElapsedMilliseconds);
+        return new AddFileResponse()
+        {
+            Status = true,
+            NzoIds = [queuedId.ToString()],
+            AlreadyQueued = true,
         };
     }
 

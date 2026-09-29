@@ -940,13 +940,18 @@ public class ProfilePlayController(
                     return (null, CommitReason.EnqueueFailed, null, null, null, null, null, null,
                         "Queue did not return an item ID");
                 nzoId = Guid.Parse(addResponse.NzoIds[0]);
-                newlyEnqueuedNzoId = nzoId;
-                // Tag this queue item as profile-flow so the queue processor doesn't
-                // emit a redundant watchdog completion entry — we already log every
-                // attempt explicitly via RecordAttempt above.
-                sourceTracker.MarkAsProfileFlow(nzoId);
-                // Mark this queue item as play-owned so orphan cleanup can identify it.
-                _playLastSeen[nzoId] = DateTimeOffset.UtcNow;
+                // A concurrent add queued it first: join that job like the
+                // lookup above would have, rather than claiming it as ours.
+                if (!addResponse.AlreadyQueued)
+                {
+                    newlyEnqueuedNzoId = nzoId;
+                    // Tag this queue item as profile-flow so the queue processor doesn't
+                    // emit a redundant watchdog completion entry — we already log every
+                    // attempt explicitly via RecordAttempt above.
+                    sourceTracker.MarkAsProfileFlow(nzoId);
+                    // Mark this queue item as play-owned so orphan cleanup can identify it.
+                    _playLastSeen[nzoId] = DateTimeOffset.UtcNow;
+                }
             }
         }
         catch (OperationCanceledException)

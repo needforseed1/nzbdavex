@@ -31,7 +31,8 @@ public class SabApiController(
     WebsocketManager websocketManager,
     NzbWebDAV.Services.ProviderUsageTracker providerUsageTracker,
     NzbWebDAV.Services.IndexerHitTracker hitTracker,
-    NzbWebDAV.Services.NewznabRateLimiter rateLimiter
+    NzbWebDAV.Services.NewznabRateLimiter rateLimiter,
+    SabUrlFetchCoalescer sabUrlFetchCoalescer
 ) : ControllerBase
 {
     [HttpGet]
@@ -81,6 +82,9 @@ public class SabApiController(
         }
         catch (Exception e)
         {
+            // The response carries only the outer message, which for database
+            // errors is EF's generic text. Log the full exception.
+            Log.Error(e, "SAB API request mode={Mode} failed.", queryMode ?? "form");
             return StatusCode(500, new SabBaseResponse()
             {
                 Status = false,
@@ -115,7 +119,8 @@ public class SabApiController(
                     HttpContext, dbClient, queueManager, configManager, websocketManager);
             case "addurl":
                 return new AddUrlController(
-                    HttpContext, dbClient, queueManager, configManager, websocketManager, hitTracker, rateLimiter);
+                    HttpContext, dbClient, queueManager, configManager, websocketManager, hitTracker, rateLimiter,
+                    sabUrlFetchCoalescer);
 
             case "queue" when HttpContext.GetRequestParam("name") == "delete":
                 return new RemoveFromQueueController(

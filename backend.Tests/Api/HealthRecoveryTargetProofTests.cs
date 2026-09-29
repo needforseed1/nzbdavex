@@ -151,7 +151,7 @@ public class HealthRecoveryTargetProofTests
         var context = new DefaultHttpContext();
         context.Request.QueryString = new QueryString($"?mode=get_config&runId={runId}&challenge={challenge}");
         context.Request.Headers[HealthRecoveryTargetProof.RequestHeader] = HealthRecoveryTargetProof.Request(ApiKey, runId, challenge);
-        var controller = new SabApiController(null!, Config(), null!, null!, null!, null!, null!)
+        var controller = new SabApiController(null!, Config(), null!, null!, null!, null!, null!, null!)
             { ControllerContext = new ControllerContext { HttpContext = context } };
         Assert.IsType<UnauthorizedObjectResult>(await controller.HandleApiRequests());
     }
