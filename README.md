@@ -160,6 +160,8 @@ Add davex as a **SABnzbd** download client using port `3000` and the API key sho
 
 Library imports normally use the `completed-symlinks` directory exposed through an rclone WebDAV mount. The same container path must be meaningful to davex and the Arr application.
 
+For repairs and link scans, bind-mount only the library folders your Arr applications import into, at the same paths they use, rather than a whole media or `/mnt` tree. The library scan stops at any folder the container user cannot read.
+
 ### Rclone and media servers
 
 Rclone is optional for direct Search Profile playback, but is normally required for Radarr/Sonarr symlink imports and filesystem-based Plex or Jellyfin libraries. Use WebDAV with `--links`, cookies, and VFS full-cache mode so symlinks, authentication, range reads, and seeks behave correctly.

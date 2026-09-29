@@ -83,8 +83,17 @@ services:
       - TZ=America/New_York
     volumes:
       - ./config:/config
-      - /mnt:/mnt
+      # Your library folders, at the same paths Radarr/Sonarr use
+      - /mnt/media/movies:/mnt/media/movies:ro
+      - /mnt/media/tv:/mnt/media/tv:ro
 ```
+
+Mount only the library folders Radarr/Sonarr import into, not the whole `/mnt` tree. NzbDavEx scans these folders for its symlinks and STRM files, and the scan fails if it meets any folder the `PUID`/`PGID` user cannot read. Narrow mounts avoid that and keep unrelated files out of the container.
+
+* Keep the container paths identical to the ones Radarr/Sonarr see. Repairs match library links by their exact paths.
+* Add a line for each library folder. They can share a parent (here `/mnt/media`), which becomes the **Library Directory** in [Configure Mount & Repairs](#3-configure-mount--repairs).
+* `:ro` is enough for scanning and repairs. Drop it if you plan to run the STRM-to-symlinks maintenance tool, which rewrites files in the library.
+* If you set an NZB backup directory under `Settings` > `SABnzbd`, mount that folder too.
 
 Start the container:
 ```bash
@@ -312,7 +321,7 @@ Go to NzbDavEx `Settings` > `Radarr/Sonarr`.
    * *Note: This tells NzbDavEx where the files physically exist on your host system so it can pass the correct path to Radarr/Sonarr.*
 2. **Repairs (`Settings` > `Repairs`):**
    * **Library Directory:** `/mnt/media`
-     *(Point this to the root folder where your actual Movie/TV libraries live on the host)*.
+     *(Point this to the folder that holds your Radarr/Sonarr libraries, as seen inside the NzbDavEx container. It should contain only those libraries: the scan stops if it meets any folder it cannot read, because repairs and unlinked-file cleanup need a complete scan.)*
    * **Enable Background Repairs:** Checked.
      *(This allows NzbDavEx to monitor for dead links in your library and trigger redownloads automatically).*
 
