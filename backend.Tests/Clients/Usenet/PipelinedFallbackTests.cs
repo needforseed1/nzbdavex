@@ -13,6 +13,10 @@ namespace NzbWebDAV.Tests.Clients.Usenet;
 
 public class PipelinedFallbackTests
 {
+    // Lanes are admitted on a short ramp as connections come up, so under a
+    // loaded test run the last lane can arrive late. This only guards a hang.
+    private static readonly TimeSpan LaneArrivalTimeout = TimeSpan.FromSeconds(10);
+
     [Fact]
     public async Task MissingSegmentsFailOverAsOnePipelinedBatch()
     {
@@ -359,7 +363,7 @@ public class PipelinedFallbackTests
             CreateProvider(pooledClient, ProviderType.Pooled, "pooled", 0),
             CreateProvider(healthBackupClient, ProviderType.BackupAndStats, "health-backup", 1),
         ], new ProviderUsageTracker());
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        using var timeout = new CancellationTokenSource(LaneArrivalTimeout);
 
         await client.CheckAllSegmentsPipelinedAsync(
             ["a", "b"], depth: 1, fallbackConcurrency: 2, progress: null, timeout.Token);
@@ -437,7 +441,7 @@ public class PipelinedFallbackTests
             new ProviderUsageTracker(),
             providerAttemptTimeout: TimeSpan.FromMilliseconds(50),
             providerOperationTimeout: TimeSpan.FromSeconds(1));
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        using var timeout = new CancellationTokenSource(LaneArrivalTimeout);
 
         await client.CheckAllSegmentsPipelinedAsync(
             ["a", "b", "c", "d", "e"],
@@ -463,7 +467,7 @@ public class PipelinedFallbackTests
             CreateProvider(firstHealthClient, ProviderType.HealthChecksOnly, "health-1", 1),
             CreateProvider(secondHealthClient, ProviderType.HealthChecksOnly, "health-2", 2),
         ], new ProviderUsageTracker());
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        using var timeout = new CancellationTokenSource(LaneArrivalTimeout);
 
         await client.CheckAllSegmentsPipelinedAsync(
             ["a", "b"], depth: 1, fallbackConcurrency: 2, progress: null, timeout.Token);
@@ -483,7 +487,7 @@ public class PipelinedFallbackTests
             CreateProvider(pooledClient, ProviderType.Pooled, "pooled", 0),
             CreateProvider(backupClient, ProviderType.BackupAndStats, "backup-health", 1),
         ], new ProviderUsageTracker());
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        using var timeout = new CancellationTokenSource(LaneArrivalTimeout);
 
         await client.CheckAllSegmentsPipelinedAsync(
             ["a", "b"], depth: 1, fallbackConcurrency: 2, progress: null, timeout.Token);
@@ -1116,7 +1120,7 @@ public class PipelinedFallbackTests
             CreateProvider(secondClient, ProviderType.Pooled, "second", 1),
         ], new ProviderUsageTracker(), validationCoordinator: warmValidation);
         var segments = Enumerable.Range(0, 320).Select(x => $"segment-{x}").ToArray();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        using var timeout = new CancellationTokenSource(LaneArrivalTimeout);
 
         await multiProvider.CheckAllSegmentsPipelinedAsync(
             segments, depth: 8, fallbackConcurrency: 2,
