@@ -2,15 +2,16 @@ import styles from "./page-section.module.css";
 import type { ReactNode } from "react";
 
 export type PageTableProps = {
+    id?: string,
     title: ReactNode,
     subTitle?: ReactNode,
     badgeText?: string,
     children?: ReactNode,
 }
 
-export function PageSection({ title, subTitle, badgeText, children }: PageTableProps) {
+export function PageSection({ id, title, subTitle, badgeText, children }: PageTableProps) {
     return (
-        <div className={styles.container}>
+        <div id={id} className={styles.container}>
             <div className={styles.header}>
                 <div className={styles.titleRow}>
                     {title}

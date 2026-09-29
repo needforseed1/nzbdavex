@@ -9,6 +9,7 @@ declare const styles: {
   readonly numCol: string;
   readonly providerCell: string;
   readonly providerName: string;
+  readonly cellLink: string;
   readonly dot: string;
   readonly warn: string;
   readonly rate: string;

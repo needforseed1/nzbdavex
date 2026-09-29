@@ -7,6 +7,9 @@ declare const styles: {
   readonly "categoryLabel": string;
   readonly "uploadButton": string;
   readonly "historyCategoryControl": string;
+  readonly "focusNotice": string;
+  readonly "focusShowAll": string;
+  readonly "focusEmpty": string;
   readonly "historyCategoryFilter": string;
   readonly "tableFooter": string;
   readonly "pausedNote": string;

@@ -1,4 +1,5 @@
 import { useSearchParams } from "react-router";
+import { HISTORY_ITEM_PARAM, isHistoryItemId } from "~/utils/deep-links";
 import type { Route } from "./+types/route";
 import styles from "./route.module.css"
 import { backendClient, type HistorySlot, type QueueSlot } from "~/clients/backend-client.server";
@@ -29,12 +30,17 @@ export async function loader({ request }: Route.LoaderArgs) {
     const queuePage = parsePage(url.searchParams.get("qp"));
     const historyPage = parsePage(url.searchParams.get("hp"));
     const historyCategory = normalizeHistoryCategory(url.searchParams.get(HISTORY_CATEGORY_PARAM));
+    // Links from other pages can narrow history to one item.
+    const rawHistoryItemId = url.searchParams.get(HISTORY_ITEM_PARAM);
+    const historyItemId = isHistoryItemId(rawHistoryItemId) ? rawHistoryItemId : null;
     const queuePromise = backendClient.getQueue(pageSize, (queuePage - 1) * pageSize);
-    const historyPromise = backendClient.getHistory(
-        pageSize,
-        (historyPage - 1) * pageSize,
-        historyCategory,
-    );
+    const historyPromise = historyItemId
+        ? backendClient.getHistory(1, 0, null, [historyItemId])
+        : backendClient.getHistory(
+            pageSize,
+            (historyPage - 1) * pageSize,
+            historyCategory,
+        );
     const configPromise = backendClient.getConfig(["api.categories", "api.manual-category"])
     const queue = await queuePromise;
     const history = await historyPromise;
@@ -59,7 +65,8 @@ export async function loader({ request }: Route.LoaderArgs) {
     );
     const hasHistory = (history?.categories?.length ?? 0) > 0
         || (history?.noofslots ?? 0) > 0
-        || historyCategory !== null;
+        || historyCategory !== null
+        || historyItemId !== null;
 
     return {
         queueSlots: queue?.slots || [],
@@ -71,6 +78,7 @@ export async function loader({ request }: Route.LoaderArgs) {
         hasHistory: hasHistory,
         manualCategory: manualCategory,
         historyCategory: historyCategory,
+        historyItemId: historyItemId,
         queuePage: queuePage,
         historyPage: historyPage,
         pageSize: pageSize,
@@ -85,6 +93,7 @@ export default function Queue(props: Route.ComponentProps) {
         totalQueueCount,
         totalHistoryCount,
         historyCategory,
+        historyItemId,
     } = props.loaderData;
     const [queueSlots, setQueueSlots] = useState<PresentationQueueSlot[]>(props.loaderData.queueSlots);
     const [historySlots, setHistorySlots] = useState<PresentationHistorySlot[]>(props.loaderData.historySlots);
@@ -100,7 +109,7 @@ export default function Queue(props: Route.ComponentProps) {
     const queueTotalPages = Math.max(1, Math.ceil(totalQueueCount / pageSize));
     const historyTotalPages = Math.max(1, Math.ceil(totalHistoryCount / pageSize));
     const isQueueLive = queuePage === 1;
-    const isHistoryLive = historyPage === 1;
+    const isHistoryLive = historyPage === 1 && !historyItemId;
 
     const setPageParam = useCallback((key: string, page: number) => {
         setSearchParams(prev => {
@@ -116,6 +125,13 @@ export default function Queue(props: Route.ComponentProps) {
             prev => historyCategorySearchParams(prev, normalizeHistoryCategory(category)),
             { preventScrollReset: true },
         );
+    }, [setSearchParams]);
+    const onShowAllHistory = useCallback(() => {
+        setSearchParams(prev => {
+            const next = new URLSearchParams(prev);
+            next.delete(HISTORY_ITEM_PARAM);
+            return next;
+        }, { preventScrollReset: true });
     }, [setSearchParams]);
 
     const combinedQueueSlots = isQueueLive
@@ -171,6 +187,8 @@ export default function Queue(props: Route.ComponentProps) {
                     filterCategories={props.loaderData.historyFilterCategories}
                     selectedCategory={historyCategory}
                     onCategoryChanged={onHistoryCategoryChanged}
+                    focusedItemId={historyItemId}
+                    onShowAll={onShowAllHistory}
                     onIsSelectedChanged={historyEvents.onSelectHistorySlots}
                     onIsRemovingChanged={historyEvents.onRemovingHistorySlots}
                     onRemoved={historyEvents.onRemoveHistorySlots}

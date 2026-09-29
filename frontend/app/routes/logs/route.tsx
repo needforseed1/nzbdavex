@@ -17,9 +17,20 @@ const DEFAULT_LEVELS: LogLevel[] = ["Information", "Warning", "Error", "Fatal"];
 const INITIAL_LIMIT = 1000;
 const CLIENT_MAX_ENTRIES = 5000;
 
-export async function loader() {
-    const data = await backendClient.getLogs({ limit: INITIAL_LIMIT });
-    return data;
+export async function loader({ request }: Route.LoaderArgs) {
+    // Honour the URL filters on first load so links from other pages open
+    // already filtered, matching what the filter controls show.
+    const query = new URL(request.url).searchParams;
+    const levels = parseLevels(query.get("levels"));
+    const search = query.get("q")?.trim() ?? "";
+    const source = query.get("src")?.trim() ?? "";
+    const data = await backendClient.getLogs({
+        limit: INITIAL_LIMIT,
+        levels: levels.length < ALL_LEVELS.length ? levels : undefined,
+        search: search || undefined,
+        source: source || undefined,
+    });
+    return { ...data, filters: { levels, search, source } };
 }
 
 // Opt out of react-router revalidation. The page already fetches its own
@@ -30,20 +41,18 @@ export function shouldRevalidate() {
 }
 
 export default function Logs({ loaderData }: Route.ComponentProps) {
-    const initialQuery = typeof window !== "undefined"
-        ? new URLSearchParams(window.location.search)
-        : new URLSearchParams();
+    const { filters } = loaderData;
 
     const [entries, setEntries] = useState<LogEntry[]>(loaderData.entries);
     const [counts, setCounts] = useState<Record<string, number>>(loaderData.countsByLevel);
     const [capacity] = useState<number>(loaderData.capacity);
     const [enabledLevels, setEnabledLevels] = useState<Set<LogLevel>>(
-        () => new Set(parseLevels(initialQuery.get("levels"))),
+        () => new Set(filters.levels),
     );
-    const [searchInput, setSearchInput] = useState<string>(initialQuery.get("q") ?? "");
-    const [sourceInput, setSourceInput] = useState<string>(initialQuery.get("src") ?? "");
-    const [search, setSearch] = useState<string>(initialQuery.get("q") ?? "");
-    const [source, setSource] = useState<string>(initialQuery.get("src") ?? "");
+    const [searchInput, setSearchInput] = useState<string>(filters.search);
+    const [sourceInput, setSourceInput] = useState<string>(filters.source);
+    const [search, setSearch] = useState<string>(filters.search);
+    const [source, setSource] = useState<string>(filters.source);
     const [paused, setPaused] = useState<boolean>(false);
     const [pendingCount, setPendingCount] = useState<number>(0);
     const [followLatest, setFollowLatest] = useState<boolean>(true);

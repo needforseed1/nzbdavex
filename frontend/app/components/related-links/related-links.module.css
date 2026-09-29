@@ -1,0 +1,31 @@
+.related {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    line-height: 1.2;
+}
+
+.label {
+    color: var(--text-muted);
+    margin-right: 2px;
+}
+
+.link {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 8px;
+    border: 1px solid var(--border-default);
+    border-radius: 999px;
+    color: var(--text-secondary);
+    text-decoration: none;
+    transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+
+.link:hover,
+.link:focus-visible {
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    background: var(--bg-hover);
+}

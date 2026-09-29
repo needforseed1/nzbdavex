@@ -11,6 +11,7 @@ declare const styles: {
   readonly "detailLabel": string;
   readonly "detailNote": string;
   readonly "detailPanel": string;
+  readonly "relatedLinks": string;
   readonly "detailRow": string;
   readonly "detailValue": string;
   readonly "detailsChevron": string;

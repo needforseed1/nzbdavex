@@ -86,6 +86,7 @@ declare const styles: {
   readonly "healthProviderCell": string;
   readonly "healthProviderWarning": string;
   readonly "attemptTableWrap": string;
+  readonly "relatedLinks": string;
   readonly "attemptTable": string;
   readonly "winnerRow": string;
   readonly "colRank": string;

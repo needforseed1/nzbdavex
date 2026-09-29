@@ -10,7 +10,8 @@ import styles from "../../route.module.css"
 import { PageSection } from "../page-section/page-section"
 import { Pagination } from "../pagination/pagination"
 import { DropdownOptions } from "~/routes/explore/dropdown-options/dropdown-options"
-import { ExportNzb, Remove } from "~/routes/explore/item-menu/item-menu"
+import { ExportNzb, Remove, ShowLogs } from "~/routes/explore/item-menu/item-menu"
+import { logsLink } from "~/utils/deep-links"
 
 export type HistoryTableProps = {
     historySlots: PresentationHistorySlot[],
@@ -25,6 +26,9 @@ export type HistoryTableProps = {
     onIsSelectedChanged: (nzo_ids: Set<string>, isSelected: boolean) => void,
     onIsRemovingChanged: (nzo_ids: Set<string>, isRemoving: boolean) => void,
     onRemoved: (nzo_ids: Set<string>) => void,
+    /** Set when a link from another page narrowed history to one item. */
+    focusedItemId?: string | null,
+    onShowAll?: () => void,
 }
 
 export function HistoryTable({
@@ -40,6 +44,8 @@ export function HistoryTable({
     onIsSelectedChanged,
     onIsRemovingChanged,
     onRemoved,
+    focusedItemId,
+    onShowAll,
 }: HistoryTableProps) {
     const [isConfirmingRemoval, setIsConfirmingRemoval] = useState(false);
     var selectedCount = historySlots.filter(x => !!x.isSelected).length;
@@ -104,11 +110,16 @@ export function HistoryTable({
             {headerCheckboxState !== 'none' &&
                 <ActionButton type="delete" onClick={onRemove} />
             }
-            {categoryFilter}
+            {focusedItemId
+                ? <span className={styles.focusNotice}>
+                    Showing one linked item.
+                    <button type="button" className={styles.focusShowAll} onClick={onShowAll}>Show all history</button>
+                </span>
+                : categoryFilter}
         </div>
     );
 
-    const footer = totalPages > 1 ? (
+    const footer = !focusedItemId && totalPages > 1 ? (
         <div className={styles.tableFooter}>
             {!isLive && <span className={styles.pausedNote}>Live updates pause on older pages. Go to page 1 for live.</span>}
             <Pagination pageNumber={pageNumber} totalPages={totalPages} onPageSelected={onPageSelected} />
@@ -116,7 +127,7 @@ export function HistoryTable({
     ) : undefined;
 
     return (
-        <PageSection title={sectionTitle}>
+        <PageSection id="history" title={sectionTitle}>
             <PageTable headerCheckboxState={headerCheckboxState} onHeaderCheckboxChange={onSelectAll} footer={footer}>
                 {historySlots.map(slot =>
                     <HistoryRow
@@ -128,6 +139,9 @@ export function HistoryTable({
                     />
                 )}
             </PageTable>
+            {focusedItemId && historySlots.length === 0 &&
+                <p className={styles.focusEmpty}>This history item no longer exists. It may have been removed.</p>
+            }
 
             <ConfirmModal
                 show={isConfirmingRemoval}
@@ -257,6 +271,7 @@ export function Actions({ slot, onRemove }: { slot: PresentationHistorySlot, onR
                     onClose={() => setIsMenuOpen(false)}
                     options={[
                         !!nzbDownloadUrl ? { option: <ExportNzb />, linkTo: nzbDownloadUrl } : undefined,
+                        { option: <ShowLogs />, linkTo: logsLink(slot.name) },
                         { option: <Remove />, onSelect: onRemoveSelected, variant: "danger" },
                     ]} />
             </div>

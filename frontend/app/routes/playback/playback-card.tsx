@@ -3,6 +3,8 @@ import type { PlaybackPlay } from "~/clients/backend-client.server";
 import styles from "./playback-card.module.css";
 import { PlaybackSessionRow } from "./playback-session-row";
 import { PlaybackStat } from "./playback-stat";
+import { RelatedLinks } from "~/components/related-links/related-links";
+import { filesFolderLink, healthRecheckLink, historyItemLink, logsLink } from "~/utils/deep-links";
 import {
     describeClient,
     formatAge,
@@ -214,8 +216,15 @@ function PlaybackDetail({
         play.plexConfidence,
         play.mountPurpose);
 
+    const nzbName = play.nzbName?.trim() || play.title;
     return (
         <div className={styles.detailPanel} id={id}>
+            <RelatedLinks className={styles.relatedLinks} links={[
+                { label: "History", to: historyItemLink(play.historyItemId), title: "The download this file came from" },
+                { label: "Files", to: filesFolderLink(play.path), title: "Open the folder in Files" },
+                { label: "Health", to: healthRecheckLink(nzbName), title: "Find this NZB to recheck its articles" },
+                { label: "Logs", to: logsLink(nzbName), title: "Log entries that mention this NZB" },
+            ]} />
             {!play.hasDiagnostics && (
                 <div className={styles.notice}>
                     This play was recorded before playback diagnostics existed, so stalls,

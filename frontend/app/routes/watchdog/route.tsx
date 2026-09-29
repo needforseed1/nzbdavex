@@ -22,6 +22,8 @@ import {
 import { selectHealthSummaryTiming, selectTotalSummaryTiming } from "./watchdog-timing";
 import { matchesWatchdogSearch } from "./watchdog-search";
 import { missingHealthStatsMessage } from "./watchdog-health-copy";
+import { RelatedLinks } from "~/components/related-links/related-links";
+import { historyItemLink, logsLink } from "~/utils/deep-links";
 
 const POLL_INTERVAL_MS = 3000;
 
@@ -224,6 +226,9 @@ function ClickCard({ group, onRefresh }: { group: ClickGroup, onRefresh: () => P
     const showReasonColumn = group.attempts.some(a => a.failReason);
     const showIndexerColumn = group.attempts.some(a => knownIndexer(a.indexerName));
     const displaySize = detailsAttempt?.size || group.attempts.find(a => a.size > 0)?.size || 0;
+    // Only a saved-NZB retry records the queue item, which keeps its id in history.
+    const retryItemId = group.attempts.find(a => a.retryQueueItemId)?.retryQueueItemId;
+    const logSearch = detailsAttempt?.candidateTitle?.trim() || group.requestedTitle;
 
     return (
         <div className={styles.clickCard}>
@@ -309,6 +314,11 @@ function ClickCard({ group, onRefresh }: { group: ClickGroup, onRefresh: () => P
                 )}
                 </>
             )}
+
+            <RelatedLinks className={styles.relatedLinks} links={[
+                { label: "History", to: historyItemLink(retryItemId), title: "The queued retry of this play" },
+                { label: "Logs", to: logsLink(logSearch), title: "Log entries that mention this release" },
+            ]} />
 
             {!collapsed && (
             <div className={styles.attemptTableWrap}>

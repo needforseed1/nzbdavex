@@ -1,6 +1,8 @@
 import styles from "./provider-scoreboard.module.css";
 import type { OverviewWindow, ProviderRow } from "~/clients/backend-client.server";
 import { formatBytes, formatNumber, formatPercent } from "../../utils/format";
+import { Link } from "react-router";
+import { logsLink, PROBLEM_LOG_LEVELS, settingsLink } from "~/utils/deep-links";
 
 export type ProviderScoreboardProps = {
     providers: ProviderRow[],
@@ -51,7 +53,10 @@ export function ProviderScoreboard({ providers, window }: ProviderScoreboardProp
                                     <td>
                                         <div className={styles.providerCell} title={p.provider}>
                                             <span className={styles.dot} />
-                                            <span className={styles.providerName}>{p.nickname?.trim() || p.provider}</span>
+                                            <Link to={settingsLink("usenet")} className={`${styles.providerName} ${styles.cellLink}`}
+                                                title={`${p.provider} — open provider settings`}>
+                                                {p.nickname?.trim() || p.provider}
+                                            </Link>
                                             {roleLabel && <span className={styles.role}>{roleLabel}</span>}
                                         </div>
                                     </td>
@@ -71,7 +76,12 @@ export function ProviderScoreboard({ providers, window }: ProviderScoreboardProp
                                         {p.missingRate > 0 && <span className={styles.rate}> ({formatPercent(p.missingRate * 100, 1)})</span>}
                                     </td>
                                     <td className={`${styles.numCol} ${p.errorRate > 0.05 ? styles.warn : ""}`}>
-                                        {formatNumber(p.errors)}
+                                        {p.errors > 0
+                                            ? <Link to={logsLink(p.provider, { levels: PROBLEM_LOG_LEVELS })} className={styles.cellLink}
+                                                title="Show warnings and errors that mention this provider">
+                                                {formatNumber(p.errors)}
+                                            </Link>
+                                            : formatNumber(p.errors)}
                                         {p.errorRate > 0 && <span className={styles.rate}> ({formatPercent(p.errorRate * 100, 1)})</span>}
                                     </td>
                                     <td className={styles.numCol}>{formatNumber(p.rescued)}</td>

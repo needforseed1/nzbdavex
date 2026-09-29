@@ -314,6 +314,10 @@
     background: var(--bg-surface);
 }
 
+.relatedLinks {
+    margin-top: 12px;
+}
+
 .notice,
 .errorNote {
     margin-top: 14px;

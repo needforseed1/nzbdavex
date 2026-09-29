@@ -156,3 +156,34 @@
     color: var(--text-primary);
     font-weight: 500;
 }
+
+.focusNotice {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-muted);
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+.focusShowAll {
+    padding: 3px 9px;
+    color: var(--text-secondary);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    border-radius: 6px;
+    font: inherit;
+    cursor: pointer;
+}
+
+.focusShowAll:hover,
+.focusShowAll:focus-visible {
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+}
+
+.focusEmpty {
+    margin: 12px 0 0;
+    color: var(--text-muted);
+    font-size: 13px;
+}

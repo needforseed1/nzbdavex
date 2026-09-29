@@ -3,6 +3,8 @@ import { Alert, Button } from "react-bootstrap";
 import type { HealthCheckResult } from "~/clients/backend-client.server";
 import { loadHealthDetails } from "../health-data";
 import { HealthResultDetails } from "./health-result-details";
+import { RelatedLinks } from "~/components/related-links/related-links";
+import { filesFolderLink, logsLink, mountedNzbName } from "~/utils/deep-links";
 
 export function HealthResultExpansion(props: ComponentProps<typeof HealthResultDetails> & { revision: number }) {
     const { item, replaced, revision, id } = props;
@@ -31,6 +33,10 @@ export function HealthResultExpansion(props: ComponentProps<typeof HealthResultD
 
     const details = loaded?.id === item.id ? loaded : null;
     return <div id={id}>
+        <RelatedLinks className="m-2" links={[
+            { label: "Files", to: replaced ? null : filesFolderLink(item.path), title: "Open the folder in Files" },
+            { label: "Logs", to: logsLink(mountedNzbName(item.path)), title: "Log entries that mention this NZB" },
+        ]} />
         {error && <Alert variant="warning" className="mb-2">
             {error}{" "}<Button size="sm" variant="outline-secondary" onClick={() => setRetry(value => value + 1)}>Retry loading details</Button>
         </Alert>}

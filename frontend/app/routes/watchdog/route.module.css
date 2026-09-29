@@ -828,6 +828,14 @@
 
 /* ---------- Attempt table ---------- */
 
+.relatedLinks {
+    margin-top: 12px;
+}
+
+.relatedLinks + .attemptTableWrap {
+    margin-top: 14px;
+}
+
 .attemptTableWrap {
     margin-left: -18px;
     margin-right: -18px;

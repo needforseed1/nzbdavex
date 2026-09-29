@@ -82,13 +82,14 @@ class BackendClient {
         return data.queue;
     }
 
-    public async getHistory(limit: number, start: number = 0, category: string | null = null): Promise<HistoryResponse> {
+    public async getHistory(limit: number, start: number = 0, category: string | null = null, nzoIds: string[] = []): Promise<HistoryResponse> {
         const params = new URLSearchParams({
             mode: "history",
             start: String(start),
             pageSize: String(limit),
         });
         if (category) params.set("category", category);
+        if (nzoIds.length > 0) params.set("nzo_ids", nzoIds.join(","));
         const url = BACKEND_URL + `/api?${params}`;
 
         const apiKey = FRONTEND_BACKEND_API_KEY;

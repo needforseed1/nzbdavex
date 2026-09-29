@@ -7,6 +7,8 @@
     border: 1px solid var(--border-subtle);
     --container-padding: 22px;
     margin-bottom: 40px;
+    /* Keep a linked #section clear of the fixed top bar. */
+    scroll-margin-top: calc(var(--top-nav-height) + 16px);
 }
 
 .header {
