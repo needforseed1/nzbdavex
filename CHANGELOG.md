@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.7.0](https://github.com/needforseed1/nzbdavex/compare/v1.6.2...v1.7.0) (2026-09-29)
+
+### Improvements
+
+* Settings shows a save bar that lists unsaved sections, jumps to the field blocking a save, and warns before you leave with unsaved changes; the open tab stays in the address.
+* Health, Logs, Files, Queue history and Playback link to each other, so you can open the same item on another page already filtered.
+* Pages stay on screen with a progress bar while the next page loads, instead of going blank.
+* Overview shows articles a provider does not have separately from real provider errors, and counts the articles each provider rescued.
+* Seeking starts buffering what follows right away, and reads the player is waiting on are served before background read-ahead.
+* The orphaned-file report shows prominently how many files will be removed, warns when a library folder has no links or a link into nzbdavex cannot be matched, and stays on screen after a reload.
+
+### Fixes
+
+* A provider's "too many connections" reply no longer marks it as down; fewer connections are used and added back as the provider allows.
+* Playback keeps its connections when the player cancels a request, and no longer waits each time on a provider that cannot connect.
+* A seek no longer plays from a guessed position when an article lookup fails, and seeking near an article missing on every provider no longer asks each provider again.
+* Articles that are slightly short on every provider now keep their real data, with only the missing end filled.
+* Adding the same NZB twice at once returns the existing job instead of an error, and a retried add by URL reuses the download already in progress.
+* Health checks no longer give up on providers that answer slowly for missing articles.
+* Repair actions show why they are disabled and bring their errors into view, a retry uses the file's latest check, and repairs for files that no longer exist are removed.
+
+### Upgrade notes
+
+* The daily orphaned-file schedule now only scans and no longer removes files, because one missing library mount could delete a whole library. Review its report under Settings > Advanced > Maintenance and remove the files yourself.
+
 ## [1.6.2](https://github.com/needforseed1/nzbdavex/compare/v1.6.1...v1.6.2) (2026-09-22)
 
 ### Improvements
