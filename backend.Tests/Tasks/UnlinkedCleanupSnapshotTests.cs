@@ -29,6 +29,33 @@ public sealed class UnlinkedCleanupSnapshotTests
         Assert.Equal((int)DavItem.ItemSubType.NzbFile, captured.CapturedSubType);
         Assert.Equal(UnlinkedCleanupRunStatus.Ready, report.Status);
         Assert.Equal(1, report.CandidateCount);
+        // History and post-cutoff files are not eligible, so they do not count as mounted either.
+        Assert.Equal(2, report.MountedFileCount);
+    }
+
+    [Theory]
+    [InlineData(1, 2, true)]
+    [InlineData(1, 1, false)]
+    [InlineData(2, 1, false)]
+    public async Task MostlyUnlinkedSnapshotCannotBeClaimedWithoutConfirmation(int linkedCount, int candidateCount, bool mostlyUnlinked)
+    {
+        // A scan that misses the library (wrong binds, media server reading the mount) flags most files.
+        await using var fixture = await Fixture.CreateAsync();
+        var linked = new List<Guid>();
+        for (var i = 0; i < linkedCount; i++) linked.Add(await fixture.AddFileAsync($"/content/linked-{i}.mkv"));
+        for (var i = 0; i < candidateCount; i++) await fixture.AddFileAsync($"/content/candidate-{i}.mkv");
+        var report = await fixture.CreateSnapshotAsync(linked);
+
+        var unconfirmed = await UnlinkedFileCleanup.ClaimSnapshotAsync(
+            fixture.Db, report.RunId, DateTimeOffset.UtcNow, false, CancellationToken.None);
+
+        Assert.Equal(!mostlyUnlinked, unconfirmed.Claimed);
+        Assert.Equal(mostlyUnlinked, unconfirmed.NeedsConfirmation);
+        if (!mostlyUnlinked) return;
+        Assert.Equal(UnlinkedCleanupRunStatus.Ready, unconfirmed.Status);
+        var confirmed = await UnlinkedFileCleanup.ClaimSnapshotAsync(
+            fixture.Db, report.RunId, DateTimeOffset.UtcNow, true, CancellationToken.None);
+        Assert.True(confirmed.Claimed);
     }
 
     [Fact]
@@ -114,9 +141,9 @@ public sealed class UnlinkedCleanupSnapshotTests
         await fixture.ProcessSnapshotAsync(report.RunId, []);
 
         var reused = await UnlinkedFileCleanup.ClaimSnapshotAsync(
-            fixture.Db, report.RunId, DateTimeOffset.UtcNow, CancellationToken.None);
+            fixture.Db, report.RunId, DateTimeOffset.UtcNow, true, CancellationToken.None);
         var missing = await UnlinkedFileCleanup.ClaimSnapshotAsync(
-            fixture.Db, Guid.NewGuid(), DateTimeOffset.UtcNow, CancellationToken.None);
+            fixture.Db, Guid.NewGuid(), DateTimeOffset.UtcNow, true, CancellationToken.None);
 
         Assert.False(reused.Claimed);
         Assert.True(reused.Exists);
@@ -199,7 +226,7 @@ public sealed class UnlinkedCleanupSnapshotTests
             Guid runId, IReadOnlyCollection<Guid> linked)
         {
             var claim = await UnlinkedFileCleanup.ClaimSnapshotAsync(
-                Db, runId, DateTimeOffset.UtcNow, CancellationToken.None);
+                Db, runId, DateTimeOffset.UtcNow, true, CancellationToken.None);
             Assert.True(claim.Claimed);
             await UnlinkedFileCleanup.StageLinkedIdsAsync(Db, linked, CancellationToken.None);
             await UnlinkedFileCleanup.DeleteSnapshotCandidatesAsync(

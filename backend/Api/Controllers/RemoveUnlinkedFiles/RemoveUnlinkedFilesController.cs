@@ -22,8 +22,9 @@ public class RemoveUnlinkedFilesController(
         if (!Guid.TryParse(Request.Query["runId"], out var runId))
             throw new BadHttpRequestException("A valid reviewed dry-run ID is required.");
 
+        var confirmed = Request.Query["confirmMostlyUnlinked"] == "1";
         var task = new RemoveUnlinkedFilesTask(
-            configManager, websocketManager, RemoveUnlinkedFilesMode.ManualDeleteReviewed, runId);
+            configManager, websocketManager, RemoveUnlinkedFilesMode.ManualDeleteReviewed, runId, confirmed);
         var executed = await task.Execute().ConfigureAwait(false);
         if (!executed)
             return StatusCode(StatusCodes.Status409Conflict,

@@ -242,6 +242,7 @@ namespace NzbWebDAV.Database.Migrations
                     b.Property<int>("RawLinkCount").HasColumnType("INTEGER");
                     b.Property<int>("UniqueLinkedFileCount").HasColumnType("INTEGER");
                     b.Property<int>("CandidateCount").HasColumnType("INTEGER");
+                    b.Property<int>("MountedFileCount").HasColumnType("INTEGER");
                     b.Property<int>("DeletedCount").HasColumnType("INTEGER");
                     b.Property<int>("SkippedCount").HasColumnType("INTEGER");
                     b.Property<string>("Message").HasColumnType("TEXT");

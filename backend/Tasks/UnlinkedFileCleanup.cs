@@ -8,7 +8,8 @@ internal static class UnlinkedFileCleanup
 {
     internal sealed record Item(Guid Id, int Type, string Path);
     internal sealed record SnapshotItem(Guid Id, int Type, int SubType, string Path, DateTime CreatedAt);
-    internal sealed record SnapshotClaim(bool Claimed, bool Exists, UnlinkedCleanupRunStatus? Status);
+    internal sealed record SnapshotClaim(bool Claimed, bool Exists, UnlinkedCleanupRunStatus? Status,
+        bool NeedsConfirmation = false);
     internal sealed record SnapshotReport(
         Guid RunId,
         DateTimeOffset CreatedAt,
@@ -18,6 +19,7 @@ internal static class UnlinkedFileCleanup
         int RawLinkCount,
         int UniqueLinkedFileCount,
         int CandidateCount,
+        int MountedFileCount,
         int DeletedCount,
         int SkippedCount,
         string? Message,
@@ -62,6 +64,20 @@ internal static class UnlinkedFileCleanup
               AND NOT EXISTS (SELECT 1 FROM TMP_LINKED_FILES t WHERE t.Id = i.Id)
             """).SingleAsync(ct);
 
+    public static Task<int> CountMountedAsync(DbContext db, DateTime createdBefore, CancellationToken ct) =>
+        db.Database.SqlQuery<int>($"""
+            SELECT COUNT(*) AS Value FROM DavItems i
+            WHERE i.Type = {(int)DavItem.ItemType.UsenetFile}
+              AND i.HistoryItemId IS NULL AND i.CreatedAt < {createdBefore}
+            """).SingleAsync(ct);
+
+    /// <summary>
+    /// Most eligible files lacking a link usually means the scan missed the library (container binds,
+    /// library setting, or a media server reading the mount directly), not that they are orphans.
+    /// </summary>
+    public static bool IsMostlyUnlinked(int candidateCount, int mountedFileCount) =>
+        mountedFileCount > 0 && candidateCount * 2 > mountedFileCount;
+
     public static Task<List<Item>> FindAsync(DbContext db, DateTime createdBefore, CancellationToken ct) =>
         db.Database.SqlQuery<Item>($"""
             SELECT Id, Type, Path FROM DavItems i
@@ -90,6 +106,7 @@ internal static class UnlinkedFileCleanup
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
         var items = await FindSnapshotItemsAsync(db, createdBefore, ct).ConfigureAwait(false);
+        var mountedFileCount = await CountMountedAsync(db, createdBefore, ct).ConfigureAwait(false);
         var run = new UnlinkedCleanupRun
         {
             Id = runId,
@@ -98,6 +115,7 @@ internal static class UnlinkedFileCleanup
             RawLinkCount = rawLinkCount,
             UniqueLinkedFileCount = uniqueLinkedFileCount,
             CandidateCount = items.Count,
+            MountedFileCount = mountedFileCount,
         };
         db.Set<UnlinkedCleanupRun>().Add(run);
         db.Set<UnlinkedCleanupCandidate>().AddRange(items.Select(item => new UnlinkedCleanupCandidate
@@ -145,6 +163,7 @@ internal static class UnlinkedFileCleanup
             run.RawLinkCount,
             run.UniqueLinkedFileCount,
             run.CandidateCount,
+            run.MountedFileCount,
             run.DeletedCount,
             run.SkippedCount,
             run.Message,
@@ -152,21 +171,24 @@ internal static class UnlinkedFileCleanup
     }
 
     public static async Task<SnapshotClaim> ClaimSnapshotAsync(
-        DbContext db, Guid runId, DateTimeOffset consumedAt, CancellationToken ct)
+        DbContext db, Guid runId, DateTimeOffset consumedAt, bool confirmedMostlyUnlinked, CancellationToken ct)
     {
+        // Mirrors IsMostlyUnlinked inside the claim, so an unconfirmed request can never start deleting.
         var claimed = await db.Set<UnlinkedCleanupRun>()
-            .Where(x => x.Id == runId && x.Status == UnlinkedCleanupRunStatus.Ready)
+            .Where(x => x.Id == runId && x.Status == UnlinkedCleanupRunStatus.Ready
+                && (confirmedMostlyUnlinked || x.MountedFileCount == 0 || x.CandidateCount * 2 <= x.MountedFileCount))
             .ExecuteUpdateAsync(update => update
                 .SetProperty(x => x.Status, UnlinkedCleanupRunStatus.Processing)
                 .SetProperty(x => x.ConsumedAt, consumedAt), ct)
             .ConfigureAwait(false);
         if (claimed == 1) return new SnapshotClaim(true, true, UnlinkedCleanupRunStatus.Processing);
 
-        var status = await db.Set<UnlinkedCleanupRun>().AsNoTracking()
+        var run = await db.Set<UnlinkedCleanupRun>().AsNoTracking()
             .Where(x => x.Id == runId)
-            .Select(x => (UnlinkedCleanupRunStatus?)x.Status)
+            .Select(x => new { x.Status, x.CandidateCount, x.MountedFileCount })
             .SingleOrDefaultAsync(ct).ConfigureAwait(false);
-        return new SnapshotClaim(false, status.HasValue, status);
+        return new SnapshotClaim(false, run is not null, run?.Status,
+            run?.Status == UnlinkedCleanupRunStatus.Ready && IsMostlyUnlinked(run.CandidateCount, run.MountedFileCount));
     }
 
     public static async Task<IReadOnlyList<Item>> DeleteSnapshotCandidatesAsync(

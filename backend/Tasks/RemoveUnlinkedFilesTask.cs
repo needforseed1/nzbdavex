@@ -18,7 +18,8 @@ public class RemoveUnlinkedFilesTask(
     ConfigManager configManager,
     WebsocketManager websocketManager,
     RemoveUnlinkedFilesMode mode,
-    Guid? reviewedRunId = null
+    Guid? reviewedRunId = null,
+    bool confirmedMostlyUnlinked = false
 ) : BaseTask
 {
     private readonly object _reportLock = new();
@@ -118,7 +119,8 @@ public class RemoveUnlinkedFilesTask(
         SnapshotId = reviewedRunId;
         await using var dbContext = new DavDatabaseContext();
         var claim = await UnlinkedFileCleanup.ClaimSnapshotAsync(
-            dbContext, reviewedRunId.Value, DateTimeOffset.UtcNow, CancellationToken).ConfigureAwait(false);
+            dbContext, reviewedRunId.Value, DateTimeOffset.UtcNow, confirmedMostlyUnlinked, CancellationToken)
+            .ConfigureAwait(false);
         if (!claim.Claimed)
         {
             if (claim.Exists)
@@ -126,7 +128,10 @@ public class RemoveUnlinkedFilesTask(
                 SnapshotReport = await UnlinkedFileCleanup.GetSnapshotReportAsync(
                     dbContext, reviewedRunId.Value, CancellationToken).ConfigureAwait(false);
             }
-            ErrorMessage = claim.Exists
+            ErrorMessage = claim.NeedsConfirmation
+                ? $"{SnapshotReport!.CandidateCount} of {SnapshotReport.MountedFileCount} mounted files have no library link. " +
+                  "Confirm that you checked them before removing."
+                : claim.Exists
                 ? $"Dry-run {reviewedRunId} cannot be used because its state is {claim.Status}."
                 : $"Dry-run {reviewedRunId} does not exist.";
             await Report($"Aborted: {ErrorMessage}").ConfigureAwait(false);
@@ -197,6 +202,18 @@ public class RemoveUnlinkedFilesTask(
             .ConfigureAwait(false);
         await Report("Searching for unlinked webdav items...").ConfigureAwait(false);
         var totalCount = await UnlinkedFileCleanup.CountAsync(dbContext, cutoff, CancellationToken).ConfigureAwait(false);
+        var mountedCount = await UnlinkedFileCleanup.CountMountedAsync(dbContext, cutoff, CancellationToken)
+            .ConfigureAwait(false);
+        // Nobody reviews a scheduled run, so it never removes most of the mounted files.
+        if (UnlinkedFileCleanup.IsMostlyUnlinked(totalCount, mountedCount))
+        {
+            ErrorMessage = $"{totalCount} of {mountedCount} mounted files have no library link. " +
+                           "Scheduled cleanup removed nothing; run a scan and review it before removing files.";
+            await Report($"Aborted: {ErrorMessage}").ConfigureAwait(false);
+            Log.Warning("Scheduled unlinked-file cleanup aborted: {Unlinked} of {Mounted} mounted files have no library link",
+                totalCount, mountedCount);
+            return;
+        }
         await Report($"Found {totalCount} webdav items to remove.").ConfigureAwait(false);
 
         var removed = 0;

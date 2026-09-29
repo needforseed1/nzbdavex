@@ -29,6 +29,8 @@ type CleanupRun = {
     rawLinkCount: number;
     uniqueLinkedFileCount: number;
     candidateCount: number;
+    // 0 for scans recorded before the mounted total was tracked.
+    mountedFileCount: number;
     deletedCount: number;
     skippedCount: number;
     message: string | null;
@@ -60,10 +62,14 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
     const [isFetching, setIsFetching] = useState<boolean>(false);
     const [run, setRun] = useState<CleanupRun | null>(null);
     const [error, setError] = useState<string | null>(null);
+    const [checkedLibrary, setCheckedLibrary] = useState<boolean>(false);
 
     const libraryDir = savedConfig["media.library-dir"];
     const canStartScan = !!libraryDir && connected && !isFetching;
-    const canDelete = !!run && run.state === "Ready" && run.candidateCount > 0 && !isFetching;
+    // Mirrors the backend: most mounted files lacking a link usually means the scan missed the library.
+    const mostlyUnlinked = !!run && run.mountedFileCount > 0 && run.candidateCount * 2 > run.mountedFileCount;
+    const canDelete = !!run && run.state === "Ready" && run.candidateCount > 0 && !isFetching
+        && (!mostlyUnlinked || checkedLibrary);
     const auditUrl = run
         ? `/api/remove-unlinked-files/audit?runId=${encodeURIComponent(run.runId)}`
         : null;
@@ -81,6 +87,7 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
         setError(null);
         setProgress(null);
         setRun(null);
+        setCheckedLibrary(false);
         try {
             const response = await fetch("/api/remove-unlinked-files/dry-run", { method: "POST" });
             const payload = await readCleanupResponse(response);
@@ -100,8 +107,9 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
         setIsFetching(true);
         setError(null);
         try {
+            const confirm = mostlyUnlinked ? "&confirmMostlyUnlinked=1" : "";
             const response = await fetch(
-                `/api/remove-unlinked-files?runId=${encodeURIComponent(reviewedRunId)}`,
+                `/api/remove-unlinked-files?runId=${encodeURIComponent(reviewedRunId)}${confirm}`,
                 { method: "POST" });
             const payload = await readCleanupResponse(response);
             setRun(payload.run!);
@@ -114,7 +122,7 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
         } finally {
             setIsFetching(false);
         }
-    }, [run, canDelete]);
+    }, [run, canDelete, mostlyUnlinked]);
 
     const auditText = run
         ? run.candidates.map(candidate => {
@@ -157,8 +165,14 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
                         {run &&
                             <section aria-label="Audit report">
                                 <div className={styles.auditSummary}>
-                                    State: {run.state}. Candidates: {run.candidateCount}. Deleted: {run.deletedCount}. Skipped: {run.skippedCount}.
+                                    State: {run.state}. Candidates: {run.candidateCount}
+                                    {run.mountedFileCount > 0 && <> of {run.mountedFileCount} mounted files</>}.
+                                    {" "}Deleted: {run.deletedCount}. Skipped: {run.skippedCount}.
                                     {auditUrl && <> <a href={auditUrl} target="_blank" rel="noreferrer">JSON</a></>}
+                                </div>
+                                <div className={styles.auditSummary}>
+                                    Library links found: {run.rawLinkCount} pointing to {run.uniqueLinkedFileCount} files.
+                                    This should roughly match the number of movies and episodes in your Arr library.
                                 </div>
                                 <pre className={styles.audit}>{auditText}</pre>
                             </section>
@@ -166,6 +180,19 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
 
                         {run && run.state === "Ready" && run.candidateCount > 0 &&
                             <Alert className={styles.alert} variant="danger">
+                                {mostlyUnlinked && <>
+                                    <div>
+                                        Most mounted files have no library link. This usually means the scan missed part
+                                        of your library: the Library Directory setting or container binds leave out some
+                                        Arr library folders, or your media server reads the WebDAV mount directly.
+                                        Removing them would break playback. Check a few listed titles in Radarr or
+                                        Sonarr before continuing.
+                                    </div>
+                                    <Form.Check id="cleanup-checked-library" className="my-2"
+                                        label="I checked that these files are not in my library"
+                                        checked={checkedLibrary} disabled={isFetching}
+                                        onChange={e => setCheckedLibrary(e.target.checked)} />
+                                </>}
                                 <div>Only files in this report will be removed, after a fresh safety check.</div>
                                 <Button
                                     className={styles.deleteButton}

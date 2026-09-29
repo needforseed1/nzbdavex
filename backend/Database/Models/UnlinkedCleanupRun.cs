@@ -12,6 +12,8 @@ public sealed class UnlinkedCleanupRun
     public int RawLinkCount { get; set; }
     public int UniqueLinkedFileCount { get; set; }
     public int CandidateCount { get; set; }
+    /// <summary>Eligible mounted files when the scan ran; 0 for runs recorded before this was tracked.</summary>
+    public int MountedFileCount { get; set; }
     public int DeletedCount { get; set; }
     public int SkippedCount { get; set; }
     public string? Message { get; set; }
