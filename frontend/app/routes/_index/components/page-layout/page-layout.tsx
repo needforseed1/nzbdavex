@@ -7,6 +7,7 @@ export type PageLayoutProps = {
     version?: string,
     leftNavChild: React.ReactNode,
     bodyChild: React.ReactNode,
+    isLoading?: boolean,
 }
 
 export type RequiredTopNavProps = {
@@ -40,6 +41,9 @@ export function PageLayout(props: PageLayoutProps) {
     return (
         <>
             <div className={containerClassName}>
+                {props.isLoading &&
+                    <div className={styles["nav-progress"]} role="progressbar" aria-label="Loading page" />
+                }
                 <div className={styles["top-navigation"]}>
                     <props.topNavComponent
                         isHamburgerMenuOpen={isHamburgerMenuOpen}
@@ -50,7 +54,7 @@ export function PageLayout(props: PageLayoutProps) {
                     <div className={styles["left-navigation"]}>
                         {props.leftNavChild}
                     </div>
-                    <div className={styles["body"]} onClick={onBodyClick}>
+                    <div className={styles["body"]} onClick={onBodyClick} aria-busy={props.isLoading || undefined}>
                         {props.bodyChild}
                     </div>
                 </div>

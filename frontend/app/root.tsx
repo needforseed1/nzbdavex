@@ -18,7 +18,6 @@ import { IS_FRONTEND_AUTH_DISABLED } from "~/auth/authentication.server";
 import { TopNavigation } from "./routes/_index/components/top-navigation/top-navigation";
 import { LeftNavigation } from "./routes/_index/components/left-navigation/left-navigation";
 import { PageLayout } from "./routes/_index/components/page-layout/page-layout";
-import { Loading } from "./routes/_index/components/loading/loading";
 import { backendClient } from "~/clients/backend-client.server";
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -79,8 +78,8 @@ export default function App({ loaderData }: Route.ComponentProps) {
   const navigation = useNavigation();
   const isNavigating = Boolean(navigation.location);
 
-  // display loading animiation during top-level page transitions,
-  // but allow the `/explore` page to handle it's own loading screen.
+  // Keep the current page on screen during navigation and show a progress bar,
+  // except between folders in `/explore`, which shows its own loading state.
   const isCurrentExplorePage = location.pathname.startsWith("/explore");
   const isNextExplorePage = navigation.location?.pathname?.startsWith("/explore");
   const showLoading = isNavigating && !(isCurrentExplorePage && isNextExplorePage);
@@ -90,7 +89,8 @@ export default function App({ loaderData }: Route.ComponentProps) {
       <PageLayout
         topNavComponent={TopNavigation}
         version={version}
-        bodyChild={showLoading ? <Loading /> : <Outlet />}
+        isLoading={showLoading}
+        bodyChild={<Outlet />}
         leftNavChild={
           <LeftNavigation
             isFrontendAuthDisabled={isFrontendAuthDisabled}

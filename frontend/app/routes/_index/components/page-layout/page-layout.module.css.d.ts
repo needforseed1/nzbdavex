@@ -3,6 +3,7 @@ declare const styles: {
   readonly "container": string;
   readonly "hamburger-open": string;
   readonly "left-navigation": string;
+  readonly "nav-progress": string;
   readonly "page": string;
   readonly "top-navigation": string;
 };
