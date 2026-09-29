@@ -553,7 +553,7 @@ public class UsenetStreamingClient : WrappingNntpClient
             connectionCapacityRejected: IsConnectionCapacityRejected,
             onConnectionCapacityReduced: (effectiveMax, _) => Log.Warning(
                 "NNTP provider {Provider} rejected additional connections; limiting this pool to {EffectiveMax} " +
-                "accepted connections until provider settings are reloaded.", providerHost, effectiveMax),
+                "accepted connections and will retry one more every 10s while busy.", providerHost, effectiveMax),
             onWarmFloorStateChanged: (warm, target, ready) =>
             {
                 if (ready)

@@ -30,6 +30,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
     private const int DefaultRapidWarmValidationConcurrencyLimit = 32;
     private static readonly TimeSpan UnderfilledWarmRetryInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan WarmFloorWarningDelay = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan DefaultConnectionCapacityRecoveryInterval = TimeSpan.FromSeconds(10);
 
     /* -------------------------------- configuration -------------------------------- */
 
@@ -61,6 +62,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
     private readonly int _minimumWarmConnections;
     private readonly Func<Exception, bool>? _connectionCapacityRejected;
     private readonly Action<int, Exception>? _onConnectionCapacityReduced;
+    private readonly TimeSpan _connectionCapacityRecoveryInterval;
     private readonly Action<int, int, bool>? _onWarmFloorStateChanged;
     private readonly ConnectionLifetimeBudget? _connectionBudget;
     private readonly WarmValidationCoordinator? _warmValidationCoordinator;
@@ -87,6 +89,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
     private long _nextDiagnosticCreationId;
     private int _pendingAcquisitions;
     private int _effectiveMaxConnections;
+    private long _connectionCapacityChangedAt;
     private int _disposed; // 0 == false, 1 == true
     private int _activeOperations;
     private int _lastReportedWarmConnections;
@@ -109,6 +112,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         TimeSpan? warmMaintenanceRetryInterval = null,
         Func<Exception, bool>? connectionCapacityRejected = null,
         Action<int, Exception>? onConnectionCapacityReduced = null,
+        TimeSpan? connectionCapacityRecoveryInterval = null,
         Action<int, int, bool>? onWarmFloorStateChanged = null,
         ConnectionLifetimeBudget? connectionBudget = null,
         WarmValidationCoordinator? warmValidationCoordinator = null,
@@ -129,6 +133,8 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(warmConnectionRefreshInterval));
         if (warmMaintenanceRetryInterval <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(warmMaintenanceRetryInterval));
+        if (connectionCapacityRecoveryInterval <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(connectionCapacityRecoveryInterval));
         if (highPriorityReserve < 0 || highPriorityReserve >= maxConnections)
             throw new ArgumentOutOfRangeException(nameof(highPriorityReserve));
 
@@ -144,6 +150,8 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
             warmMaintenanceRetryInterval ?? UnderfilledWarmRetryInterval;
         _connectionCapacityRejected = connectionCapacityRejected;
         _onConnectionCapacityReduced = onConnectionCapacityReduced;
+        _connectionCapacityRecoveryInterval =
+            connectionCapacityRecoveryInterval ?? DefaultConnectionCapacityRecoveryInterval;
         _onWarmFloorStateChanged = onWarmFloorStateChanged;
         _connectionBudget = connectionBudget;
         _warmValidationCoordinator = warmValidationCoordinator;
@@ -213,6 +221,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken, _sweepCts.Token);
 
+        TryRecoverConnectionCapacity();
         await _gate.WaitAsync(priority, linked.Token).ConfigureAwait(false);
         var returnGateOnFailure = true;
 
@@ -553,15 +562,43 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
                 // connections") is transient contention, not a permanent
                 // outage. Never drive the pool to a terminal, self-disabling
                 // state: floor capacity at 1 so the pool stays alive and
-                // RaiseEffectiveCapacityToLive() can walk it back up to
-                // _maxConnections as soon as a handshake succeeds again.
+                // TryRecoverConnectionCapacity() can walk it back up to
+                // _maxConnections once the provider accepts handshakes again.
                 reducedTo = 1;
             }
             _effectiveMaxConnections = reducedTo;
+            _connectionCapacityChangedAt = Stopwatch.GetTimestamp();
             _gate.UpdateMaxAllowed(reducedTo);
         }
 
         _onConnectionCapacityReduced?.Invoke(reducedTo, exception);
+        TriggerConnectionPoolChangedEvent();
+    }
+
+    /// <summary>
+    /// A provider's connection limit is usually per account and shared with
+    /// other clients, so a rejection is not a permanent ceiling. Offer one more
+    /// slot per recovery interval while demand exists; another rejection
+    /// lowers the ceiling again. This costs at most one refused handshake per
+    /// interval, which stays well clear of provider login-storm limits.
+    /// </summary>
+    private void TryRecoverConnectionCapacity()
+    {
+        if (Volatile.Read(ref _effectiveMaxConnections) >= _maxConnections) return;
+        int recoveredTo;
+        lock (_idleLock)
+        {
+            if (_effectiveMaxConnections >= _maxConnections) return;
+            // Only probe a higher ceiling when the current one is actually in
+            // use; an idle pool must not drift back to the full cap untested.
+            if (_live + _inFlightCreations < _effectiveMaxConnections) return;
+            if (Stopwatch.GetElapsedTime(_connectionCapacityChangedAt) < _connectionCapacityRecoveryInterval) return;
+            recoveredTo = _effectiveMaxConnections + 1;
+            _effectiveMaxConnections = recoveredTo;
+            _connectionCapacityChangedAt = Stopwatch.GetTimestamp();
+            _gate.UpdateMaxAllowed(recoveredTo);
+        }
+
         TriggerConnectionPoolChangedEvent();
     }
 

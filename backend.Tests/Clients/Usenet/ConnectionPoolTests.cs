@@ -1479,6 +1479,38 @@ public class ConnectionPoolTests
     }
 
     [Fact]
+    public async Task ProviderLimitCapacityClimbsBackAfterRecoveryInterval()
+    {
+        var attempts = 0;
+        await using var pool = new ConnectionPool<TrackedConnection>(
+            4,
+            _ =>
+            {
+                var attempt = Interlocked.Increment(ref attempts);
+                if (attempt == 3) throw new TestConnectionLimitException();
+                return ValueTask.FromResult(new TrackedConnection(attempt, () => { }));
+            },
+            connectionCapacityRejected: e => e is TestConnectionLimitException,
+            connectionCapacityRecoveryInterval: TimeSpan.FromMilliseconds(50));
+
+        using var first = await pool.GetConnectionLockAsync(SemaphorePriority.Low);
+        using var second = await pool.GetConnectionLockAsync(SemaphorePriority.Low);
+        await Assert.ThrowsAsync<TestConnectionLimitException>(
+            () => pool.GetConnectionLockAsync(SemaphorePriority.Low));
+        Assert.Equal(2, pool.EffectiveMaxConnections);
+
+        // The provider's account limit is shared with other clients and frees
+        // up again. One extra slot per interval lets the pool find the new
+        // ceiling instead of staying capped until settings are reloaded.
+        await Task.Delay(100);
+        using var third = await pool.GetConnectionLockAsync(SemaphorePriority.Low)
+            .WaitAsync(TimeSpan.FromSeconds(1));
+
+        Assert.Equal(3, pool.EffectiveMaxConnections);
+        Assert.Equal(3, pool.LiveConnections);
+    }
+
+    [Fact]
     public async Task ProviderLimitWithNoAcceptedConnectionsSurfacesRejectionButStaysRecoverable()
     {
         var accept = false;

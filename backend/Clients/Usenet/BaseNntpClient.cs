@@ -1,9 +1,11 @@
 ﻿using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
 using NzbWebDAV.Clients.Usenet.Contexts;
 using NzbWebDAV.Clients.Usenet.Models;
 using NzbWebDAV.Exceptions;
 using NzbWebDAV.Extensions;
 using UsenetSharp.Clients;
+using UsenetSharp.Exceptions;
 using UsenetSharp.Models;
 using UsenetSharp.Streams;
 
@@ -26,6 +28,14 @@ public class BaseNntpClient : NntpClient
         {
             await _client.ConnectAsync(host, port, useSsl, cancellationToken);
         }
+        catch (UsenetConnectionException e) when (IsConnectionLimitResponse(e.ResponseCode ?? 0, e.Message))
+        {
+            // Some providers refuse the greeting once the account is at its
+            // connection limit. That is capacity backpressure, not an outage.
+            throw new CouldNotConnectToUsenetException(
+                "Usenet host refused the connection: connection limit reached.",
+                new UsenetConnectionLimitException($"Connection limit at greeting: {e.Message}"));
+        }
         catch (Exception e) when (!e.IsCancellationException())
         {
             const string message = "Could not connect to usenet host. Check connection settings.";
@@ -46,8 +56,7 @@ public class BaseNntpClient : NntpClient
             if (!response.Success)
             {
                 var message = $"Could not login to usenet host: {response.ResponseMessage}";
-                if (response.ResponseMessage?.Contains("connection limit", StringComparison.OrdinalIgnoreCase) == true ||
-                    response.ResponseMessage?.Contains("too many connection", StringComparison.OrdinalIgnoreCase) == true)
+                if (IsConnectionLimitResponse(response.ResponseCode, response.ResponseMessage))
                     throw new UsenetConnectionLimitException(message);
                 throw new CouldNotLoginToUsenetException(message);
             }
@@ -58,6 +67,29 @@ public class BaseNntpClient : NntpClient
         {
             throw new CouldNotLoginToUsenetException("Could not login to usenet host.", e);
         }
+    }
+
+    private static readonly Regex ConnectionLimitText = new(
+        @"too many connection|connection limit|max(?:imum)?[^.]*connection|exceed[^.]*connection|too many[^.]*stream",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static readonly Regex CredentialRejectionText = new(
+        @"invalid\s+(?:user|username|login|password|credential)s?|bad\s+(?:user|username|password|credential)s?|" +
+        @"incorrect\s+(?:user|username|password)|wrong\s+(?:user|username|password)|" +
+        @"authenticat(?:ion|e)\s+(?:failed|rejected|invalid)|auth(?:entication)?\s+failure",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Providers report an exhausted account connection limit inconsistently:
+    /// by wording, or by a bare 482/502 at login or greeting. A 502 that names
+    /// bad credentials is still a credential rejection.
+    /// </summary>
+    internal static bool IsConnectionLimitResponse(int responseCode, string? responseMessage)
+    {
+        var text = responseMessage ?? string.Empty;
+        if (ConnectionLimitText.IsMatch(text)) return true;
+        if (CredentialRejectionText.IsMatch(text)) return false;
+        return responseCode is 482 or 502;
     }
 
     public override Task<UsenetStatResponse> StatAsync(SegmentId segmentId, CancellationToken cancellationToken)
