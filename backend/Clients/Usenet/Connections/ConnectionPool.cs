@@ -222,7 +222,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
             cancellationToken, _sweepCts.Token);
 
         TryRecoverConnectionCapacity();
-        await _gate.WaitAsync(priority, linked.Token).ConfigureAwait(false);
+        await _gate.WaitAsync(priority, linked.Token, UrgentRead.IsActive).ConfigureAwait(false);
         var returnGateOnFailure = true;
 
         try

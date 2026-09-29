@@ -196,7 +196,7 @@ public class DownloadingNntpClient : WrappingNntpClient
         var acquired = false;
         try
         {
-            await semaphore.WaitAsync(priority, cancellationToken).ConfigureAwait(false);
+            await semaphore.WaitAsync(priority, cancellationToken, UrgentRead.IsActive).ConfigureAwait(false);
             acquired = true;
         }
         finally

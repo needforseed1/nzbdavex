@@ -1,4 +1,5 @@
 ﻿using NzbWebDAV.Clients.Usenet;
+using NzbWebDAV.Clients.Usenet.Concurrency;
 using NzbWebDAV.Clients.Usenet.Models;
 using NzbWebDAV.Exceptions;
 using NzbWebDAV.Extensions;
@@ -127,6 +128,8 @@ public class NzbFileStream(
     private async Task<Stream> GetFileStream(long rangeStart, CancellationToken cancellationToken)
     {
         if (rangeStart == 0) return GetMultiSegmentStream(0, failFastOnFirstSegment: true, cancellationToken);
+        // The request is blocked until the seek resolves.
+        using var urgency = UrgentRead.Scope(true);
         var fast = await TryGetSeekStreamFast(rangeStart, cancellationToken).ConfigureAwait(false);
         if (fast != null) return fast;
 

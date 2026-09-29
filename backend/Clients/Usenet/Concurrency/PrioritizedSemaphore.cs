@@ -5,6 +5,9 @@ namespace NzbWebDAV.Clients.Usenet.Concurrency;
 ///   1. A high-priority queue
 ///   2. A low-priority queue
 ///
+/// Urgent high-priority waiters, reads a player is blocked on, are served
+/// before other high-priority waiters, in arrival order among themselves.
+///
 /// When there are both high- and low- priority waiters in their respective queues,
 /// weighted scheduling chooses which to release, subject to playback reservation.
 /// Reservation applies only while high-priority work is active or waiting.
@@ -14,6 +17,7 @@ namespace NzbWebDAV.Clients.Usenet.Concurrency;
 /// </summary>
 public class PrioritizedSemaphore : IDisposable
 {
+    private readonly LinkedList<TaskCompletionSource<bool>> _urgentWaiters = [];
     private readonly LinkedList<TaskCompletionSource<bool>> _highPriorityWaiters = [];
     private readonly LinkedList<TaskCompletionSource<bool>> _lowPriorityWaiters = [];
     private SemaphorePriorityOdds _priorityOdds;
@@ -42,14 +46,15 @@ public class PrioritizedSemaphore : IDisposable
         _maxAllowed = maxAllowed;
     }
 
-    public Task WaitAsync(SemaphorePriority priority, CancellationToken cancellationToken = default)
+    public Task WaitAsync(
+        SemaphorePriority priority, CancellationToken cancellationToken = default, bool urgent = false)
     {
         lock (_lock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (_highPriorityWaiters.Count == 0 && _lowPriorityWaiters.Count == 0
+            if (HighWaiterCount == 0 && _lowPriorityWaiters.Count == 0
                 && GetAvailableCount(priority) > 0)
             {
                 _enteredCount++;
@@ -58,7 +63,9 @@ public class PrioritizedSemaphore : IDisposable
             }
 
             var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var queue = priority == SemaphorePriority.High ? _highPriorityWaiters : _lowPriorityWaiters;
+            var queue = priority == SemaphorePriority.Low ? _lowPriorityWaiters
+                : urgent ? _urgentWaiters
+                : _highPriorityWaiters;
             var node = queue.AddLast(tcs);
             DrainWaiters();
 
@@ -83,6 +90,8 @@ public class PrioritizedSemaphore : IDisposable
         }
     }
 
+    private int HighWaiterCount => _urgentWaiters.Count + _highPriorityWaiters.Count;
+
     public void Release(SemaphorePriority priority)
     {
         lock (_lock)
@@ -105,7 +114,7 @@ public class PrioritizedSemaphore : IDisposable
     {
         while (!_disposed && _enteredCount < _maxAllowed)
         {
-            var highAllowed = _highPriorityWaiters.Count > 0;
+            var highAllowed = HighWaiterCount > 0;
             var lowAllowed = _lowPriorityWaiters.Count > 0
                 && GetAvailableCount(SemaphorePriority.Low) > 0;
             if (!highAllowed && !lowAllowed) return;
@@ -121,7 +130,9 @@ public class PrioritizedSemaphore : IDisposable
                 }
             }
 
-            var queue = priority == SemaphorePriority.High ? _highPriorityWaiters : _lowPriorityWaiters;
+            var queue = priority == SemaphorePriority.Low ? _lowPriorityWaiters
+                : _urgentWaiters.Count > 0 ? _urgentWaiters
+                : _highPriorityWaiters;
             var waiter = queue.First!.Value;
             queue.RemoveFirst();
             _enteredCount++;
@@ -153,7 +164,7 @@ public class PrioritizedSemaphore : IDisposable
     private int GetPriorityLimit(SemaphorePriority priority)
     {
         if (priority == SemaphorePriority.High
-            || (_highPriorityEnteredCount == 0 && _highPriorityWaiters.Count == 0))
+            || (_highPriorityEnteredCount == 0 && HighWaiterCount == 0))
             return _maxAllowed;
 
         // This is the background concurrency ceiling, not a ceiling on total
@@ -188,7 +199,8 @@ public class PrioritizedSemaphore : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            waitersToCancel = _highPriorityWaiters.Concat(_lowPriorityWaiters).ToList();
+            waitersToCancel = _urgentWaiters.Concat(_highPriorityWaiters).Concat(_lowPriorityWaiters).ToList();
+            _urgentWaiters.Clear();
             _highPriorityWaiters.Clear();
             _lowPriorityWaiters.Clear();
         }

@@ -82,6 +82,10 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
                 var segmentId = _segmentIds.Span[i];
 
                 await _streamTasks.Writer.WaitToWriteAsync(cancellationToken);
+                // The reader is blocked only on the first segment; the rest is
+                // read-ahead. Set this explicitly: a stream created inside a
+                // seek's urgent scope must not make all its read-ahead urgent.
+                using var urgency = UrgentRead.Scope(i == 0);
                 var connection = await _usenetClient.AcquireExclusiveConnectionAsync(segmentId, cancellationToken);
                 var streamTask = DownloadSegmentTracked(
                     segmentId, connection, isFirstSegment: i == 0, cancellationToken);
@@ -184,6 +188,8 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
 
     private async Task DownloadSegmentsPipelined(int depth, CancellationToken cancellationToken)
     {
+        // One pipeline carries every segment, so none of it can be urgent.
+        using var urgency = UrgentRead.Scope(false);
         Exception? failure = null;
         _playbackDiagnostics?.UpstreamOperationStarted();
         try
