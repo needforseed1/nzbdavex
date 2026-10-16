@@ -110,6 +110,8 @@ public class MultiProviderNntpClient(
     private static readonly AsyncLocal<StatVerdictCollector?> VerdictCollectorContext = new();
     private readonly BackupRecoveryCoordinator _backupRecovery = new(
         HealthRecoveryConnectionReserve);
+    private readonly StatCoverageTracker _statCoverage = new();
+    internal StatCoverageTracker StatCoverage => _statCoverage;
     private readonly WarmValidationCoordinator _warmValidationCoordinator =
         validationCoordinator ?? new WarmValidationCoordinator(() => Math.Max(
             1,
@@ -1620,21 +1622,31 @@ public class MultiProviderNntpClient(
             // established a usable socket; cold providers remain in the fallback
             // chain and rejoin primary selection as soon as prewarm or a probe
             // publishes a connection. BackupOnly providers remain rescue-only.
-            var primaryCandidates = SelectPrimaryStatTier(pool).ToList();
+            // Within a file, servers that lack nearly all of it are skipped so
+            // the batch waits for one that carries it.
+            var carrying = pool.Where(x => !_statCoverage.LacksCurrentFile(x.Host)).ToList();
+            if (carrying.Count > 0) pool = carrying;
+            // First tries go only to servers that rarely answer "missing"; the
+            // rest follow as fallbacks, best coverage first.
+            var primaryCandidates = _statCoverage.FirstTryTier(
+                SelectPrimaryStatTier(pool).ToList(), provider => provider.Host);
             var primary = PreferLiveStatProviders(primaryCandidates)
                 .OrderBy(provider => StatSpreadScore(provider, priority))
                 .ThenBy(provider => EffectivePriority(provider, priority))
                 .ThenBy(EstimatedDeliveryScore)
                 .ThenByDescending(GetRemainingBytes)
                 .ToList();
-            var primarySet = primary.ToHashSet();
+            // The spread picks the first try; after a miss, the walk follows
+            // coverage so a file's likeliest server is asked next.
             var fallback = pool
-                .Where(x => !primarySet.Contains(x))
-                .OrderBy(x => x.ProviderType)
+                .Where(x => primary.Count == 0 || !ReferenceEquals(x, primary[0]))
+                .OrderBy(x => x.ProviderType == ProviderType.BackupOnly)
+                .ThenBy(x => _statCoverage.FallbackRank(x.Host))
+                .ThenBy(x => x.ProviderType)
                 .ThenBy(provider => EffectivePriority(provider, priority))
                 .ThenBy(EstimatedDeliveryScore)
                 .ThenByDescending(GetRemainingBytes);
-            var ordered = primary.Concat(fallback).ToList();
+            var ordered = primary.Take(1).Concat(fallback).ToList();
 
             reserved = ordered.Count > 0 ? ordered[0] : null;
             reserved?.ReservePending();
@@ -1983,7 +1995,8 @@ public class MultiProviderNntpClient(
     /// <summary>
     /// Operation-scoped verdict bookkeeping for one pipelined health check.
     /// A segment may be reported as confirmed missing only when every provider
-    /// in the eligible snapshot answered "missing" for it. Tripped providers
+    /// in the eligible snapshot answered "missing" for it. Accounts on the same
+    /// host are one server: one account's answer counts for all of them. Tripped providers
     /// stay in the snapshot: their silence makes segments indeterminate rather
     /// than missing, and the coordinated recovery pass gives them one bounded
     /// chance to answer.
@@ -1995,6 +2008,7 @@ public class MultiProviderNntpClient(
         // never fabricate a missing verdict.
         private const int MaxAddressableProviders = 63;
         private readonly Dictionary<MultiConnectionNntpClient, int> _bits;
+        private readonly Dictionary<MultiConnectionNntpClient, long> _serverMasks;
         private readonly long _fullMask;
         private readonly ConcurrentDictionary<string, long> _missingMasks =
             new(StringComparer.Ordinal);
@@ -2014,6 +2028,11 @@ public class MultiProviderNntpClient(
                 .Select((provider, index) => (provider, index))
                 .ToDictionary(x => x.provider, x => x.index);
             _fullMask = _bits.Count == 0 ? 0 : (1L << _bits.Count) - 1;
+            // Accounts on one host share its articles, so one account's
+            // "missing" answers for all of them.
+            _serverMasks = _bits.Keys.ToDictionary(provider => provider, provider => _bits
+                .Where(x => string.Equals(x.Key.Host, provider.Host, StringComparison.OrdinalIgnoreCase))
+                .Aggregate(0L, (mask, x) => mask | (1L << x.Value)));
         }
 
         public object Owner { get; }
@@ -2021,8 +2040,8 @@ public class MultiProviderNntpClient(
 
         public void RecordMissing(string segmentId, MultiConnectionNntpClient provider)
         {
-            if (!_bits.TryGetValue(provider, out var bit)) return;
-            _missingMasks.AddOrUpdate(segmentId, 1L << bit, (_, mask) => mask | (1L << bit));
+            if (!_serverMasks.TryGetValue(provider, out var server)) return;
+            _missingMasks.AddOrUpdate(segmentId, server, (_, mask) => mask | server);
         }
 
         public void RecordFound(string segmentId) =>
@@ -3229,6 +3248,7 @@ public class MultiProviderNntpClient(
         var operationStopwatch = Stopwatch.StartNew();
         var remainingProviders = orderedProviders.ToList();
         var initialProvider = true;
+        HashSet<MultiConnectionNntpClient>? requeuedAfterPoolPressure = null;
 
         using var releaseInitialReservation = new ScopeReleaser(
             () => initialReservation?.Dispose());
@@ -3236,6 +3256,14 @@ public class MultiProviderNntpClient(
         {
             if (pending.Count == 0) break;
             cancellationToken.ThrowIfCancellationRequested();
+            // Another account on the same server would give the same "missing"
+            // answer; skip it unless an error left something unanswered.
+            if (collector is not null && !initialProvider)
+            {
+                remainingProviders.RemoveAll(provider => pending.All(index =>
+                    collector.HasAnsweredMissing(provider, segmentIds[index])));
+                if (remainingProviders.Count == 0) break;
+            }
             var remainingOperationTime = ProviderOperationTimeout - operationStopwatch.Elapsed;
             if (remainingOperationTime <= TimeSpan.Zero)
             {
@@ -3246,6 +3274,8 @@ public class MultiProviderNntpClient(
                 break;
             }
 
+            // Only a batch's first try measures coverage; see StatCoverageTracker.
+            var firstTry = initialProvider && initialReservation is not null;
             var providerReservation = initialProvider && initialReservation is not null
                 ? initialReservation
                 : await ReserveNextPipelinedStatFallbackAsync(
@@ -3377,6 +3407,12 @@ public class MultiProviderNntpClient(
                 lastException = ExceptionDispatchInfo.Capture(e);
                 for (var i = received; i < attempted.Count; i++)
                     stillPending.Add(attempted[i]);
+                // A busy pool is not a "missing" answer. Ask it once more at the
+                // end of the walk, where the last provider gets the remaining
+                // operation time to acquire, instead of leaving the batch
+                // indeterminate when it is the only server carrying the file.
+                if ((requeuedAfterPoolPressure ??= []).Add(provider))
+                    remainingProviders.Add(provider);
                 Log.Debug(e,
                     "Pipelined STAT pool admission timed out for provider {Provider}; " +
                     "retrying {Count} unresolved segments without quarantining the provider.",
@@ -3414,6 +3450,7 @@ public class MultiProviderNntpClient(
                 providerReservation.Dispose();
                 if (!gateSkipped)
                 {
+                    if (firstTry) _statCoverage.Record(provider.Host, found, missing);
                     plan?.RecordAttempt(provider, attempted.Count, received, found, missing,
                         stopwatch.ElapsedMilliseconds, lastAttemptFailed, providerFaulted);
                     BackgroundHealthDiagnosticsCapture.Record(provider.Id, provider.Host,

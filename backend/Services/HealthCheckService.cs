@@ -143,6 +143,7 @@ public class HealthCheckService(
         finally { coordinator.Mutation.Release(); }
         var providers = ProviderFingerprint();
         using var capture = BackgroundHealthDiagnosticsCapture.Begin();
+        using var coverage = StatCoverageTracker.BeginFile();
         var timer = Stopwatch.StartNew();
         var resumedFrom = 0;
         var metadataReady = false;
