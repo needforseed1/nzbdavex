@@ -28,7 +28,7 @@ export function RepairsSettings({ config, setNewConfig }: RepairsSettingsProps) 
             <Form.Control className={styles.input} type="number" min={1} max={365}
                 value={config["repair.interval-days"] ?? "7"}
                 onChange={e => set("repair.interval-days", e.target.value)} />
-            <Form.Text>Unverified files retry after 1 hour; missing articles after 24 hours.</Form.Text>
+            <Form.Text>Unverified files retry after 1 hour. Files with missing articles retry after 1 day, then 3, then this interval.</Form.Text>
         </Form.Group>
         <Form.Check className="mt-3" type="switch" id="health-window" label="Only check during specified hours"
             checked={windowEnabled} onChange={e => set("repair.window.enabled", String(e.target.checked))} />

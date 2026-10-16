@@ -1,3 +1,6 @@
+using NzbWebDAV.Exceptions;
+using NzbWebDAV.Extensions;
+
 namespace NzbWebDAV.Services;
 
 internal sealed class PlaybackRequestDiagnostics
@@ -366,6 +369,8 @@ internal sealed class PlaybackRequestDiagnostics
         if (Interlocked.Exchange(ref _completed, 1) != 0) return;
         var snapshot = Snapshot();
         _sessionStats?.Fold(SessionId, BuildDelta(reason, exception));
+        if (exception?.TryGetCausingException(out UsenetArticleNotFoundException? _) == true)
+            _sessionStats?.ReportArticleMissing(SessionId);
         _logger.Complete(
             snapshot,
             reason,

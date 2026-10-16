@@ -74,7 +74,16 @@ public class PlaybackSessionStats
     {
         var accumulator = _sessions.GetOrAdd(sessionId, _ => new Accumulator());
         accumulator.RecordZeroFill(bytes, isNewSegment);
+        if (isNewSegment) ReportArticleMissing(sessionId);
     }
+
+    /// <summary>
+    /// Raised when a viewer reaches an article no provider could deliver, whether
+    /// it was zero-filled or failed the stream. Handlers must not block.
+    /// </summary>
+    public event Action<Guid>? ArticleMissing;
+
+    public void ReportArticleMissing(Guid sessionId) => ArticleMissing?.Invoke(sessionId);
 
     public void RecordBodyStallRecovery(Guid sessionId)
     {

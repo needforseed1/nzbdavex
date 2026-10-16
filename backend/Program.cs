@@ -166,6 +166,7 @@ class Program
             .AddSingleton<HealthCheckLinkFilter>()
             .AddHostedService<HealthCheckService>()
             .AddHostedService<StreamedDamageRemovalService>()
+            .AddHostedService<PlaybackDamageRecheckService>()
             .AddSingleton<HealthRecheckCoordinator>()
             .AddSingleton<HealthRecoveryService>()
             .AddHostedService(sp => sp.GetRequiredService<HealthRecoveryService>())

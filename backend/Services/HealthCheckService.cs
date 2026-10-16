@@ -323,13 +323,17 @@ public class HealthCheckService(
         HealthCheckResult.HealthResult result, string message, HealthCheckDetails details, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        var intervalDays = HealthCheckOptions.Read(config).RecheckIntervalDays;
+        var unhealthyRetry = result == HealthCheckResult.HealthResult.Unhealthy
+            ? await UnhealthyRetryDelayAsync(db, item.Id, intervalDays, ct).ConfigureAwait(false)
+            : TimeSpan.Zero;
         var now = DateTimeOffset.UtcNow;
         item.LastHealthCheck = now;
         item.NextHealthCheck = result switch
         {
-            HealthCheckResult.HealthResult.Healthy => now.AddDays(HealthCheckOptions.Read(config).RecheckIntervalDays),
+            HealthCheckResult.HealthResult.Healthy => now.AddDays(intervalDays),
             HealthCheckResult.HealthResult.Unverified => now + IncompleteCheckRetryInterval,
-            _ => now + TimeSpan.FromDays(1),
+            _ => now + unhealthyRetry,
         };
         job.State = "Completed";
         job.Result = result;
@@ -344,6 +348,45 @@ public class HealthCheckService(
         await Save(db, job, ct).ConfigureAwait(false);
         await Notify(WebsocketTopic.HealthItemStatus,
             $"{item.Id}|{(int)result}|{(int)repair}").ConfigureAwait(false);
+        if (result == HealthCheckResult.HealthResult.Unhealthy)
+            await QueueSiblings(db, item, ct).ConfigureAwait(false);
+    }
+
+    private async Task QueueSiblings(DavDatabaseContext db, DavItem item, CancellationToken ct)
+    {
+        try
+        {
+            var unlinked = linkFilter is null ? null : await linkFilter.GetSkippedAsync(ct).ConfigureAwait(false);
+            int queued;
+            await coordinator.Mutation.WaitAsync(ct).ConfigureAwait(false);
+            try { queued = await HealthCheckQueue.QueueSiblingsAsync(db, item, unlinked, ct).ConfigureAwait(false); }
+            finally { coordinator.Mutation.Release(); }
+            if (queued > 0)
+                Log.Information("Queued health checks for {Count} other files from the same NZB as {Path}",
+                    queued, item.Path);
+        }
+        catch (Exception e) when (!e.IsCancellationException())
+        {
+            Log.Warning(e, "Could not queue health checks for files from the same NZB as {Path}", item.Path);
+        }
+    }
+
+    // Missing articles rarely come back, so a file that keeps failing is
+    // rechecked after one day, then three, then at the normal interval.
+    internal static async Task<TimeSpan> UnhealthyRetryDelayAsync(DavDatabaseContext db, Guid itemId,
+        int intervalDays, CancellationToken ct)
+    {
+        var recent = await db.HealthCheckResults.AsNoTracking()
+            .Where(x => x.DavItemId == itemId && x.Result != HealthCheckResult.HealthResult.Unverified)
+            .OrderByDescending(x => x.CreatedAt).Take(2).Select(x => x.Result)
+            .ToListAsync(ct).ConfigureAwait(false);
+        var days = recent.TakeWhile(x => x == HealthCheckResult.HealthResult.Unhealthy).Count() switch
+        {
+            0 => 1,
+            1 => 3,
+            _ => intervalDays,
+        };
+        return TimeSpan.FromDays(Math.Min(days, intervalDays));
     }
 
     private async Task Notify(WebsocketTopic topic, string message)

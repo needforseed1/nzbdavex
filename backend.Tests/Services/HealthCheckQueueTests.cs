@@ -1,0 +1,124 @@
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using NzbWebDAV.Config;
+using NzbWebDAV.Database;
+using NzbWebDAV.Database.Models;
+using NzbWebDAV.Services;
+using static NzbWebDAV.Database.Models.HealthCheckResult;
+
+namespace NzbWebDAV.Tests.Services;
+
+public class HealthCheckQueueTests : IAsyncLifetime
+{
+    private readonly SqliteConnection _connection = new("Data Source=:memory:");
+    private DavDatabaseContext _db = null!;
+    private static readonly DateTimeOffset Now = DateTimeOffset.UtcNow;
+
+    public async Task InitializeAsync()
+    {
+        await _connection.OpenAsync();
+        _db = new DavDatabaseContext(new DbContextOptionsBuilder<DavDatabaseContext>().UseSqlite(_connection).Options);
+        await _db.Database.EnsureCreatedAsync();
+    }
+
+    public async Task DisposeAsync()
+    {
+        await _db.DisposeAsync();
+        await _connection.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task FailureQueuesOnlySiblingsThatAreDueForEvidence()
+    {
+        var nzb = Guid.NewGuid();
+        var failed = File("failed", nzb, Now);
+        var stale = File("stale", nzb, Now.AddDays(-6));
+        var recent = File("recent", nzb, Now.AddHours(-2));
+        var queued = File("queued", nzb, Now.AddDays(-6));
+        var unlinked = File("unlinked", nzb, Now.AddDays(-6));
+        var deferred = File("deferred", nzb, Now.AddDays(-6), next: Now.AddHours(20));
+        var otherNzb = File("other", Guid.NewGuid(), Now.AddDays(-6));
+        var checkpoint = Job(queued, "Pending");
+        checkpoint.CheckedSegments = 500;
+        Job(deferred, "Cancelled");
+        await _db.SaveChangesAsync();
+
+        Assert.Equal(1, await HealthCheckQueue.QueueSiblingsAsync(_db, failed, new HashSet<Guid> { unlinked.Id }, default));
+
+        var jobs = await _db.HealthCheckJobs.AsNoTracking().ToDictionaryAsync(x => x.DavItemId);
+        Assert.Equal("Pending", jobs[stale.Id].State);
+        Assert.False(jobs[stale.Id].Manual);
+        Assert.Equal(500, jobs[queued.Id].CheckedSegments); // Existing work keeps its checkpoint.
+        Assert.Equal("Cancelled", jobs[deferred.Id].State);
+        Assert.False(jobs.ContainsKey(recent.Id));
+        Assert.False(jobs.ContainsKey(unlinked.Id));
+        Assert.False(jobs.ContainsKey(otherNzb.Id));
+        Assert.False(jobs.ContainsKey(failed.Id));
+    }
+
+    [Theory]
+    [InlineData(new HealthResult[0], 7, 1)]
+    [InlineData(new[] { HealthResult.Healthy }, 7, 1)]
+    [InlineData(new[] { HealthResult.Healthy, HealthResult.Unhealthy }, 7, 3)]
+    [InlineData(new[] { HealthResult.Unhealthy, HealthResult.Unverified, HealthResult.Unhealthy }, 7, 7)]
+    [InlineData(new[] { HealthResult.Unhealthy, HealthResult.Unhealthy, HealthResult.Healthy }, 7, 1)]
+    [InlineData(new[] { HealthResult.Unhealthy }, 2, 2)]
+    public async Task RepeatedFailuresBackOffToTheNormalInterval(HealthResult[] history, int intervalDays, int expectedDays)
+    {
+        var file = File("file", Guid.NewGuid(), Now);
+        for (var i = 0; i < history.Length; i++)
+            _db.HealthCheckResults.Add(new HealthCheckResult { Id = Guid.NewGuid(), DavItemId = file.Id, Path = file.Path,
+                CreatedAt = Now.AddDays(i - history.Length), Result = history[i] });
+        await _db.SaveChangesAsync();
+
+        Assert.Equal(TimeSpan.FromDays(expectedDays),
+            await HealthCheckService.UnhealthyRetryDelayAsync(_db, file.Id, intervalDays, default));
+    }
+
+    [Fact]
+    public async Task PlaybackMissQueuesOneCheckUnlessTheFileIsKnownDamaged()
+    {
+        var file = File("playing", Guid.NewGuid(), Now.AddDays(-3));
+        var damaged = File("damaged", Guid.NewGuid(), Now.AddDays(-1));
+        _db.HealthCheckResults.Add(new HealthCheckResult { Id = Guid.NewGuid(), DavItemId = damaged.Id,
+            Path = damaged.Path, CreatedAt = Now, Result = HealthResult.Unhealthy });
+        await _db.SaveChangesAsync();
+        var stats = new PlaybackSessionStats();
+        var reads = new ActiveReadRegistry();
+        var session = reads.GetOrCreate(file.Path, "client", file.Name, null);
+        reads.UpdateContentIds(session, file.Id, null);
+        var service = new PlaybackDamageRecheckService(stats, reads,
+            new HealthRecheckCoordinator(new ConfigManager(), null!, null!, null!));
+        stats.ArticleMissing += service.OnArticleMissing;
+
+        stats.RecordZeroFill(session, 750_000);
+        stats.RecordZeroFill(session, 750_000, isNewSegment: false);
+        stats.RecordZeroFill(session, 750_000);
+        Assert.True(service.TryReadQueued(out var queued));
+        Assert.False(service.TryReadQueued(out _)); // Repeats within the grace period are dropped.
+        Assert.Equal(file.Id, queued);
+
+        Assert.True(await service.QueueAsync(_db, file.Id, default));
+        var job = await _db.HealthCheckJobs.AsNoTracking().SingleAsync();
+        Assert.Equal(("Pending", false), (job.State, job.Manual));
+        Assert.False(await service.QueueAsync(_db, damaged.Id, default));
+    }
+
+    private DavItem File(string name, Guid nzb, DateTimeOffset lastCheck, DateTimeOffset? next = null)
+    {
+        var item = new DavItem { Id = Guid.NewGuid(), ParentId = Guid.NewGuid(), IdPrefix = name[..1], Name = $"{name}.mkv",
+            Type = DavItem.ItemType.UsenetFile, Path = $"/content/movies/{name}.mkv", NzbBlobId = nzb,
+            LastHealthCheck = lastCheck, NextHealthCheck = next ?? lastCheck.AddDays(7) };
+        _db.Items.Add(item);
+        return item;
+    }
+
+    private HealthCheckJob Job(DavItem item, string state)
+    {
+        var job = new HealthCheckJob { DavItemId = item.Id };
+        HealthCheckService.ResetJob(job, item.Path, false, false);
+        job.State = state;
+        _db.HealthCheckJobs.Add(job);
+        return job;
+    }
+}

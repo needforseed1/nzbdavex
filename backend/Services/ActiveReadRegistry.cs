@@ -132,6 +132,12 @@ public class ActiveReadRegistry
         }
     }
 
+    public Guid? GetDavItemId(Guid id)
+    {
+        if (!_entries.TryGetValue(id, out var entry)) return null;
+        lock (entry.LifetimeLock) return entry.Removed ? null : entry.DavItemId;
+    }
+
     public void MarkRequestStarted(Guid id, string? clientIp, string? clientUserAgent)
     {
         if (!_entries.TryGetValue(id, out var entry)) return;
