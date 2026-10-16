@@ -70,15 +70,25 @@ public sealed class HealthCheckLinkFilter(ConfigManager config)
         return skipped;
     }
 
+    /// <summary>
+    /// Why a scan cannot show that a file has no library link, or null when it can.
+    /// A folder that was not mounted at scan time looks exactly like unlinked media.
+    /// </summary>
+    internal static string? Distrust(LibraryLinkScanner.ScanResult scan)
+    {
+        if (!scan.IsComplete)
+            return $"the library link scan failed ({scan.ErrorMessage})";
+        if (scan.Unrecognized is { Count: > 0 } unrecognized)
+            return $"{unrecognized.Count} library links point into nzbdavex but match no file";
+        if (scan.Folders?.FirstOrDefault(folder => folder.Links == 0) is { } empty)
+            return $"library folder {empty.Folder} has no links";
+        return null;
+    }
+
     internal static (IReadOnlySet<Guid> Skipped, string? Reason) Evaluate(
         LibraryLinkScanner.ScanResult scan, IReadOnlyCollection<Guid> released)
     {
-        if (!scan.IsComplete)
-            return (None, $"the library link scan failed ({scan.ErrorMessage})");
-        if (scan.Unrecognized is { Count: > 0 } unrecognized)
-            return (None, $"{unrecognized.Count} library links point into nzbdavex but match no file");
-        if (scan.Folders?.FirstOrDefault(folder => folder.Links == 0) is { } empty)
-            return (None, $"library folder {empty.Folder} has no links");
+        if (Distrust(scan) is { } reason) return (None, reason);
         var linked = scan.UniqueDavItemIds.ToHashSet();
         var unlinked = released.Where(id => !linked.Contains(id)).ToHashSet();
         if (unlinked.Count * 2 > released.Count)

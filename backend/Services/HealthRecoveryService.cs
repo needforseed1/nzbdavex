@@ -225,6 +225,15 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
             throw new InvalidOperationException("The file or health verdict changed. Refresh health checks before trying again.");
     }
 
+    // A library folder that is briefly unmounted hides every link in it, so these
+    // failures happen before anything is deleted and automatic repairs retry them.
+    internal const string NoLibraryLinkMessage = "No library link points to this file.";
+    internal const string LibraryScanDoubtMessage = "The library link scan looks incomplete";
+    internal static readonly TimeSpan LibraryLinkRetryDelay = TimeSpan.FromHours(6);
+
+    private static string RetryNote(HealthRecovery job) =>
+        job.Automatic ? $" Automatic repairs try again in {LibraryLinkRetryDelay.TotalHours:0} hours." : "";
+
     internal async Task SearchAndGrabAsync(DavDatabaseContext db, HealthRecovery job, CancellationToken ct)
     {
         Target target;
@@ -255,7 +264,11 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
                     && (job.Scope != "Episode" || x.Id == job.DavItemId))
                 .Select(x => x.Id).ToListAsync(ct);
             var paths = scan.Links.Where(x => sourceIds.Contains(x.DavItemId)).Select(x => x.LinkPath).ToHashSet(StringComparer.Ordinal);
-            if (paths.Count == 0) throw new InvalidOperationException("No library link points to this file. Arr recovery needs a matching imported movie or episode.");
+            if (paths.Count == 0)
+                throw new InvalidOperationException(HealthCheckLinkFilter.Distrust(scan) is { } doubt
+                    // An unmounted library folder hides its links; do not call the file unlinked.
+                    ? $"{LibraryScanDoubtMessage}: {doubt}.{RetryNote(job)}"
+                    : $"{NoLibraryLinkMessage} Arr recovery needs a matching imported movie or episode.{RetryNote(job)}");
             var matches = new List<(HealthRecoveryArrClient Client, Target Target)>();
             foreach (var client in Clients())
                 matches.AddRange((await client.ResolveAsync(paths, ct)).Select(t => (client, t)));

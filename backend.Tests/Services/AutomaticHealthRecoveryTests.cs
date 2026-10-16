@@ -114,6 +114,37 @@ public class AutomaticHealthRecoveryTests
     }
 
     [Fact]
+    public async Task RepairStoppedByAMissingLibraryLinkIsRetriedLaterButNoOtherFailureIs()
+    {
+        await using var f = await Fixture.Create(enabled: true);
+        async Task<HealthRecovery> Failed(string message, TimeSpan age, string? target = null)
+        {
+            var result = await f.AddFile(HealthResult.Unhealthy);
+            var job = new HealthRecovery { DavItemId = result.DavItemId, ResultId = result.Id, SourceNzbId = f.Source,
+                Scope = "Episode", State = "Failed", RunId = Guid.NewGuid(), Automatic = true, Message = message,
+                TargetJson = target, RequestedAt = (DateTimeOffset.UtcNow - age).ToUnixTimeMilliseconds() };
+            f.Db.HealthRecoveries.Add(job);
+            return job;
+        }
+        var old = TimeSpan.FromHours(7);
+        var noLink = await Failed(HealthRecoveryService.NoLibraryLinkMessage + " No library files were removed.", old);
+        var doubted = await Failed(HealthRecoveryService.LibraryScanDoubtMessage + ": library folder /library/tv has no links.", old);
+        var recent = await Failed(HealthRecoveryService.NoLibraryLinkMessage, TimeSpan.FromHours(1));
+        var other = await Failed("Arr could not grab the selected release.", old);
+        var deleted = await Failed(HealthRecoveryService.NoLibraryLinkMessage, old, "{}");
+        await f.Db.SaveChangesAsync();
+
+        Assert.Equal(2, await f.Service.EnqueueAutomaticAsync(f.Db, default));
+
+        var states = await f.Db.HealthRecoveries.AsNoTracking().ToDictionaryAsync(x => x.DavItemId, x => x.State);
+        Assert.Equal("Queued", states[noLink.DavItemId]);
+        Assert.Equal("Queued", states[doubted.DavItemId]);
+        Assert.Equal("Failed", states[recent.DavItemId]);
+        Assert.Equal("Failed", states[other.DavItemId]);
+        Assert.Equal("Failed", states[deleted.DavItemId]);
+    }
+
+    [Fact]
     public async Task DisablingStopsNewEnrollmentAndManualChoicesIgnoreAutomaticPolicy()
     {
         await using var f = await Fixture.Create(enabled: true);

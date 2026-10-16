@@ -180,6 +180,18 @@ public class HealthRecoveryTests
         Assert.Empty(fixture.Handler.Events);
     }
 
+    [Fact]
+    public async Task EmptyLibraryFolderIsNotTakenAsProofThatTheFileIsUnlinked()
+    {
+        await using var fixture = await Fixture.Create();
+        fixture.Handler.EmptyFolder = "/library/movies";
+        var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.Service.SearchAndGrabAsync(fixture.Db, job, default));
+        Assert.StartsWith(HealthRecoveryService.LibraryScanDoubtMessage, error.Message);
+        Assert.Contains("/library/movies", error.Message);
+        Assert.Empty(fixture.Handler.Events);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -700,6 +712,9 @@ public class HealthRecoveryTests
                 if (handler.HasOriginal(7) || handler.KeepOldLink) Add(MovieTarget.LinkPath, fileId);
                 if (seasonPack && handler.HasOriginal(9)) Add("/library/Movie/second.mkv", secondId);
                 if (handler.ScanError is { } error) return Task.FromResult(new LibraryLinkScanner.ScanResult([], [], error));
+                if (handler.EmptyFolder is { } folder) // The folder holding the file's link was not mounted.
+                    return Task.FromResult(new LibraryLinkScanner.ScanResult([], [], null,
+                        Folders: [new("/library/tv", 12), new(folder, 0)]));
                 return Task.FromResult(new LibraryLinkScanner.ScanResult(links, links.Select(x => x.DavItemId).ToArray(), null));
             });
             return new(connection, db, result, service, handler, http, config);
@@ -718,6 +733,7 @@ public class HealthRecoveryTests
         public int ProfileMinimum = 50;
         public string CandidateTitle = "New.Release";
         public int? FailDeleteId;
+        public string? EmptyFolder;
         public string Category = "movies";
         public Func<Task>? BeforeDelete;
         public string? ScanError;

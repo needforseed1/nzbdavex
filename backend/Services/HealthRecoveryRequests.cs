@@ -145,7 +145,7 @@ public sealed partial class HealthRecoveryService
                         || (dismissal.SourceNzbId == file.NzbBlobId && dismissal.Scope != "Episode"))
                 orderby result.CreatedAt, result.Id
                 select new { result.Id, file.NzbBlobId }).Take(100).ToListAsync(ct);
-        var queued = new HashSet<Guid>();
+        var queued = (await RetryLibraryLinkFailuresAsync(db, ct)).ToHashSet();
         foreach (var candidate in candidates)
         {
             if (!config.IsAutomaticHealthRecoveryEnabled()) break;
@@ -161,5 +161,35 @@ public sealed partial class HealthRecoveryService
             catch (BadHttpRequestException) { /* A manual request, changed verdict, or full queue wins. */ }
         }
         return queued.Count;
+    }
+
+    // Retry automatic repairs that stopped because the library scan showed no link. They
+    // failed before deleting anything, and the usual cause is a library folder that was
+    // not mounted at the time.
+    private async Task<List<Guid>> RetryLibraryLinkFailuresAsync(DavDatabaseContext db, CancellationToken ct)
+    {
+        var before = (DateTimeOffset.UtcNow - LibraryLinkRetryDelay).ToUnixTimeMilliseconds();
+        var failed = await db.HealthRecoveries.AsNoTracking()
+            .Where(x => x.Automatic && x.State == "Failed" && x.TargetJson == null && x.RequestedAt < before
+                && (x.Message.StartsWith(NoLibraryLinkMessage) || x.Message.StartsWith(LibraryScanDoubtMessage)))
+            .OrderBy(x => x.RequestedAt).Select(x => new { x.DavItemId, x.RunId, x.Scope })
+            .Take(20).ToListAsync(ct);
+        var queued = new List<Guid>();
+        foreach (var job in failed)
+        {
+            if (!config.IsAutomaticHealthRecoveryEnabled()) break;
+            var resultId = await HealthCheckQueries.LatestResults(db.HealthCheckResults)
+                .Where(x => x.DavItemId == job.DavItemId && x.Result == HealthCheckResult.HealthResult.Unhealthy)
+                .Select(x => (Guid?)x.Id).FirstOrDefaultAsync(ct);
+            if (resultId is null) continue;
+            try
+            {
+                var jobs = await EnqueueBatchAsync(db, resultId.Value, null,
+                    job.Scope == "Episode" ? "episode" : "season-pack", job.RunId, true, ct);
+                queued.AddRange(jobs.Where(x => x.Automatic && x.State == "Queued").Select(x => x.RunId));
+            }
+            catch (BadHttpRequestException) { /* A changed verdict or overlapping repair wins. */ }
+        }
+        return queued;
     }
 }
