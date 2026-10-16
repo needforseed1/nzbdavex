@@ -1,5 +1,6 @@
 ﻿using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using NzbWebDAV.Api.SabControllers;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
 using NzbWebDAV.Utils;
@@ -41,7 +42,8 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
             request.CancellationToken).ConfigureAwait(false);
         if (!request.RepairedOnly && !request.IncludeSuccessful)
             enriched = await EnrichIssueGroups(enriched, dbClient.Ctx.Items, dbClient.Ctx.HealthCheckResults,
-                request.CancellationToken, dbClient.Ctx.HealthRecoveries, includeEvidence: !request.SummaryOnly).ConfigureAwait(false);
+                request.CancellationToken, dbClient.Ctx.HealthRecoveries, includeEvidence: !request.SummaryOnly,
+                history: dbClient.Ctx.HistoryItems).ConfigureAwait(false);
         return new GetHealthCheckHistoryResponse()
         {
             Stats = stats,
@@ -82,10 +84,17 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
     internal static async Task<List<HealthCheckHistoryItem>> EnrichIssueGroups(
         List<HealthCheckHistoryItem> page, IQueryable<DavItem> files,
         DbSet<HealthCheckResult> results, CancellationToken ct = default,
-        IQueryable<HealthRecovery>? recoveries = null, bool includeEvidence = true)
+        IQueryable<HealthRecovery>? recoveries = null, bool includeEvidence = true,
+        IQueryable<HistoryItem>? history = null)
     {
         if (page.Count == 0) return page;
         var anchors = page.Select(x => x.DavItemId).ToArray();
+        var streamedJobs = history is null ? new Dictionary<Guid, Guid>() : await (
+                from file in files
+                join job in history on file.HistoryItemId equals (Guid?)job.Id
+                where anchors.Contains(file.Id) && job.SubmissionSource == SabRequestSource.StreamingSubmissionSource
+                select new { file.Id, JobId = job.Id })
+            .ToDictionaryAsync(x => x.Id, x => x.JobId, ct);
         // Read identity independently of retained NZB downloads: the NzbNames row may be gone.
         var sourceIds = await files.Where(x => anchors.Contains(x.Id))
             .Select(x => new { x.Id, x.NzbBlobId }).ToDictionaryAsync(x => x.Id, x => x.NzbBlobId, ct);
@@ -118,8 +127,11 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
         var retiredIds = fileIds.Where(id => replacements.Any(recovery => recovery.Scope == "Episode"
             ? recovery.DavItemId == id
             : members.TryGetValue(id, out var source) && recovery.SourceNzbId == source)).ToHashSet();
-        var recheckIds = (await files.Where(x => fileIds.Contains(x.Id) && x.Type == DavItem.ItemType.UsenetFile
-            && x.HistoryItemId == null).Select(x => x.Id).ToListAsync(ct)).Where(id => !retiredIds.Contains(id)).ToHashSet();
+        var checkable = history is null
+            ? files.Where(x => x.Type == DavItem.ItemType.UsenetFile && x.HistoryItemId == null)
+            : HealthCheckQueries.CheckableFiles(files, history);
+        var recheckIds = (await checkable.Where(x => fileIds.Contains(x.Id)).Select(x => x.Id).ToListAsync(ct))
+            .Where(id => !retiredIds.Contains(id)).ToHashSet();
         // The saved group anchor owns status and retries. A new repair needs a separate,
         // current failure so a pending episode cannot hide newly damaged siblings.
         var newRecoveryResults = recoveries is null ? [] : await (
@@ -140,6 +152,7 @@ public class GetHealthCheckHistoryController(DavDatabaseClient dbClient) : BaseA
             var key = sourceIds.GetValueOrDefault(item.DavItemId) ?? item.DavItemId;
             return item with { NzbBlobId = item.NzbBlobId ?? sourceIds.GetValueOrDefault(item.DavItemId),
                 IssueGroup = group with { NewRecoveryResultId = newRecoveryIds.GetValueOrDefault(key),
+                    StreamedJobId = streamedJobs.TryGetValue(item.DavItemId, out var jobId) ? jobId : null,
                     FileIds = members.Where(x => x.Value == key).Select(x => x.Key).Append(item.DavItemId)
                         .Where(recheckIds.Contains).Distinct().ToArray() } };
         }

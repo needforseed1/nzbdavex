@@ -135,7 +135,8 @@ public sealed partial class HealthRecoveryService
         // authorize another delete/search cycle after NoMatch, failure, or an uncertain grab.
         var candidates = await (from result in HealthCheckQueries.LatestResults(db.HealthCheckResults)
                 join file in HealthCheckService.GetHealthCheckQueueItemsQuery(new DavDatabaseClient(db)) on result.DavItemId equals file.Id
-                where result.Result == HealthCheckResult.HealthResult.Unhealthy
+                // Streamed files have no Arr record; StreamedDamageRemovalService handles them.
+                where result.Result == HealthCheckResult.HealthResult.Unhealthy && file.HistoryItemId == null
                     && result.RepairStatus != HealthCheckResult.RepairAction.Replaced && file.NzbBlobId != null
                     && !blockedSeasons.Contains(file.NzbBlobId.Value)
                     && !db.HealthRecoveries.Any(job => job.DavItemId == file.Id

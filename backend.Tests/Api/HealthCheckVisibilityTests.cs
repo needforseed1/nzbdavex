@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using NzbWebDAV.Api.Controllers;
 using NzbWebDAV.Api.Controllers.GetHealthCheckHistory;
 using NzbWebDAV.Api.Controllers.GetHealthCheckQueue;
+using NzbWebDAV.Api.SabControllers;
 using NzbWebDAV.Database.Models;
 using static NzbWebDAV.Database.Models.HealthCheckResult;
 
@@ -267,6 +268,43 @@ public class HealthCheckVisibilityTests
 
         Assert.Empty(await HealthCheckQueries.IssueResults(db.Results).ToListAsync());
         Assert.Equal(2, await db.Results.CountAsync());
+    }
+
+    [Fact]
+    public async Task StreamedFilesInHistoryAreCheckedAndActionableButNotRepairableByArr()
+    {
+        // AIOStreams never removes its jobs from history, yet keeps serving their files.
+        await using var db = await TestDatabase.Create();
+        var history = db.Set<HistoryItem>();
+        var streamedJob = new HistoryItem { Id = Guid.NewGuid(), FileName = "show.nzb", JobName = "show",
+            Category = "TV", SubmissionSource = SabRequestSource.StreamingSubmissionSource };
+        var arrJob = new HistoryItem { Id = Guid.NewGuid(), FileName = "movie.nzb", JobName = "movie",
+            Category = "movies", SubmissionSource = SabRequestSource.RadarrSubmissionSource };
+        history.AddRange(streamedJob, arrJob);
+        var streamed = await db.AddFile("TV/show/episode.mkv");
+        var arrCopy = await db.AddFile("movies/movie/movie.mkv");
+        var released = await db.AddFile("tv/released/episode.mkv");
+        streamed.HistoryItemId = streamedJob.Id;
+        streamed.NzbBlobId = Guid.NewGuid();
+        arrCopy.HistoryItemId = arrJob.Id;
+        await db.SaveChangesAsync();
+        var result = await db.AddResult(streamed, HealthResult.Unhealthy);
+        await db.AddResult(arrCopy, HealthResult.Unhealthy);
+
+        var checkable = await HealthCheckQueries.CheckableFiles(db.Items, history).Select(x => x.Id).ToListAsync();
+        Assert.Contains(streamed.Id, checkable);
+        Assert.Contains(released.Id, checkable);
+        Assert.DoesNotContain(arrCopy.Id, checkable);
+        var issue = Assert.Single(await HealthCheckQueries.IssueResults(db.Results).ToListAsync());
+        Assert.Equal(result.Id, issue.Id);
+
+        var page = new List<HealthCheckHistoryItem> { new(issue.Id, issue.CreatedAt, issue.DavItemId,
+            issue.Path, issue.Result, issue.RepairStatus, issue.Message, issue.Details, null, null) };
+        var group = Assert.Single(await GetHealthCheckHistoryController.EnrichIssueGroups(
+            page, db.Items, db.Results, recoveries: db.Recoveries, history: history)).IssueGroup!;
+        Assert.Equal(streamedJob.Id, group.StreamedJobId);
+        Assert.Equal([streamed.Id], group.FileIds);
+        Assert.Null(group.NewRecoveryResultId);
     }
 
     [Fact]
@@ -592,6 +630,7 @@ public class HealthCheckVisibilityTests
         protected override void OnModelCreating(ModelBuilder builder)
         {
             builder.Entity<DavItem>().ToTable("DavItems");
+            builder.Entity<HistoryItem>().ToTable("HistoryItems");
             HealthRecovery.Configure(builder);
             builder.Entity<HealthCheckResult>().ToTable("HealthCheckResults");
             builder.Entity<HealthCheckResult>().Property(x => x.CreatedAt)

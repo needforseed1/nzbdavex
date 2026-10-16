@@ -66,6 +66,15 @@ export function RepairsSettings({ config, setNewConfig }: RepairsSettingsProps) 
                 <option value="season-pack">The entire season</option>
             </Form.Select>
         </Form.Group>}
+        <Form.Check className="mb-3" type="switch" id="health-remove-damaged-streams"
+            label="Remove damaged streamed downloads"
+            checked={config["repair.remove-damaged-streams"] === "true"}
+            onChange={e => set("repair.remove-damaged-streams", String(e.target.checked))} />
+        <Form.Text as="p" className="mt-n2">
+            Streaming apps such as AIOStreams keep their downloads in History, and no Sonarr or Radarr
+            can replace them. When a health check confirms missing articles, the whole download is removed
+            (unless it was played in the last 10 minutes) so the next play searches for it again.
+        </Form.Text>
         <Form.Group controlId="library-dir-input">
             <Form.Label>Library Directory</Form.Label>
             <Form.Control className={styles.input} value={config["media.library-dir"] ?? ""}

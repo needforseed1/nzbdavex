@@ -909,6 +909,8 @@ export type HealthCheckResult = {
         confirmedMissingArticles: number | null,
         fileIds: string[],
         newRecoveryResultId: string | null,
+        // Streaming (AIOStreams) history job; no Arr knows these files.
+        streamedJobId?: string | null,
         recordedFailedChecks: number | null,
         files: { davItemId: string, path: string, message: string | null, missingArticleIds: string[], recordedFailedChecks: number }[],
     } | null,

@@ -31,11 +31,12 @@ function NzbName({ path }: { path: string }) {
     return <span title={path}>{mountedNzbName(path)}</span>;
 }
 
-function HealthResultRow({ item, busy, recheck, recheckPending, recovery, recover, relatedRecoveries = [], retryRecovery, dismissRecovery, revision }: {
+function HealthResultRow({ item, busy, recheck, recheckPending, recovery, recover, relatedRecoveries = [], retryRecovery, dismissRecovery, removeStreamed, revision }: {
     item: HealthCheckResult; busy: boolean; revision: number; recheck: () => void; recheckPending: boolean;
     recovery?: Recovery; recover: (resultId: string) => void;
     relatedRecoveries?: Recovery[]; retryRecovery?: (resultId: string) => void;
     dismissRecovery?: (resultId: string, runId: string) => void;
+    removeStreamed?: (jobId: string) => void;
 }) {
     const [expanded, setExpanded] = useState(false);
     const detailsId = `health-details-${item.id}`;
@@ -46,8 +47,10 @@ function HealthResultRow({ item, busy, recheck, recheckPending, recovery, recove
     const retryRecoveryTarget = recovery && { resultId: item.id, canRetry: recovery.canRetry && item.result === 1 };
     const hasRecheckFiles = group === undefined || group === null || group.fileIds.length > 0;
     const replaced = recovery?.state === "Replaced" || item.repairStatus === 4;
+    const streamedJobId = group?.streamedJobId ?? null;
     const otherRecoveries = relatedRecoveries.filter(job => job.runId !== recovery?.runId);
-    const statusLabel = relatedRecoveries.length > 1
+    const statusLabel = streamedJobId ? "Streamed download"
+        : relatedRecoveries.length > 1
         ? `${relatedRecoveries.length} episode repairs · ${relatedRecoveries.filter(job => job.state === "Replaced").length} repaired · ${relatedRecoveries.filter(job => job.canRetry || job.state === "Attention").length} need attention`
         : recovery ? recoveryLabel(recovery.state)
         : relatedRecoveries.length === 1 ? recoveryLabel(relatedRecoveries[0].state)
@@ -82,11 +85,16 @@ function HealthResultRow({ item, busy, recheck, recheckPending, recovery, recove
                         disabled={busy || recheckPending || !hasRecheckFiles || item.repairStatus === 1 || item.repairStatus === 2} onClick={recheck}>
                         <HealthActionIcon action="check" />
                     </Button>
-                    <RecoveryActions newRecoveryResultId={newRecoveryResultId} recovery={retryRecoveryTarget}
+                    {streamedJobId ? <Button size="sm" variant="secondary" className={styles.actionButton}
+                        aria-label="Remove streamed download"
+                        title="No Arr knows this file. Remove the download so the next play fetches it again."
+                        disabled={busy || !removeStreamed} onClick={() => removeStreamed?.(streamedJobId)}>
+                        <HealthActionIcon action="remove" />
+                    </Button> : <RecoveryActions newRecoveryResultId={newRecoveryResultId} recovery={retryRecoveryTarget}
                         busy={busy} onRecover={recover} className={styles.actionButton}
                         retryChildren={<HealthActionIcon action="retry" />}>
                         <HealthActionIcon action="replacement" />
-                    </RecoveryActions>
+                    </RecoveryActions>}
                 </>}
             </div></td>
         </tr>
@@ -292,6 +300,21 @@ export default function Health({ loaderData }: Route.ComponentProps) {
         } catch (e) { actionFailed(e, "Could not dismiss replacement."); }
         finally { setBusy(false); }
     };
+    const removeStreamed = async (jobId: string) => {
+        if (busy || !window.confirm("Remove this streamed download? Its files are removed from nzbdavex, and the next play searches for it again. A season pack is removed as a whole.")) return;
+        setBusy(true); setError(null);
+        try {
+            const response = await fetch("/api?mode=history&name=delete&del_completed_files=1", {
+                method: "POST", headers: { "Content-Type": "application/json;charset=UTF-8" },
+                body: JSON.stringify({ nzo_ids: [jobId] }),
+            });
+            const result = await response.json();
+            if (!response.ok || result.status !== true)
+                throw new Error(result.error || "Could not remove the streamed download.");
+            setRefresh(value => value + 1);
+        } catch (e) { actionFailed(e, "Could not remove the streamed download."); }
+        finally { setBusy(false); }
+    };
     const changePage = (next: number) => { setOffset(next); setSelected(new Set()); setLoading(true); };
     const active = rechecks?.activeJob;
     const pendingRecheckIds = new Set([...submittingRechecks, ...pendingRechecks.map(run => run.davItemId)]);
@@ -345,6 +368,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
                     return <HealthResultRow key={item.id} item={item} busy={busy} recheckPending={recheckPending}
                         recovery={recovery} revision={refresh}
                         relatedRecoveries={relatedRecoveries} retryRecovery={repair} dismissRecovery={dismissRecovery}
+                        removeStreamed={removeStreamed}
                         recheck={() => command("enqueue", recheckIds)} recover={repair} />;
                 })}</tbody>
             </Table>

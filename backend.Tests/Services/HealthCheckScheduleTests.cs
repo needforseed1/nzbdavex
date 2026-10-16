@@ -46,6 +46,8 @@ public class HealthCheckScheduleTests
             CREATE TABLE HealthCheckResults (DavItemId TEXT, Result INTEGER, CreatedAt INTEGER);
             CREATE TABLE HealthCheckJobs (DavItemId TEXT, State TEXT);
             CREATE TABLE HealthRecoveries (SourceNzbId TEXT, State TEXT, DavItemId TEXT, Scope TEXT);
+            CREATE TABLE HistoryItems (Id TEXT, SubmissionSource TEXT);
+            INSERT INTO HistoryItems VALUES ('download',NULL),('stream','streaming');
             INSERT INTO DavItems (Id, Type, HistoryItemId, LastHealthCheck, NextHealthCheck) VALUES
                 ('import',2,NULL,1000000,900000000),
                 ('healthy',2,NULL,1000000,900000000),
@@ -55,6 +57,7 @@ public class HealthCheckScheduleTests
                 ('pending',2,NULL,1000000,900000000),
                 ('cancelled',2,NULL,1000000,1086400),
                 ('history',2,'download',1000000,900000000),
+                ('streamed',2,'stream',1000000,900000000),
                 ('directory',1,NULL,1000000,900000000),
                 ('retired',2,NULL,1000000,NULL),
                 ('replaced-episode',2,NULL,1000000,NULL),
@@ -69,7 +72,7 @@ public class HealthCheckScheduleTests
             INSERT INTO HealthCheckJobs VALUES ('pending','Pending'),('cancelled','Cancelled');
             """);
 
-        Assert.Equal(3, await HealthCheckSchedule.RecalculateAsync(db, 7, default));
+        Assert.Equal(4, await HealthCheckSchedule.RecalculateAsync(db, 7, default));
         Assert.Equal(1604800L, await Next("import"));
         Assert.Equal(1604800L, await Next("healthy"));
         Assert.Equal(1086400L, await Next("missing"));
@@ -81,9 +84,10 @@ public class HealthCheckScheduleTests
         Assert.Equal(900000000L, await Next("pending"));
         Assert.Equal(1086400L, await Next("cancelled"));
         Assert.Equal(900000000L, await Next("history"));
+        Assert.Equal(1604800L, await Next("streamed"));
         Assert.Equal(900000000L, await Next("directory"));
         Assert.Equal(0, await HealthCheckSchedule.RecalculateAsync(db, 7, default));
-        Assert.Equal(3, await HealthCheckSchedule.RecalculateAsync(db, 3, default));
+        Assert.Equal(4, await HealthCheckSchedule.RecalculateAsync(db, 3, default));
         Assert.Equal(1259200L, await Next("import"));
 
         async Task<object?> Next(string id)

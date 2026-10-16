@@ -1,5 +1,6 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using NzbWebDAV.Api.SabControllers;
 using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
@@ -39,6 +40,27 @@ public class AutomaticHealthRecoveryTests
         await f.Db.SaveChangesAsync();
         Assert.Equal(1, await f.Service.EnqueueAutomaticAsync(f.Db, default));
         Assert.Equal(failure.Id, (await f.Db.HealthRecoveries.SingleAsync()).ResultId);
+    }
+
+    [Fact]
+    public async Task OlderStreamedFailuresDoNotStarveArrRepairs()
+    {
+        // Streamed files are health-checked, but no Arr knows them. Enrollment reads the
+        // 100 oldest failures, so damaged streams must not fill that batch.
+        await using var f = await Fixture.Create(enabled: true);
+        var streamingJob = new HistoryItem { Id = Guid.NewGuid(), FileName = "show.nzb", JobName = "show",
+            Category = "TV", SubmissionSource = SabRequestSource.StreamingSubmissionSource };
+        f.Db.HistoryItems.Add(streamingJob);
+        for (var i = 0; i < 100; i++)
+        {
+            var streamed = await f.AddFile(HealthResult.Unhealthy);
+            (await f.Db.Items.SingleAsync(x => x.Id == streamed.DavItemId)).HistoryItemId = streamingJob.Id;
+        }
+        var arrFailure = await f.AddFile(HealthResult.Unhealthy, newer: true);
+        await f.Db.SaveChangesAsync();
+
+        Assert.Equal(1, await f.Service.EnqueueAutomaticAsync(f.Db, default));
+        Assert.Equal(arrFailure.Id, (await f.Db.HealthRecoveries.SingleAsync()).ResultId);
     }
 
     [Theory]

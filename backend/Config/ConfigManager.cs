@@ -57,6 +57,7 @@ public class ConfigManager
             ? "season-pack" : "episode";
 
     public bool IsAutomaticHealthRecoveryEnabled() => GetBoolean("repair.auto-recovery-enabled", false);
+    public bool IsStreamedDamageRemovalEnabled() => GetBoolean("repair.remove-damaged-streams", false);
 
     internal string? GetConfigValue(string configName)
     {

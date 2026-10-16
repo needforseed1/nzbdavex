@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using NzbWebDAV.Api.SabControllers;
 
 namespace NzbWebDAV.Services;
 
@@ -6,12 +7,16 @@ internal static class HealthCheckSchedule
 {
     // Run on startup and interval changes. Preserve pending/cancelled jobs and
     // failure retry dates; only successful/import checks use the chosen interval.
+    // Matches HealthCheckQueries.CheckableFiles: released files and streamed downloads.
     internal static Task<int> RecalculateAsync(DbContext db, int intervalDays, CancellationToken ct)
     {
         var seconds = checked(intervalDays * 86400);
         return db.Database.ExecuteSqlInterpolatedAsync($"""
             UPDATE DavItems SET NextHealthCheck = LastHealthCheck + {seconds}
-            WHERE Type = 2 AND HistoryItemId IS NULL AND LastHealthCheck IS NOT NULL
+            WHERE Type = 2 AND LastHealthCheck IS NOT NULL
+              AND (HistoryItemId IS NULL OR EXISTS (
+                  SELECT 1 FROM HistoryItems job WHERE job.Id = DavItems.HistoryItemId
+                    AND job.SubmissionSource = {SabRequestSource.StreamingSubmissionSource}))
               AND NextHealthCheck IS NOT LastHealthCheck + {seconds}
               AND NOT EXISTS (
                   SELECT 1 FROM HealthRecoveries recovery

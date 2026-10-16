@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
+using NzbWebDAV.Api.Controllers;
 using NzbWebDAV.Clients.Usenet;
 using NzbWebDAV.Clients.Usenet.Connections;
 using NzbWebDAV.Config;
@@ -21,7 +22,8 @@ public class HealthCheckService(
     ConfigManager config,
     UsenetStreamingClient usenetClient,
     WebsocketManager websocket,
-    HealthRecheckCoordinator coordinator) : BackgroundService
+    HealthRecheckCoordinator coordinator,
+    HealthCheckLinkFilter? linkFilter = null) : BackgroundService
 {
     private int? _scheduledIntervalDays;
     internal static readonly TimeSpan IncompleteCheckRetryInterval = TimeSpan.FromHours(1);
@@ -33,7 +35,11 @@ public class HealthCheckService(
             try
             {
                 var options = HealthCheckOptions.Read(config);
-                var jobId = await SelectJob(options, stoppingToken).ConfigureAwait(false);
+                // Scanning the library can take seconds; do it outside the selection lock.
+                var skipped = options.Enabled && linkFilter is not null
+                    ? await linkFilter.GetSkippedAsync(stoppingToken).ConfigureAwait(false)
+                    : null;
+                var jobId = await SelectJob(options, skipped, stoppingToken).ConfigureAwait(false);
                 if (jobId is { } id)
                     await Check(id, options, stoppingToken).ConfigureAwait(false);
                 else
@@ -50,7 +56,7 @@ public class HealthCheckService(
     }
 
     public static IQueryable<DavItem> GetHealthCheckQueueItemsQuery(DavDatabaseClient db) =>
-        db.Ctx.Items.Where(x => x.Type == DavItem.ItemType.UsenetFile && x.HistoryItemId == null)
+        HealthCheckQueries.CheckableFiles(db.Ctx.Items, db.Ctx.HistoryItems)
             .Where(x => !db.Ctx.HealthRecoveries.Any(r => r.State == "Replaced"
                 && (r.Scope == "Episode" ? r.DavItemId == x.Id : x.NzbBlobId != null && r.SourceNzbId == x.NzbBlobId)));
 
@@ -58,7 +64,7 @@ public class HealthCheckService(
         GetHealthCheckQueueItemsQuery(db).OrderBy(x => x.NextHealthCheck)
             .ThenByDescending(x => x.ReleaseDate).ThenBy(x => x.Id);
 
-    private async Task<Guid?> SelectJob(HealthCheckOptions options, CancellationToken ct)
+    private async Task<Guid?> SelectJob(HealthCheckOptions options, IReadOnlySet<Guid>? skipped, CancellationToken ct)
     {
         await coordinator.Mutation.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -81,10 +87,15 @@ public class HealthCheckService(
             if (job is not null) return job.DavItemId;
             if (!options.Enabled || !options.Allows(DateTimeOffset.UtcNow)) return null;
             var now = DateTimeOffset.UtcNow;
-            var item = await GetHealthCheckQueueItems(new DavDatabaseClient(db))
+            var due = GetHealthCheckQueueItems(new DavDatabaseClient(db))
                 .Where(x => x.NextHealthCheck == null || x.NextHealthCheck <= now)
-                .Where(x => !db.HealthCheckJobs.Any(j => j.DavItemId == x.Id && j.State == "Pending"))
-                .FirstOrDefaultAsync(ct).ConfigureAwait(false);
+                .Where(x => !db.HealthCheckJobs.Any(j => j.DavItemId == x.Id && j.State == "Pending"));
+            if (skipped is { Count: > 0 })
+            {
+                var skippedIds = skipped.ToArray();
+                due = due.Where(x => !skippedIds.Contains(x.Id));
+            }
+            var item = await due.FirstOrDefaultAsync(ct).ConfigureAwait(false);
             if (item is null) return null;
             job = await db.HealthCheckJobs.FindAsync([item.Id], ct).ConfigureAwait(false);
             if (job is null) { job = new HealthCheckJob { DavItemId = item.Id }; db.HealthCheckJobs.Add(job); }
@@ -156,7 +167,7 @@ public class HealthCheckService(
         try
         {
             var item = await GetHealthCheckQueueItemsQuery(client).SingleOrDefaultAsync(x => x.Id == id, work.Token).ConfigureAwait(false);
-            if (item is null || item.Type != DavItem.ItemType.UsenetFile || item.HistoryItemId != null)
+            if (item is null)
             {
                 job.State = "Cancelled";
                 job.Message = "File is no longer eligible for health checking.";
@@ -223,7 +234,7 @@ public class HealthCheckService(
                 {
                     var freshItem = await GetHealthCheckQueueItemsQuery(new DavDatabaseClient(freshDb))
                         .SingleOrDefaultAsync(x => x.Id == id, work.Token);
-                    if (freshItem is null || freshItem.HistoryItemId != null
+                    if (freshItem is null
                         || Fingerprint(providers, await GetAllSegments(freshItem,
                             new DavDatabaseClient(freshDb), work.Token)) != fingerprint)
                     {

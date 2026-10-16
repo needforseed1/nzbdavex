@@ -29,6 +29,8 @@ public sealed record HealthIssueGroup(int? ConfirmedMissingArticles, int? Record
 {
     public Guid[] FileIds { get; init; } = [];
     public Guid? NewRecoveryResultId { get; init; }
+    /// <summary>The streaming (AIOStreams) history job that owns this file; Arr cannot repair it.</summary>
+    public Guid? StreamedJobId { get; init; }
 }
 
 public sealed record HealthIssueFile(Guid DavItemId, string Path, string? Message,

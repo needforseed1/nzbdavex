@@ -1,10 +1,18 @@
 using Microsoft.EntityFrameworkCore;
+using NzbWebDAV.Api.SabControllers;
 using NzbWebDAV.Database.Models;
 
 namespace NzbWebDAV.Api.Controllers;
 
 internal static class HealthCheckQueries
 {
+    // Released files, plus files of streaming jobs (AIOStreams), which stay in history
+    // while they are served and so are never released by an Arr.
+    internal static IQueryable<DavItem> CheckableFiles(IQueryable<DavItem> items, IQueryable<HistoryItem> history) =>
+        items.Where(x => x.Type == DavItem.ItemType.UsenetFile && (x.HistoryItemId == null
+            || history.Any(job => job.Id == x.HistoryItemId
+                && job.SubmissionSource == SabRequestSource.StreamingSubmissionSource)));
+
     internal static IQueryable<HealthCheckResult> LatestResults(DbSet<HealthCheckResult> results) =>
         // Timestamps have second precision. SQLite's insertion order resolves ties so
         // a fast successful recheck supersedes the preceding failure, regardless of GUID.
@@ -43,7 +51,9 @@ internal static class HealthCheckQueries
                     LEFT JOIN "DavItems" AS file ON file."Id" = current."DavItemId"
                     LEFT JOIN "HealthRecoveries" AS recovery ON recovery."ResultId" = current."Id"
                         AND recovery."State" != 'Replaced' AND recovery."TargetJson" IS NOT NULL
-                    WHERE ((file."Type" = {(int)DavItem.ItemType.UsenetFile} AND file."HistoryItemId" IS NULL)
+                    WHERE ((file."Type" = {(int)DavItem.ItemType.UsenetFile} AND (file."HistoryItemId" IS NULL
+                            OR EXISTS (SELECT 1 FROM "HistoryItems" AS job WHERE job."Id" = file."HistoryItemId"
+                                AND job."SubmissionSource" = {SabRequestSource.StreamingSubmissionSource})))
                         OR recovery."DavItemId" IS NOT NULL)
                     AND current."Result" != 0 AND current."RepairStatus" != 4
                     AND NOT EXISTS (

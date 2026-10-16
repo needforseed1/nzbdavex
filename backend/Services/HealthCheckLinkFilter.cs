@@ -1,0 +1,88 @@
+using Microsoft.EntityFrameworkCore;
+using NzbWebDAV.Config;
+using NzbWebDAV.Database;
+using NzbWebDAV.Database.Models;
+using NzbWebDAV.Extensions;
+using NzbWebDAV.Utils;
+using Serilog;
+
+namespace NzbWebDAV.Services;
+
+/// <summary>
+/// Released files that no library link uses are Arr leftovers: nothing plays them and they
+/// cannot be repaired. Scheduled health checks skip them, but only while the latest link scan
+/// can be trusted. A wrong mount makes the whole library look unlinked, so any doubt means
+/// checking everything. Manual rechecks are never filtered.
+/// </summary>
+public sealed class HealthCheckLinkFilter(ConfigManager config)
+{
+    internal static readonly TimeSpan RefreshInterval = TimeSpan.FromHours(6);
+    private static readonly TimeSpan FailureRetryInterval = TimeSpan.FromMinutes(10);
+    private static readonly IReadOnlySet<Guid> None = new HashSet<Guid>();
+    private readonly SemaphoreSlim _refresh = new(1, 1);
+    private readonly Func<CancellationToken, Task<LibraryLinkScanner.ScanResult>>? _scan;
+    private DateTimeOffset _refreshedAt = DateTimeOffset.MinValue;
+    private IReadOnlySet<Guid> _skipped = None;
+
+    internal HealthCheckLinkFilter(ConfigManager config,
+        Func<CancellationToken, Task<LibraryLinkScanner.ScanResult>> scan) : this(config) => _scan = scan;
+
+    /// <summary>File IDs that scheduled checks skip. Files released after the scan are not included.</summary>
+    public async Task<IReadOnlySet<Guid>> GetSkippedAsync(CancellationToken ct)
+    {
+        if (DateTimeOffset.UtcNow - _refreshedAt < RefreshInterval) return _skipped;
+        await _refresh.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (DateTimeOffset.UtcNow - _refreshedAt < RefreshInterval) return _skipped;
+            try
+            {
+                _skipped = await RefreshAsync(ct).ConfigureAwait(false);
+                _refreshedAt = DateTimeOffset.UtcNow;
+            }
+            catch (Exception e) when (!e.IsCancellationException())
+            {
+                Log.Warning(e, "Scheduled health checks include files with no library link: the link check failed");
+                _skipped = None;
+                _refreshedAt = DateTimeOffset.UtcNow - RefreshInterval + FailureRetryInterval;
+            }
+            return _skipped;
+        }
+        finally { _refresh.Release(); }
+    }
+
+    private async Task<IReadOnlySet<Guid>> RefreshAsync(CancellationToken ct)
+    {
+        if (config.GetLibraryDir() is null) return None;
+        var scan = _scan is not null
+            ? await _scan(ct).ConfigureAwait(false)
+            : await LibraryLinkScanner.ScanAsync(config, cancellationToken: ct).ConfigureAwait(false);
+        await using var db = new DavDatabaseContext();
+        var released = await db.Items
+            .Where(x => x.Type == DavItem.ItemType.UsenetFile && x.HistoryItemId == null)
+            .Select(x => x.Id).ToListAsync(ct).ConfigureAwait(false);
+        var (skipped, reason) = Evaluate(scan, released);
+        if (reason is null)
+            Log.Information("Scheduled health checks skip {Unlinked} of {Released} released files with no library link",
+                skipped.Count, released.Count);
+        else
+            Log.Information("Scheduled health checks include files with no library link: {Reason}", reason);
+        return skipped;
+    }
+
+    internal static (IReadOnlySet<Guid> Skipped, string? Reason) Evaluate(
+        LibraryLinkScanner.ScanResult scan, IReadOnlyCollection<Guid> released)
+    {
+        if (!scan.IsComplete)
+            return (None, $"the library link scan failed ({scan.ErrorMessage})");
+        if (scan.Unrecognized is { Count: > 0 } unrecognized)
+            return (None, $"{unrecognized.Count} library links point into nzbdavex but match no file");
+        if (scan.Folders?.FirstOrDefault(folder => folder.Links == 0) is { } empty)
+            return (None, $"library folder {empty.Folder} has no links");
+        var linked = scan.UniqueDavItemIds.ToHashSet();
+        var unlinked = released.Where(id => !linked.Contains(id)).ToHashSet();
+        if (unlinked.Count * 2 > released.Count)
+            return (None, $"{unlinked.Count} of {released.Count} released files have no library link");
+        return (unlinked, null);
+    }
+}
