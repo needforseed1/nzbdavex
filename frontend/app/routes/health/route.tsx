@@ -341,9 +341,8 @@ export default function Health({ loaderData }: Route.ComponentProps) {
             {progressUnavailable && <Alert variant="warning">Progress updates unavailable. Showing the last update.</Alert>}
             {active ? <>
                 <div className="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-3">
-                    <div style={{ overflowWrap: "anywhere" }}><strong><NzbName path={active.path} /></strong>
-                        <div style={{ overflowWrap: "anywhere" }}>Current file: {active.path.split("/").at(-1)}</div>
-                        <div>{active.statusText}</div>
+                    <div style={{ overflowWrap: "anywhere" }}><strong>{active.path.split("/").at(-1)}</strong>
+                        {active.statusText !== "Checking" && <div>{active.statusText}</div>}
                     </div>
                     <Button size="sm" variant="outline-secondary" disabled={busy}
                         onClick={() => command("cancel", [active.davItemId], active.runId)}>Cancel check</Button>
