@@ -5,6 +5,12 @@ namespace NzbWebDAV.Services;
 /// does not stop the other lanes, and out-of-order results never skip articles
 /// when an interrupted check resumes.
 /// </summary>
+/// <remarks>
+/// A batch failing with a <paramref name="deferrable"/> error (providers did
+/// not answer) is set aside and its lane stops, easing provider pressure; the
+/// last lane keeps going. Set-aside batches are retried one at a time once the
+/// lanes finish, and only a second failure ends the check.
+/// </remarks>
 internal static class BackgroundHealthVerifier
 {
     internal static async Task CheckAsync(
@@ -15,7 +21,8 @@ internal static class BackgroundHealthVerifier
         Func<IReadOnlyList<string>, CancellationToken, Task> checkBatch,
         Func<int, CancellationToken, Task> checkpoint,
         CancellationToken ct,
-        TimeSpan? checkpointInterval = null)
+        TimeSpan? checkpointInterval = null,
+        Func<Exception, bool>? deferrable = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(start);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(start, segments.Count);
@@ -27,6 +34,19 @@ internal static class BackgroundHealthVerifier
         var frontier = start;
         var saved = start;
         var completed = new Dictionary<int, int>();
+        var deferred = new List<(int Offset, string[] Batch)>();
+
+        void Complete(int offset, int length)
+        {
+            lock (sync)
+            {
+                completed[offset] = offset + length;
+                while (completed.Remove(frontier, out var end)) frontier = end;
+            }
+        }
+
+        var lanes = Math.Min(concurrency, (segments.Count - start + batchSize - 1) / batchSize);
+        var activeLanes = lanes;
 
         async Task Lane()
         {
@@ -46,12 +66,17 @@ internal static class BackgroundHealthVerifier
                         for (var i = 0; i < count; i++) batch[i] = segments[next + i];
                         next += count;
                     }
-                    await checkBatch(batch, work.Token).ConfigureAwait(false);
-                    lock (sync)
+                    try { await checkBatch(batch, work.Token).ConfigureAwait(false); }
+                    catch (Exception e) when (deferrable?.Invoke(e) == true && !work.IsCancellationRequested)
                     {
-                        completed[offset] = offset + batch.Length;
-                        while (completed.Remove(frontier, out var end)) frontier = end;
+                        lock (sync)
+                        {
+                            deferred.Add((offset, batch));
+                            if (activeLanes > 1) { activeLanes--; return; }
+                        }
+                        continue;
                     }
+                    Complete(offset, batch.Length);
                 }
             }
             catch
@@ -61,8 +86,18 @@ internal static class BackgroundHealthVerifier
             }
         }
 
-        var lanes = Math.Min(concurrency, (segments.Count - start + batchSize - 1) / batchSize);
-        var all = Task.WhenAll(Enumerable.Range(0, lanes).Select(_ => Lane()));
+        async Task Lanes()
+        {
+            await Task.WhenAll(Enumerable.Range(0, lanes).Select(_ => Lane())).ConfigureAwait(false);
+            foreach (var (offset, batch) in deferred.OrderBy(x => x.Offset))
+            {
+                work.Token.ThrowIfCancellationRequested();
+                await checkBatch(batch, work.Token).ConfigureAwait(false);
+                Complete(offset, batch.Length);
+            }
+        }
+
+        var all = Lanes();
         try
         {
             using var timer = new PeriodicTimer(checkpointInterval ?? TimeSpan.FromSeconds(1));

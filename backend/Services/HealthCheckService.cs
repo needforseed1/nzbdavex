@@ -225,7 +225,8 @@ public class HealthCheckService(
                         await Save(db, job, ct).ConfigureAwait(false);
                         await Notify(WebsocketTopic.HealthItemProgress,
                             $"{id}|{job.CheckedSegments * 100L / job.TotalSegments}").ConfigureAwait(false);
-                    }, work.Token).ConfigureAwait(false);
+                    }, work.Token,
+                    deferrable: e => e is UsenetArticleUnverifiableException or TimeoutException).ConfigureAwait(false);
                 EnsureAllowed(job, options, providers, work);
                 // A file may have been replaced or its lazy metadata resolved
                 // while this attempt was running. Never publish the old verdict

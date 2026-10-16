@@ -110,4 +110,36 @@ public class BackgroundHealthVerifierTests
             () => check.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal(0, active);
     }
+
+    [Fact]
+    public async Task UnansweredBatchIsRetriedAfterTheOtherLanesInsteadOfEndingTheCheck()
+    {
+        var calls = new ConcurrentQueue<string>();
+        var checkpoints = new ConcurrentBag<int>();
+        var articles = Enumerable.Range(0, 20).Select(x => x.ToString()).ToArray();
+        await BackgroundHealthVerifier.CheckAsync(articles, 0, 4, 1,
+            (batch, _) =>
+            {
+                calls.Enqueue(batch[0]);
+                if (batch[0] == "3" && calls.Count(x => x == "3") == 1) throw new TimeoutException();
+                return Task.CompletedTask;
+            },
+            (position, _) => { checkpoints.Add(position); return Task.CompletedTask; },
+            default, TimeSpan.FromMilliseconds(5), e => e is TimeoutException);
+        Assert.Equal(21, calls.Count);
+        Assert.Equal("3", calls.Last());
+        Assert.Equal(20, checkpoints.Max());
+    }
+
+    [Fact]
+    public async Task UnansweredBatchThatFailsAgainEndsTheCheckAtTheSavedPrefix()
+    {
+        var checkpoints = new ConcurrentBag<int>();
+        var articles = Enumerable.Range(0, 20).Select(x => x.ToString()).ToArray();
+        await Assert.ThrowsAsync<TimeoutException>(() => BackgroundHealthVerifier.CheckAsync(articles, 0, 4, 1,
+            (batch, _) => batch[0] == "3" ? throw new TimeoutException() : Task.CompletedTask,
+            (position, _) => { checkpoints.Add(position); return Task.CompletedTask; },
+            default, TimeSpan.FromMilliseconds(5), e => e is TimeoutException));
+        Assert.True(checkpoints.IsEmpty || checkpoints.Max() <= 3);
+    }
 }
