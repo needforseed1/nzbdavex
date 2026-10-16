@@ -4,6 +4,7 @@ type CheckDetails = {
     manual: boolean;
     durationMs: number;
     scanComplete?: boolean;
+    stoppedAtDamageThreshold?: boolean;
     missingArticleId: string | null;
     missingArticleIds?: string[];
 };
@@ -23,6 +24,8 @@ function recordedMissingCount(message: string | null, details: CheckDetails | nu
 export function checkSummary(result: number, message: string | null, details: CheckDetails | null) {
     if (result === 1) {
         const count = recordedMissingCount(message, details);
+        if (details?.stoppedAtDamageThreshold && count !== null)
+            return `At least ${plural(count, "missing article")} found; check stopped there; file left in place.`;
         const finding = count === null ? "Missing articles found" : `${plural(count, "missing article")} found`;
         return `${finding}${details?.scanComplete === false ? " before the check stopped" : ""}; file left in place.`;
     }

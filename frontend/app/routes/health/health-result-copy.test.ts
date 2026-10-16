@@ -11,6 +11,11 @@ test("failed check copy is concise, grammatical, and keeps the retention outcome
     assert.equal(checkSummary(1,
         "Full file scan complete: 1 missing articles. File retained; replacement needs attention.", details),
     "1 missing article found; file left in place.");
+    assert.equal(checkSummary(1,
+        "Check stopped after confirming 50 missing articles. File retained; replacement needs attention.",
+        { ...details, scanComplete: false, stoppedAtDamageThreshold: true,
+            missingArticleIds: Array.from({ length: 50 }, (_, i) => `missing-${i}@test`) }),
+    "At least 50 missing articles found; check stopped there; file left in place.");
     assert.equal(missingArticleLabel(1), "1 missing article");
     assert.equal(missingArticleLabel(23), "23 missing articles");
 });

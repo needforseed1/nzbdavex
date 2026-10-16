@@ -15,11 +15,39 @@ internal sealed class HealthDamageScan(IEnumerable<string>? missing = null, Acti
 
     internal int CheckedCount => Volatile.Read(ref checkedCount);
 
+    internal int MissingCount => missingArticles.Count;
+
     private void ReportChecked(IEnumerable<string> ids)
     {
         foreach (var id in ids)
             if (checkedArticles.TryAdd(id, 0)) Interlocked.Increment(ref checkedCount);
         progress?.Invoke(CheckedCount);
+    }
+
+    /// <summary>
+    /// Runs the lanes until the file is checked or <paramref name="threshold"/>
+    /// missing articles are confirmed. Returns true when it stopped at the threshold.
+    /// </summary>
+    internal async Task<bool> ScanAsync(IReadOnlyList<string> segments, int start, int concurrency, int batchSize,
+        int threshold, Func<IReadOnlyList<string>, CancellationToken, Task> check,
+        Func<int, CancellationToken, Task> checkpoint, CancellationToken ct,
+        Func<Exception, bool>? deferrable = null)
+    {
+        using var enough = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        try
+        {
+            await BackgroundHealthVerifier.CheckAsync(segments, start, concurrency, batchSize,
+                async (batch, token) =>
+                {
+                    await CheckBatchAsync(batch, check, token).ConfigureAwait(false);
+                    if (MissingCount >= threshold) await enough.CancelAsync().ConfigureAwait(false);
+                }, checkpoint, enough.Token, deferrable: deferrable).ConfigureAwait(false);
+            return false;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && MissingCount >= threshold)
+        {
+            return true;
+        }
     }
 
     internal string[] MissingArticles => missingArticles.Keys.Order(StringComparer.Ordinal).ToArray();

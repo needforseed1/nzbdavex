@@ -59,6 +59,8 @@ public sealed record HealthCheckDetails
     public string? MissingArticleId { get; init; }
     public string[] MissingArticleIds { get; init; } = [];
     public bool ScanComplete { get; init; }
+    // The scan stopped once enough missing articles were confirmed; the count is a lower bound.
+    public bool StoppedAtDamageThreshold { get; init; }
     public string? ErrorType { get; init; }
     public IReadOnlyList<BackgroundHealthProviderDiagnostics> Providers { get; init; } = [];
 }

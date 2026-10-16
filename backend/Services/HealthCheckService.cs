@@ -27,6 +27,9 @@ public class HealthCheckService(
 {
     private int? _scheduledIntervalDays;
     internal static readonly TimeSpan IncompleteCheckRetryInterval = TimeSpan.FromHours(1);
+    // Beyond this many confirmed missing articles the file is plainly damaged.
+    // Confirming each further miss means asking every provider, so stop there.
+    internal const int DamageThreshold = 50;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -148,6 +151,7 @@ public class HealthCheckService(
         var resumedFrom = 0;
         var metadataReady = false;
         var scanComplete = false;
+        var stoppedAtThreshold = false;
         var damage = new HealthDamageScan(JsonSerializer.Deserialize<string[]>(job.MissingArticleIdsJson));
         HealthCheckDetails Details(Exception? error = null) => new()
         {
@@ -160,6 +164,7 @@ public class HealthCheckService(
             MissingArticleId = (error as UsenetArticleNotFoundException)?.SegmentId ?? damage.MissingArticles.FirstOrDefault(),
             MissingArticleIds = damage.MissingArticles,
             ScanComplete = scanComplete,
+            StoppedAtDamageThreshold = stoppedAtThreshold,
             ErrorType = error?.GetType().Name,
             Providers = capture.Snapshot(),
         };
@@ -196,9 +201,9 @@ public class HealthCheckService(
                 await Save(db, job, work.Token).ConfigureAwait(false);
                 var depth = Math.Min(32, config.GetHealthPipeliningDepth());
                 var pipelined = config.IsHealthPipeliningEnabled();
-                await BackgroundHealthVerifier.CheckAsync(
-                    segments, job.CheckedSegments, options.Connections, pipelined ? depth : 8,
-                    (batch, ct) => damage.CheckBatchAsync(batch, async (remaining, token) =>
+                stoppedAtThreshold = await damage.ScanAsync(
+                    segments, job.CheckedSegments, options.Connections, pipelined ? depth : 8, DamageThreshold,
+                    async (remaining, token) =>
                     {
                         EnsureAllowed(job, options, providers, work);
                         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -217,7 +222,7 @@ public class HealthCheckService(
                         }
                         catch (OperationCanceledException) when (!token.IsCancellationRequested)
                         { throw new TimeoutException("Article availability check timed out."); }
-                    }, ct),
+                    },
                     async (checkedThrough, ct) =>
                     {
                         EnsureAllowed(job, options, providers, work);
@@ -244,12 +249,14 @@ public class HealthCheckService(
                         work.Token.ThrowIfCancellationRequested();
                     }
                 }
-                scanComplete = true;
+                scanComplete = !stoppedAtThreshold;
                 var missing = damage.MissingArticles;
                 await Complete(db, job, item, missing.Length == 0
                         ? HealthCheckResult.HealthResult.Healthy : HealthCheckResult.HealthResult.Unhealthy,
                     missing.Length == 0 ? "All referenced articles were available. File retained."
-                        : $"Full file scan complete: {missing.Length} missing articles. File retained; replacement needs attention.",
+                        : stoppedAtThreshold
+                            ? $"Check stopped after confirming {missing.Length} missing articles. File retained; replacement needs attention."
+                            : $"Full file scan complete: {missing.Length} missing articles. File retained; replacement needs attention.",
                     Details(), work.Token).ConfigureAwait(false);
             }
             catch (UsenetArticleNotFoundException e)

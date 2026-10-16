@@ -926,6 +926,7 @@ export type HealthCheckDetails = {
     missingArticleId: string | null,
     missingArticleIds?: string[],
     scanComplete?: boolean,
+    stoppedAtDamageThreshold?: boolean,
     errorType: string | null,
     providers: HealthCheckProviderDetails[],
 }

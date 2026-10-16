@@ -8,6 +8,32 @@ namespace NzbWebDAV.Tests.Services;
 public class HealthDamageScanTests
 {
     [Theory]
+    [InlineData(10, false)] // Light damage is counted exactly.
+    [InlineData(300, true)] // Heavy damage stops once the threshold is confirmed.
+    public async Task ScanStopsOnceEnoughMissingArticlesAreConfirmed(int missingCount, bool stops)
+    {
+        var ids = Enumerable.Range(0, 3000).Select(x => $"article-{x}").ToArray();
+        var missing = ids.Where((_, i) => i % 10 == 0).Take(missingCount).ToHashSet();
+        var asked = 0;
+        var scan = new HealthDamageScan();
+
+        var stopped = await scan.ScanAsync(ids, 0, 4, 16, 50, (part, _) =>
+        {
+            Interlocked.Add(ref asked, part.Count);
+            var miss = part.FirstOrDefault(missing.Contains);
+            return miss is null ? Task.CompletedTask : throw new UsenetArticleNotFoundException(miss);
+        }, (_, _) => Task.CompletedTask, default);
+
+        Assert.Equal(stops, stopped);
+        if (stops)
+        {
+            Assert.InRange(scan.MissingCount, 50, 50 + 4 * 16); // At most one batch per lane past the threshold.
+            Assert.True(asked < ids.Length / 2);
+        }
+        else Assert.Equal(missing.Order(), scan.MissingArticles);
+    }
+
+    [Theory]
     [InlineData(1)]
     [InlineData(4)]
     public async Task MissingArticlesDoNotStopScanningAndProgressReachesTheEnd(int concurrency)
