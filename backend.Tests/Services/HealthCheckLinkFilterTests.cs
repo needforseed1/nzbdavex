@@ -59,4 +59,15 @@ public class HealthCheckLinkFilterTests
         Assert.Empty(skipped);
         Assert.Contains("6 of 10", reason);
     }
+
+    [Fact]
+    public void TrustBasisPreventsUnimportedExtrasFromDisablingFilterWhileStillSkippingThem()
+    {
+        var extras = Enumerable.Range(0, 20).Select(_ => Guid.NewGuid()).ToArray();
+        var allReleased = Released.Concat(extras).ToArray();
+        var (skipped, reason) = HealthCheckLinkFilter.Evaluate(Scan(linked: 8), allReleased, trustBasis: Released);
+
+        Assert.Null(reason);
+        Assert.Equal(Released.Skip(8).Concat(extras).ToHashSet(), skipped);
+    }
 }

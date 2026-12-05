@@ -22,7 +22,8 @@ internal static class BackgroundHealthVerifier
         Func<int, CancellationToken, Task> checkpoint,
         CancellationToken ct,
         TimeSpan? checkpointInterval = null,
-        Func<Exception, bool>? deferrable = null)
+        Func<Exception, bool>? deferrable = null,
+        int maxConsecutiveLastLaneDeferrals = 3)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(start);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(start, segments.Count);
@@ -35,11 +36,13 @@ internal static class BackgroundHealthVerifier
         var saved = start;
         var completed = new Dictionary<int, int>();
         var deferred = new List<(int Offset, string[] Batch)>();
+        var consecutiveLastLaneDeferrals = 0;
 
         void Complete(int offset, int length)
         {
             lock (sync)
             {
+                consecutiveLastLaneDeferrals = 0;
                 completed[offset] = offset + length;
                 while (completed.Remove(frontier, out var end)) frontier = end;
             }
@@ -69,11 +72,22 @@ internal static class BackgroundHealthVerifier
                     try { await checkBatch(batch, work.Token).ConfigureAwait(false); }
                     catch (Exception e) when (deferrable?.Invoke(e) == true && !work.IsCancellationRequested)
                     {
+                        var shouldFail = false;
                         lock (sync)
                         {
-                            deferred.Add((offset, batch));
-                            if (activeLanes > 1) { activeLanes--; return; }
+                            if (activeLanes > 1)
+                            {
+                                deferred.Add((offset, batch));
+                                activeLanes--;
+                                return;
+                            }
+                            consecutiveLastLaneDeferrals++;
+                            if (consecutiveLastLaneDeferrals <= maxConsecutiveLastLaneDeferrals)
+                                deferred.Add((offset, batch));
+                            else
+                                shouldFail = true;
                         }
+                        if (shouldFail) throw;
                         continue;
                     }
                     Complete(offset, batch.Length);

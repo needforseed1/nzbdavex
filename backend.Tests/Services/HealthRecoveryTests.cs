@@ -666,6 +666,64 @@ public class HealthRecoveryTests
         Assert.Equal("Monitoring", job.State);
     }
 
+    [Fact]
+    public async Task SeasonPackIgnoresImportedSubtitleExtraFilesDuringResolutionAndConfirmation()
+    {
+        await using var fixture = await Fixture.Create(sonarr: true, seasonPack: true, recoveryScope: "season-pack");
+        var sourceId = (await fixture.Db.Items.FirstAsync()).NzbBlobId!.Value;
+        var subtitle = new DavItem
+        {
+            Id = Guid.NewGuid(), ParentId = Guid.NewGuid(), Name = "file.en.srt", IdPrefix = "s",
+            Type = DavItem.ItemType.UsenetFile, Path = "/content/tv/House.S01/file.en.srt", NzbBlobId = sourceId,
+        };
+        fixture.Db.Items.Add(subtitle);
+        await fixture.Db.SaveChangesAsync();
+        fixture.Handler.ExtraLinks.Add(("/library/Movie/file.en.srt", subtitle.Id));
+
+        var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
+        await fixture.Service.SearchAndGrabAsync(fixture.Db, job, default);
+        Assert.Equal("Monitoring", job.State);
+
+        fixture.Handler.Grabbed = fixture.Handler.Imported = true;
+        job.VerifiedDownloadId = fixture.Handler.DownloadId;
+        await fixture.Db.SaveChangesAsync();
+        await fixture.Service.MonitorAsync(fixture.Db, job, default);
+        Assert.Equal("Replaced", job.State);
+        // Subtitle is still retired from future health checks along with the replaced season pack.
+        Assert.Empty(await HealthCheckService.GetHealthCheckQueueItemsQuery(new DavDatabaseClient(fixture.Db)).ToListAsync());
+    }
+
+    [Fact]
+    public async Task NoOpMonitorPollDoesNotIncrementRevisionAndAttentionPollingBacksOff()
+    {
+        await using var fixture = await Fixture.Create();
+        var job = await fixture.Service.EnqueueAsync(fixture.Db, fixture.Result.Id, null, default);
+        await fixture.Service.SearchAndGrabAsync(fixture.Db, job, default);
+        fixture.Handler.Grabbed = true;
+        await fixture.Service.MonitorAsync(fixture.Db, job, default);
+        var revAfterGrab = job.Revision;
+        await fixture.Service.MonitorAsync(fixture.Db, job, default);
+        Assert.Equal(revAfterGrab, job.Revision);
+
+        // Unverified import puts the job into Attention; polling backs off and resets on revision change.
+        fixture.Handler.Imported = true;
+        await fixture.Service.MonitorAsync(fixture.Db, job, default);
+        Assert.Equal("Attention", job.State);
+        var revInAttention = job.Revision;
+        await fixture.Service.MonitorAsync(fixture.Db, job, default);
+        Assert.Equal(revInAttention, job.Revision);
+
+        var t0 = DateTimeOffset.UtcNow;
+        fixture.Service.RecordMonitorOutcome(job, t0);
+        Assert.True(fixture.Service.ShouldSkipAttentionPoll(job.DavItemId, job.RunId, job.Revision, t0.AddSeconds(30)));
+        Assert.False(fixture.Service.ShouldSkipAttentionPoll(job.DavItemId, job.RunId, job.Revision, t0.AddMinutes(1)));
+        fixture.Service.RecordMonitorOutcome(job, t0.AddMinutes(1));
+        Assert.True(fixture.Service.ShouldSkipAttentionPoll(job.DavItemId, job.RunId, job.Revision, t0.AddMinutes(2)));
+        Assert.False(fixture.Service.ShouldSkipAttentionPoll(job.DavItemId, job.RunId, job.Revision, t0.AddMinutes(3)));
+        // Revision change (e.g. manual intervention) clears backoff immediately.
+        Assert.False(fixture.Service.ShouldSkipAttentionPoll(job.DavItemId, job.RunId, job.Revision + 1, t0.AddMinutes(1).AddSeconds(5)));
+    }
+
     private sealed class Fixture(SqliteConnection connection, DavDatabaseContext db, HealthCheckResult result,
         HealthRecoveryService service, FakeArr handler, HttpClient http, ConfigManager config) : IAsyncDisposable
     {
@@ -711,6 +769,7 @@ public class HealthRecoveryTests
                     { SymlinkPath = path, TargetPath = "/mount/.ids/" + id }));
                 if (handler.HasOriginal(7) || handler.KeepOldLink) Add(MovieTarget.LinkPath, fileId);
                 if (seasonPack && handler.HasOriginal(9)) Add("/library/Movie/second.mkv", secondId);
+                foreach (var (path, id) in handler.ExtraLinks) Add(path, id);
                 if (handler.ScanError is { } error) return Task.FromResult(new LibraryLinkScanner.ScanResult([], [], error));
                 if (handler.EmptyFolder is { } folder) // The folder holding the file's link was not mounted.
                     return Task.FromResult(new LibraryLinkScanner.ScanResult([], [], null,
@@ -727,6 +786,7 @@ public class HealthRecoveryTests
         public List<string> Posts { get; } = [];
         public List<string> Events { get; } = [];
         public List<int> DeletedIds { get; } = [];
+        public List<(string Path, Guid Id)> ExtraLinks { get; } = [];
         public string DownloadId { get; } = Guid.NewGuid().ToString();
         public bool Grabbed, Imported, Uncertain, NoCandidates, WrongTarget, Sonarr, Pack, PartialImport, OnlyEpisode, KeepOldLink;
         public int OtherEpisodeScore = 100;

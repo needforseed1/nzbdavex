@@ -33,18 +33,20 @@ internal sealed class HealthDamageScan(IEnumerable<string>? missing = null, Acti
         Func<int, CancellationToken, Task> checkpoint, CancellationToken ct,
         Func<Exception, bool>? deferrable = null)
     {
+        if (threshold > 0 && MissingCount >= threshold) return true;
         using var enough = CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
             await BackgroundHealthVerifier.CheckAsync(segments, start, concurrency, batchSize,
                 async (batch, token) =>
                 {
-                    await CheckBatchAsync(batch, check, token).ConfigureAwait(false);
-                    if (MissingCount >= threshold) await enough.CancelAsync().ConfigureAwait(false);
+                    await CheckBatchAsync(batch, check, token, threshold).ConfigureAwait(false);
+                    // Cancel synchronously so linked lane tokens trip before sibling lanes claim more batches.
+                    if (threshold > 0 && MissingCount >= threshold) enough.Cancel();
                 }, checkpoint, enough.Token, deferrable: deferrable).ConfigureAwait(false);
-            return false;
+            return threshold > 0 && MissingCount >= threshold;
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested && MissingCount >= threshold)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && threshold > 0 && MissingCount >= threshold)
         {
             return true;
         }
@@ -52,11 +54,15 @@ internal sealed class HealthDamageScan(IEnumerable<string>? missing = null, Acti
 
     internal string[] MissingArticles => missingArticles.Keys.Order(StringComparer.Ordinal).ToArray();
 
-    internal async Task CheckBatchAsync(IReadOnlyList<string> batch,
-        Func<IReadOnlyList<string>, CancellationToken, Task> check, CancellationToken ct)
+    internal Task CheckBatchAsync(IReadOnlyList<string> batch,
+        Func<IReadOnlyList<string>, CancellationToken, Task> check, CancellationToken ct) =>
+        CheckBatchAsync(batch, check, ct, threshold: null);
+
+    private async Task CheckBatchAsync(IReadOnlyList<string> batch,
+        Func<IReadOnlyList<string>, CancellationToken, Task> check, CancellationToken ct, int? threshold)
     {
         ct.ThrowIfCancellationRequested();
-        if (batch.Count == 0) return;
+        if (batch.Count == 0 || (threshold is > 0 && MissingCount >= threshold.Value)) return;
         try
         {
             await check(batch, ct).ConfigureAwait(false);
@@ -73,14 +79,16 @@ internal sealed class HealthDamageScan(IEnumerable<string>? missing = null, Acti
                 throw new InvalidDataException("Article availability returned missing evidence for an unexpected article.", error);
             missingArticles.TryAdd(error.SegmentId, 0);
             ReportChecked([error.SegmentId]);
+            if (threshold is > 0 && MissingCount >= threshold.Value) return;
             var remaining = batch.Where(x => x != error.SegmentId).ToArray();
             if (remaining.Length == 0) return;
             // A failed bulk call may leave other articles unchecked. Check both halves
             // rather than assuming the prefix succeeded or retrying a shrinking batch
             // quadratically. Sequential recursion keeps the existing lane budget.
             var split = Math.Max(1, remaining.Length / 2);
-            await CheckBatchAsync(remaining[..split], check, ct).ConfigureAwait(false);
-            await CheckBatchAsync(remaining[split..], check, ct).ConfigureAwait(false);
+            await CheckBatchAsync(remaining[..split], check, ct, threshold).ConfigureAwait(false);
+            if (threshold is > 0 && MissingCount >= threshold.Value) return;
+            await CheckBatchAsync(remaining[split..], check, ct, threshold).ConfigureAwait(false);
         }
     }
 }

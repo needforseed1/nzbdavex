@@ -112,6 +112,17 @@ public class HealthRecoveryRetryMonitoringTests
         Assert.Equal("Attention", fixture.Job.State);
     }
 
+    [Fact]
+    public async Task IgnoredReplacementDownloadMovesImmediatelyToAttention()
+    {
+        await using var fixture = await Fixture.Create();
+        fixture.Arr.Add(11, "grabbed", fixture.First);
+        fixture.Arr.Add(12, "downloadIgnored", fixture.First);
+        await fixture.Poll();
+        Assert.Equal("Attention", fixture.Job.State);
+        Assert.Contains("removed or ignored", fixture.Job.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
     private sealed class Fixture(SqliteConnection connection, DavDatabaseContext db, HttpClient http,
         HealthRecoveryService service, FakeArr arr, HealthRecovery job) : IAsyncDisposable
     {

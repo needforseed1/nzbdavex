@@ -142,4 +142,21 @@ public class BackgroundHealthVerifierTests
             default, TimeSpan.FromMilliseconds(5), e => e is TimeoutException));
         Assert.True(checkpoints.IsEmpty || checkpoints.Max() <= 3);
     }
+
+    [Fact]
+    public async Task ConsecutiveDeferrableFailuresOnLastLaneFailFastInsteadOfDrainingWholeFile()
+    {
+        var calls = 0;
+        var articles = Enumerable.Range(0, 100).Select(x => x.ToString()).ToArray();
+        await Assert.ThrowsAsync<TimeoutException>(() => BackgroundHealthVerifier.CheckAsync(articles, 0, 2, 1,
+            (_, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                return Task.FromException(new TimeoutException("provider unreachable"));
+            },
+            (_, _) => Task.CompletedTask,
+            default, TimeSpan.FromMilliseconds(5), e => e is TimeoutException));
+        // 1 extra lane sheds + 3 allowed last-lane deferrals + 1 triggering failure = 5 attempts.
+        Assert.InRange(calls, 4, 6);
+    }
 }

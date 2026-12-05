@@ -48,6 +48,38 @@ public class StreamedDamageRemovalTests
             (await db.HealthCheckResults.SingleAsync(x => x.Id == playing.Result.Id)).RepairStatus);
     }
 
+    [Fact]
+    public async Task RespectsTenMinuteGracePeriodAfterActiveReadSessionExpires()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new DavDatabaseContext(new DbContextOptionsBuilder<DavDatabaseContext>()
+            .UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var paused = AddJob(db, SabRequestSource.StreamingSubmissionSource, HealthResult.Unhealthy);
+        await db.SaveChangesAsync();
+
+        var now = DateTimeOffset.UtcNow;
+        var reads = new ActiveReadRegistry(() => now);
+        var read = reads.GetOrCreate(paused.File.Path, "client", paused.File.Name, null);
+        reads.UpdateContentIds(read, paused.File.Id, paused.Job.Id);
+        reads.Touch(read, 1024);
+
+        // Advance past the 15-second ActiveReadRegistry window and prune the session.
+        now = now.AddMinutes(2);
+        Assert.Single(reads.PruneExpired());
+        Assert.Empty(reads.Snapshot());
+
+        var service = new StreamedDamageRemovalService(new ConfigManager(), reads, new WebsocketManager());
+        Assert.Equal(0, await service.RemoveDamagedAsync(new DavDatabaseClient(db), default));
+        Assert.Single(await db.HistoryItems.ToListAsync());
+
+        // Once past the 10-minute grace window, removal proceeds.
+        now = now.AddMinutes(9);
+        Assert.Equal(1, await service.RemoveDamagedAsync(new DavDatabaseClient(db), default));
+        Assert.Empty(await db.HistoryItems.ToListAsync());
+    }
+
     private static (HistoryItem Job, DavItem File, HealthCheckResult Result) AddJob(
         DavDatabaseContext db, string source, HealthResult health)
     {

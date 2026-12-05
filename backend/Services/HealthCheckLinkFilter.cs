@@ -58,13 +58,17 @@ public sealed class HealthCheckLinkFilter(ConfigManager config)
             ? await _scan(ct).ConfigureAwait(false)
             : await LibraryLinkScanner.ScanAsync(config, cancellationToken: ct).ConfigureAwait(false);
         await using var db = new DavDatabaseContext();
-        var released = await db.Items
-            .Where(x => x.Type == DavItem.ItemType.UsenetFile && x.HistoryItemId == null)
-            .Select(x => x.Id).ToListAsync(ct).ConfigureAwait(false);
-        var (skipped, reason) = Evaluate(scan, released);
+        // Exclude files already retired by confirmed replacements so their expected
+        // lack of library links does not trip the 50% unlinked distrust guard.
+        var released = await HealthCheckService.GetHealthCheckQueueItemsQuery(new DavDatabaseClient(db))
+            .Where(x => x.HistoryItemId == null)
+            .Select(x => new { x.Id, x.Path }).ToListAsync(ct).ConfigureAwait(false);
+        var releasedIds = released.Select(x => x.Id).ToList();
+        var videoIds = released.Where(x => FilenameUtil.IsVideoFile(x.Path)).Select(x => x.Id).ToList();
+        var (skipped, reason) = Evaluate(scan, releasedIds, videoIds.Count > 0 ? videoIds : null);
         if (reason is null)
             Log.Information("Scheduled health checks skip {Unlinked} of {Released} released files with no library link",
-                skipped.Count, released.Count);
+                skipped.Count, releasedIds.Count);
         else
             Log.Information("Scheduled health checks include files with no library link: {Reason}", reason);
         return skipped;
@@ -86,13 +90,16 @@ public sealed class HealthCheckLinkFilter(ConfigManager config)
     }
 
     internal static (IReadOnlySet<Guid> Skipped, string? Reason) Evaluate(
-        LibraryLinkScanner.ScanResult scan, IReadOnlyCollection<Guid> released)
+        LibraryLinkScanner.ScanResult scan, IReadOnlyCollection<Guid> released,
+        IReadOnlyCollection<Guid>? trustBasis = null)
     {
         if (Distrust(scan) is { } reason) return (None, reason);
         var linked = scan.UniqueDavItemIds.ToHashSet();
+        var basis = trustBasis ?? released;
+        var basisUnlinked = basis.Count(id => !linked.Contains(id));
+        if (basisUnlinked * 2 > basis.Count)
+            return (None, $"{basisUnlinked} of {basis.Count} released files have no library link");
         var unlinked = released.Where(id => !linked.Contains(id)).ToHashSet();
-        if (unlinked.Count * 2 > released.Count)
-            return (None, $"{unlinked.Count} of {released.Count} released files have no library link");
         return (unlinked, null);
     }
 }

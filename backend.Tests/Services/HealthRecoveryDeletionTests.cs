@@ -186,6 +186,61 @@ public class HealthRecoveryDeletionTests
         Assert.Empty(handler.Deleted);
     }
 
+    [Fact]
+    public async Task FullSeasonRefusesDeletionWhenSeasonHasUnairedEpisodes()
+    {
+        var handler = new SonarrHandler
+        {
+            ExtraEpisodes =
+            [
+                new { id = 114, episodeFileId = 0, seasonNumber = 22, episodeNumber = 14, monitored = true, airDateUtc = DateTimeOffset.UtcNow.AddDays(7).ToString("O") },
+            ],
+        };
+        using var http = new HttpClient(handler);
+        var client = new HealthRecoveryArrClient("http://sonarr", "test", "Sonarr", http);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.ScopeTargetAsync("Show.S22.Pack", [File(7, 12, 112)], default));
+        Assert.Contains("unaired", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(handler.Deleted);
+    }
+
+    [Fact]
+    public async Task FullSeasonExcludesUnmonitoredMissingEpisodesAndAcceptsFullSeasonPack()
+    {
+        var handler = new SonarrHandler
+        {
+            ExtraEpisodes =
+            [
+                new { id = 114, episodeFileId = 0, seasonNumber = 22, episodeNumber = 14, monitored = false, airDateUtc = DateTimeOffset.UtcNow.AddDays(-30).ToString("O") },
+            ],
+        };
+        using var http = new HttpClient(handler);
+        var client = new HealthRecoveryArrClient("http://sonarr", "test", "Sonarr", http);
+        var target = await client.ScopeTargetAsync("Show.S22.Pack", [File(7, 12, 112)], default);
+        target = target with { DeleteBeforeSearch = true };
+        Assert.True(target.SeasonPack);
+        Assert.Equal([112, 113], target.EpisodeIds);
+
+        await client.DeleteFilesAsync(target, default);
+        Assert.Equal([7, 8], handler.Deleted);
+        Assert.True(await client.IsMissingAsync(target, default));
+
+        var packRelease = Json("""
+            {"title":"Show.S22.1080p","guid":"pack-1","indexerId":1,"protocol":"usenet","downloadAllowed":true,
+             "approved":true,"rejected":false,"rejections":[],"episodeRequested":true,"mappedSeriesId":9,
+             "mappedSeasonNumber":22,"fullSeason":true,
+             "mappedEpisodeInfo":[{"id":112},{"id":113},{"id":114}],
+             "customFormatScore":100,"quality":{"quality":{"id":2}}}
+            """);
+        Assert.NotNull(HealthRecoverySelection.Select([packRelease], "Sonarr", target, []));
+
+        handler.Files[70] = "/tv/Show/12.mkv";
+        handler.EpisodeFiles[112] = 70;
+        handler.Files[80] = "/tv/Show/13.mkv";
+        handler.EpisodeFiles[113] = 80;
+        Assert.True(await client.HasReplacementFilesAsync(target, default));
+    }
+
     private sealed class MovieHandler : HttpMessageHandler
     {
         public int FileId = 7;
@@ -214,6 +269,7 @@ public class HealthRecoveryDeletionTests
     {
         public Dictionary<int, string> Files { get; } = new() { [7] = "/tv/Show/12.mkv", [8] = "/tv/Show/13.mkv" };
         public Dictionary<int, int> EpisodeFiles { get; } = new() { [112] = 7, [113] = 8 };
+        public List<object> ExtraEpisodes { get; set; } = [];
         public List<int> Deleted { get; } = [];
         public bool SeriesExists = true;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -232,7 +288,9 @@ public class HealthRecoveryDeletionTests
             {
                 "/api/v3/series/9" => new { id = SeriesExists ? 9 : 0, qualityProfileId = 2 },
                 "/api/v3/qualityprofile/2" => Json("""{"id":2,"minFormatScore":200,"items":[{"quality":{"id":1},"allowed":true}]}"""),
-                "/api/v3/episode?seriesId=9" => EpisodeFiles.Select(p => new { id = p.Key, episodeFileId = p.Value, seasonNumber = 22, episodeNumber = p.Key - 100 }),
+                "/api/v3/episode?seriesId=9" => EpisodeFiles
+                    .Select(p => (object)new { id = p.Key, episodeFileId = p.Value, seasonNumber = 22, episodeNumber = p.Key - 100 })
+                    .Concat(ExtraEpisodes),
                 "/api/v3/episodefile?seriesId=9" => Files.Select(p => new { id = p.Key, path = p.Value }),
                 _ => throw new InvalidOperationException("Unexpected request: " + path),
             };

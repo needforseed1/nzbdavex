@@ -11,6 +11,7 @@ namespace NzbWebDAV.Services;
 public class ActiveReadRegistry
 {
     private static readonly TimeSpan ActivityWindow = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan RecentReadRetention = TimeSpan.FromMinutes(30);
     private readonly Func<DateTimeOffset> _utcNow;
 
     // Two indexes. _keyToId dedupes successive range requests from the same
@@ -22,6 +23,9 @@ public class ActiveReadRegistry
     // constraint on the metrics flush.
     private readonly ConcurrentDictionary<string, Guid> _keyToId = new();
     private readonly ConcurrentDictionary<Guid, Entry> _entries = new();
+    // Retains recent content-read timestamps beyond the 15-second active window
+    // so paused-playback grace checks outlive session pruning.
+    private readonly ConcurrentDictionary<Guid, DateTimeOffset> _recentReadAt = new();
 
     // Process-lifetime monotonic counter of every byte served downstream. The
     // broadcaster samples this on a fixed tick to compute a rolling rate, so
@@ -53,6 +57,7 @@ public class ActiveReadRegistry
                     if (existing.Removed) continue;
                     existing.LastActivityAt = now;
                     if (fileSize is { } size) existing.FileSize = size;
+                    RecordRecentRead(existing.DavItemId, existing.HistoryItemId, now);
                     return existingId;
                 }
             }
@@ -86,7 +91,9 @@ public class ActiveReadRegistry
             lock (entry.LifetimeLock)
             {
                 if (entry.Removed) return;
-                entry.LastActivityAt = _utcNow();
+                var now = _utcNow();
+                entry.LastActivityAt = now;
+                RecordRecentRead(entry.DavItemId, entry.HistoryItemId, now);
                 if (bytesRead > 0)
                 {
                     Interlocked.Add(ref entry.BytesRead, bytesRead);
@@ -129,6 +136,7 @@ public class ActiveReadRegistry
             if (entry.Removed) return;
             if (davItemId.HasValue) entry.DavItemId = davItemId;
             if (historyItemId.HasValue) entry.HistoryItemId = historyItemId;
+            RecordRecentRead(entry.DavItemId, entry.HistoryItemId, entry.LastActivityAt);
         }
     }
 
@@ -144,7 +152,9 @@ public class ActiveReadRegistry
         lock (entry.LifetimeLock)
         {
             if (entry.Removed) return;
-            entry.LastActivityAt = _utcNow();
+            var now = _utcNow();
+            entry.LastActivityAt = now;
+            RecordRecentRead(entry.DavItemId, entry.HistoryItemId, now);
             entry.ClientIp = clientIp;
             entry.ClientUserAgent = clientUserAgent;
             Interlocked.Increment(ref entry.OpenRequests);
@@ -160,10 +170,36 @@ public class ActiveReadRegistry
         lock (entry.LifetimeLock)
         {
             if (entry.Removed) return;
-            entry.LastActivityAt = _utcNow();
+            var now = _utcNow();
+            entry.LastActivityAt = now;
+            RecordRecentRead(entry.DavItemId, entry.HistoryItemId, now);
             entry.EndReason = endReason;
             DecrementNonNegative(ref entry.OpenRequests);
         }
+    }
+
+    public IReadOnlySet<Guid> GetRecentlyReadIds(TimeSpan window)
+    {
+        var now = _utcNow();
+        var cutoff = now - window;
+        var retentionCutoff = now - RecentReadRetention;
+        var ids = new HashSet<Guid>();
+        foreach (var entry in _entries.Values)
+        {
+            lock (entry.LifetimeLock)
+            {
+                if (entry.Removed || (!entry.IsRequestOpen && entry.LastActivityAt < cutoff)) continue;
+                if (entry.DavItemId is { } davItemId) ids.Add(davItemId);
+                if (entry.HistoryItemId is { } historyItemId) ids.Add(historyItemId);
+            }
+        }
+        foreach (var kvp in _recentReadAt)
+        {
+            if (kvp.Value >= cutoff) ids.Add(kvp.Key);
+            else if (kvp.Value < retentionCutoff)
+                ((ICollection<KeyValuePair<Guid, DateTimeOffset>>)_recentReadAt).Remove(kvp);
+        }
+        return ids;
     }
 
     public IReadOnlyList<ActiveReadSessionSnapshot> Snapshot()
@@ -209,7 +245,23 @@ public class ActiveReadRegistry
                     expired.Add(CreateSnapshot(entry));
             }
         }
+        PruneRecentReads(_utcNow() - RecentReadRetention);
         return expired;
+    }
+
+    private void RecordRecentRead(Guid? davItemId, Guid? historyItemId, DateTimeOffset timestamp)
+    {
+        if (davItemId is { } itemId)
+            _recentReadAt.AddOrUpdate(itemId, timestamp, (_, existing) => timestamp > existing ? timestamp : existing);
+        if (historyItemId is { } jobId)
+            _recentReadAt.AddOrUpdate(jobId, timestamp, (_, existing) => timestamp > existing ? timestamp : existing);
+    }
+
+    private void PruneRecentReads(DateTimeOffset retentionCutoff)
+    {
+        foreach (var kvp in _recentReadAt)
+            if (kvp.Value < retentionCutoff)
+                ((ICollection<KeyValuePair<Guid, DateTimeOffset>>)_recentReadAt).Remove(kvp);
     }
 
     /// <summary>

@@ -204,4 +204,18 @@ public class HealthDamageScanTests
         Assert.IsType<UsenetArticleNotFoundException>(error.InnerException);
         Assert.Empty(scan.MissingArticles);
     }
+
+    [Fact]
+    public async Task ResumedScanAlreadyAtThresholdStopsImmediately()
+    {
+        var existing = Enumerable.Range(0, 50).Select(i => $"miss-{i}").ToArray();
+        var scan = new HealthDamageScan(existing);
+        var asked = 0;
+        var stopped = await scan.ScanAsync(["next-1", "next-2"], 0, 2, 2, 50,
+            (_, _) => { Interlocked.Increment(ref asked); return Task.CompletedTask; },
+            (_, _) => Task.CompletedTask, default);
+        Assert.True(stopped);
+        Assert.Equal(0, asked);
+        Assert.Equal(50, scan.MissingCount);
+    }
 }

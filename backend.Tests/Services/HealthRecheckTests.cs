@@ -83,6 +83,55 @@ public class HealthRecheckTests
         ]));
 
     [Fact]
+    public void EmptyOrCorruptHealthSettingsFallBackToDefaultsInsteadOfThrowing()
+    {
+        var config = new ConfigManager();
+        config.UpdateValues([
+            new() { ConfigName = "repair.enable", ConfigValue = "" },
+            new() { ConfigName = "repair.connections", ConfigValue = "" },
+            new() { ConfigName = "repair.window.enabled", ConfigValue = "" },
+            new() { ConfigName = "repair.window.start", ConfigValue = "" },
+            new() { ConfigName = "repair.window.end", ConfigValue = "bad" },
+            new() { ConfigName = "repair.window.timezone", ConfigValue = "" },
+            new() { ConfigName = "repair.interval-days", ConfigValue = "" },
+        ]);
+
+        var options = HealthCheckOptions.Read(config);
+        Assert.False(options.Enabled);
+        Assert.Equal(2, options.Connections);
+        Assert.False(options.WindowEnabled);
+        Assert.Equal(new TimeOnly(1, 0), options.Start);
+        Assert.Equal(new TimeOnly(7, 0), options.End);
+        Assert.Equal(TimeZoneInfo.Utc, options.TimeZone);
+        Assert.Equal(7, options.RecheckIntervalDays);
+    }
+
+    [Fact]
+    public void StoreItemContentIdentityResolvesBothIdsAndDirectContentFiles()
+    {
+        var item = new DavItem
+        {
+            Id = Guid.NewGuid(), HistoryItemId = Guid.NewGuid(), Name = "stream.mkv",
+            Path = "/content/tv/show/stream.mkv", Type = DavItem.ItemType.UsenetFile, FileSize = 100,
+        };
+        var http = new DefaultHttpContext();
+        var config = new ConfigManager();
+        var items = new NWebDav.Server.Stores.IStoreItem[]
+        {
+            new NzbWebDAV.WebDav.DatabaseStoreIdFile(item, http, null!, null!, config, null!),
+            new NzbWebDAV.WebDav.DatabaseStoreNzbFile(item, http, null!, null!, config),
+            new NzbWebDAV.WebDav.DatabaseStoreRarFile(item, http, null!, null!, config),
+            new NzbWebDAV.WebDav.DatabaseStoreMultipartFile(item, http, null!, null!, config, null!),
+        };
+
+        foreach (var storeItem in items)
+        {
+            var resolved = NzbWebDAV.WebDav.StoreItemContentIdentity.Resolve(storeItem);
+            Assert.Equal((item.Id, item.HistoryItemId, item.Name), resolved);
+        }
+    }
+
+    [Fact]
     public void RequestsAreBoundedAndCancellationRequiresRunIdentity()
     {
         Assert.Throws<BadHttpRequestException>(() => HealthRechecksController.Validate(new("enqueue", [])));

@@ -52,8 +52,11 @@ internal static class HealthRecoverySelection
             else
             {
                 var mapped = Array(release, "mappedEpisodeInfo").Select(e => Number(e, "id")).ToHashSet();
+                var episodesMatch = target.SeasonPack
+                    ? target.EpisodeIds.Length > 0 && target.EpisodeIds.All(mapped.Contains)
+                    : mapped.SetEquals(target.EpisodeIds);
                 if (Number(release, "mappedSeriesId") != target.MediaId || !Flag(release, "episodeRequested")
-                    || !mapped.SetEquals(target.EpisodeIds) || Flag(release, "fullSeason") != target.SeasonPack) continue;
+                    || !episodesMatch || Flag(release, "fullSeason") != target.SeasonPack) continue;
                 if (target.SeasonPack && Number(release, "mappedSeasonNumber") != target.SeasonNumber) continue;
             }
             if (target.DeleteBeforeSearch

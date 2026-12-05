@@ -36,8 +36,15 @@ public class ArrQueueRecord
 
     public bool HasStatusMessage(string message)
     {
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        var trimmed = message.Trim();
+        // Single-word rules such as "Sample" must match the whole message so they
+        // do not collide with longer rules like "Unable to determine if file is a sample".
+        var exactOnly = !trimmed.Any(char.IsWhiteSpace);
         return StatusMessages
             .SelectMany(x => x.Messages)
-            .Any(x => x.Contains(message, StringComparison.OrdinalIgnoreCase));
+            .Any(x => exactOnly
+                ? string.Equals(x.Trim(), trimmed, StringComparison.OrdinalIgnoreCase)
+                : x.Contains(trimmed, StringComparison.OrdinalIgnoreCase));
     }
 }

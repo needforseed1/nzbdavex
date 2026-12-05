@@ -38,8 +38,10 @@ public class HealthCheckService(
             try
             {
                 var options = HealthCheckOptions.Read(config);
-                // Scanning the library can take seconds; do it outside the selection lock.
+                // Scanning the library can take seconds; do it outside the selection lock
+                // and only when scheduled automatic checks are actually eligible to run.
                 var skipped = options.Enabled && linkFilter is not null
+                    && coordinator.PauseReason(false, false, options) is null
                     ? await linkFilter.GetSkippedAsync(stoppingToken).ConfigureAwait(false)
                     : null;
                 var jobId = await SelectJob(options, skipped, stoppingToken).ConfigureAwait(false);
@@ -357,7 +359,7 @@ public class HealthCheckService(
         await Save(db, job, ct).ConfigureAwait(false);
         await Notify(WebsocketTopic.HealthItemStatus,
             $"{item.Id}|{(int)result}|{(int)repair}").ConfigureAwait(false);
-        if (result == HealthCheckResult.HealthResult.Unhealthy)
+        if (result == HealthCheckResult.HealthResult.Unhealthy && HealthCheckOptions.Read(config).Enabled)
             await QueueSiblings(db, item, ct).ConfigureAwait(false);
     }
 

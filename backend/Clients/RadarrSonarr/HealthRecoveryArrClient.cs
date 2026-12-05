@@ -81,8 +81,18 @@ public sealed class HealthRecoveryArrClient(string host, string apiKey, string k
             ?? throw new InvalidOperationException("Cannot determine whether the original NZB is a season pack or episode. Recovery will not guess.");
         if (files.Any(f => f.SeasonNumber != tag.Season))
             throw new InvalidOperationException("The original NZB's season does not match all of its library files. No download was sent.");
-        var episodes = (await Get<JsonElement[]>($"/episode?seriesId={first.MediaId}", ct))
-            .Where(e => Number(e, "seasonNumber") == tag.Season)
+        var seasonEpisodes = (await Get<JsonElement[]>($"/episode?seriesId={first.MediaId}", ct))
+            .Where(e => Number(e, "seasonNumber") == tag.Season).ToArray();
+        if (tag.Episode is null)
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (seasonEpisodes.Any(e => Number(e, "episodeFileId") == 0 && !IsExplicitlyUnmonitored(e) && IsUnaired(e, now)))
+                throw new InvalidOperationException("The season still has unaired episodes, so full-season replacement cannot safely replace it. No files were deleted.");
+            seasonEpisodes = seasonEpisodes
+                .Where(e => Number(e, "episodeFileId") > 0 || (!IsExplicitlyUnmonitored(e) && !IsUnaired(e, now)))
+                .ToArray();
+        }
+        var episodes = seasonEpisodes
             .Where(e => tag.Episode is null || (Number(e, "episodeNumber") >= tag.Episode
                 && Number(e, "episodeNumber") <= (tag.EpisodeEnd ?? tag.Episode))).ToArray();
         var ids = episodes.Select(e => Number(e, "id")).ToHashSet();
@@ -172,10 +182,15 @@ public sealed class HealthRecoveryArrClient(string host, string apiKey, string k
         var allEpisodes = await Get<JsonElement[]>($"/episode?seriesId={target.MediaId}", ct);
         var requested = target.EpisodeIds.ToHashSet();
         var episodes = allEpisodes.Where(e => requested.Contains(Number(e, "id"))).ToArray();
+        var now = DateTimeOffset.UtcNow;
+        var expectedSeasonIds = allEpisodes
+            .Where(e => Number(e, "seasonNumber") == target.SeasonNumber
+                && (requested.Contains(Number(e, "id")) || Number(e, "episodeFileId") > 0
+                    || (!IsExplicitlyUnmonitored(e) && !IsUnaired(e, now))))
+            .Select(e => Number(e, "id")).ToHashSet();
         if (requested.Count == 0 || requested.Any(id => id <= 0) || episodes.Length != requested.Count
             || episodes.Any(e => Number(e, "seasonNumber") != target.SeasonNumber)
-            || (target.SeasonPack && !allEpisodes.Where(e => Number(e, "seasonNumber") == target.SeasonNumber)
-                .Select(e => Number(e, "id")).ToHashSet().SetEquals(requested)))
+            || (target.SeasonPack && !expectedSeasonIds.SetEquals(requested)))
             throw new InvalidOperationException("Sonarr's episode coverage changed. Recovery cannot safely continue.");
         if (episodes.Any(e => Object(e, "episodeFileId").ValueKind != JsonValueKind.Number
                 || Number(e, "episodeFileId") < 0 || (Flag(e, "hasFile") && Number(e, "episodeFileId") == 0)))
@@ -291,6 +306,18 @@ public sealed class HealthRecoveryArrClient(string host, string apiKey, string k
         var originals = target.SourceFiles ?? [target];
         bool Exists(Target original) => files.Any(f => Number(f, "id") == original.FileId && Text(f, "path") == original.LinkPath);
         return requireAll ? originals.All(Exists) : originals.Any(Exists);
+    }
+
+    internal static bool IsExplicitlyUnmonitored(JsonElement episode) =>
+        Object(episode, "monitored").ValueKind == JsonValueKind.False;
+
+    internal static bool IsUnaired(JsonElement episode, DateTimeOffset now)
+    {
+        var airDate = Object(episode, "airDateUtc");
+        if (airDate.ValueKind == JsonValueKind.Null) return true;
+        return airDate.ValueKind == JsonValueKind.String
+            && DateTimeOffset.TryParse(airDate.GetString(), out var parsed)
+            && parsed > now;
     }
 
     internal static JsonElement Object(JsonElement value, string name) =>

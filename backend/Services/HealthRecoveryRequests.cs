@@ -82,7 +82,7 @@ public sealed partial class HealthRecoveryService
                     || result.RepairStatus == HealthCheckResult.RepairAction.Replaced
                     || prior?.State == "Replaced"
                     || (saved is null && (!latestIds.Contains(result.Id) || !items.TryGetValue(result.DavItemId, out var file)
-                        || file.NzbBlobId != sourceId))
+                        || file.NzbBlobId != sourceId || !FilenameUtil.IsVideoFile(file.Path)))
                     || (saved is not null && prior!.SourceNzbId != sourceId))
                     throw new BadHttpRequestException("Select current confirmed failures from this NZB only. Refresh the repair choices.");
                 if (prior is not null && HealthRecovery.CanRetry(prior.State) && result.Id != anchorResultId)
@@ -133,7 +133,7 @@ public sealed partial class HealthRecoveryService
             .Select(x => x.Id).ToArray();
         // A durable recovery row is the attempt marker. A newer failed health check does not
         // authorize another delete/search cycle after NoMatch, failure, or an uncertain grab.
-        var candidates = await (from result in HealthCheckQueries.LatestResults(db.HealthCheckResults)
+        var candidates = (await (from result in HealthCheckQueries.LatestResults(db.HealthCheckResults)
                 join file in HealthCheckService.GetHealthCheckQueueItemsQuery(new DavDatabaseClient(db)) on result.DavItemId equals file.Id
                 // Streamed files have no Arr record; StreamedDamageRemovalService handles them.
                 where result.Result == HealthCheckResult.HealthResult.Unhealthy && file.HistoryItemId == null
@@ -144,8 +144,10 @@ public sealed partial class HealthRecoveryService
                     && !db.HealthRecoveryDismissals.Any(dismissal => dismissal.DavItemId == file.Id
                         || (dismissal.SourceNzbId == file.NzbBlobId && dismissal.Scope != "Episode"))
                 orderby result.CreatedAt, result.Id
-                select new { result.Id, file.NzbBlobId }).Take(100).ToListAsync(ct);
-        var queued = (await RetryLibraryLinkFailuresAsync(db, ct)).ToHashSet();
+                select new { result.Id, file.NzbBlobId, file.Path }).ToListAsync(ct))
+            .Where(x => FilenameUtil.IsVideoFile(x.Path))
+            .Take(100).ToList();
+        var queued = (await RetryDeferredFailuresAsync(db, ct)).ToHashSet();
         foreach (var candidate in candidates)
         {
             if (!config.IsAutomaticHealthRecoveryEnabled()) break;
@@ -163,30 +165,47 @@ public sealed partial class HealthRecoveryService
         return queued.Count;
     }
 
-    // Retry automatic repairs that stopped because the library scan showed no link. They
-    // failed before deleting anything, and the usual cause is a library folder that was
-    // not mounted at the time.
-    private async Task<List<Guid>> RetryLibraryLinkFailuresAsync(DavDatabaseContext db, CancellationToken ct)
+    // Retry automatic repairs that stopped before deleting anything because the library scan
+    // showed no link/was incomplete, or Arr was temporarily unreachable. Join current verdicts
+    // in SQL so resolved or dismissed rows cannot starve newer retries behind a fixed Take cap.
+    private async Task<List<Guid>> RetryDeferredFailuresAsync(DavDatabaseContext db, CancellationToken ct)
     {
-        var before = (DateTimeOffset.UtcNow - LibraryLinkRetryDelay).ToUnixTimeMilliseconds();
-        var failed = await db.HealthRecoveries.AsNoTracking()
-            .Where(x => x.Automatic && x.State == "Failed" && x.TargetJson == null && x.RequestedAt < before
-                && (x.Message.StartsWith(NoLibraryLinkMessage) || x.Message.StartsWith(LibraryScanDoubtMessage)))
-            .OrderBy(x => x.RequestedAt).Select(x => new { x.DavItemId, x.RunId, x.Scope })
-            .Take(20).ToListAsync(ct);
+        var now = _utcNow();
+        var nowMs = now.ToUnixTimeMilliseconds();
+        var minDelayBefore = (now - TransientArrRetryDelay).ToUnixTimeMilliseconds();
+        var failed = await (from result in HealthCheckQueries.LatestResults(db.HealthCheckResults)
+                join job in db.HealthRecoveries.AsNoTracking() on result.DavItemId equals job.DavItemId
+                join file in db.Items.AsNoTracking() on job.DavItemId equals file.Id
+                where job.Automatic && job.State == "Failed" && job.TargetJson == null && job.RequestedAt < minDelayBefore
+                    && (job.Message.StartsWith(NoLibraryLinkMessage)
+                        || job.Message.StartsWith(LibraryScanDoubtMessage)
+                        || job.Message.StartsWith(LibraryScanIncompleteMessage)
+                        || job.Message.StartsWith(TransientArrErrorMessage))
+                    && result.Result == HealthCheckResult.HealthResult.Unhealthy
+                    && result.RepairStatus != HealthCheckResult.RepairAction.Replaced
+                    && file.Type == DavItem.ItemType.UsenetFile && file.HistoryItemId == null
+                    && !db.HealthRecoveryDismissals.Any(dismissal => dismissal.DavItemId == job.DavItemId
+                        || (job.SourceNzbId != null && dismissal.SourceNzbId == job.SourceNzbId
+                            && (dismissal.Scope != "Episode" || job.Scope != "Episode")))
+                orderby job.RequestedAt
+                select new { job.DavItemId, job.RunId, job.Scope, job.Message, job.RequestedAt, ResultId = result.Id, file.Path })
+            .ToListAsync(ct);
         var queued = new List<Guid>();
         foreach (var job in failed)
         {
-            if (!config.IsAutomaticHealthRecoveryEnabled()) break;
-            var resultId = await HealthCheckQueries.LatestResults(db.HealthCheckResults)
-                .Where(x => x.DavItemId == job.DavItemId && x.Result == HealthCheckResult.HealthResult.Unhealthy)
-                .Select(x => (Guid?)x.Id).FirstOrDefaultAsync(ct);
-            if (resultId is null) continue;
+            if (!config.IsAutomaticHealthRecoveryEnabled() || queued.Count >= 20) break;
+            if (!FilenameUtil.IsVideoFile(job.Path)) continue;
+            var delay = RetryDelayFor(job.DavItemId, job.Message);
+            if (nowMs - job.RequestedAt < delay.TotalMilliseconds) continue;
             try
             {
-                var jobs = await EnqueueBatchAsync(db, resultId.Value, null,
+                var jobs = await EnqueueBatchAsync(db, job.ResultId, null,
                     job.Scope == "Episode" ? "episode" : "season-pack", job.RunId, true, ct);
                 queued.AddRange(jobs.Where(x => x.Automatic && x.State == "Queued").Select(x => x.RunId));
+            }
+            catch (BadHttpRequestException e) when (e.Message.Contains("queue is full", StringComparison.OrdinalIgnoreCase))
+            {
+                break;
             }
             catch (BadHttpRequestException) { /* A changed verdict or overlapping repair wins. */ }
         }

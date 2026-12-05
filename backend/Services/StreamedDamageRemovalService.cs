@@ -63,9 +63,7 @@ public sealed class StreamedDamageRemovalService(
             .ToListAsync(ct).ConfigureAwait(false);
         if (damaged.Count == 0) return 0;
 
-        var recent = DateTimeOffset.UtcNow - RecentReadGrace;
-        var inUse = activeReads.Snapshot().Where(read => read.LastActivityAt >= recent)
-            .SelectMany(read => new[] { read.DavItemId, read.HistoryItemId }).OfType<Guid>().ToHashSet();
+        var inUse = activeReads.GetRecentlyReadIds(RecentReadGrace);
         var removed = 0;
         foreach (var job in damaged.GroupBy(x => x.JobId))
         {

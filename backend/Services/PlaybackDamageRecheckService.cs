@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Threading.Channels;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
+using NzbWebDAV.Api.Controllers;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
 using NzbWebDAV.Extensions;
@@ -49,6 +50,7 @@ public sealed class PlaybackDamageRecheckService(
     // Runs on the playback path: look up and hand off, nothing more.
     internal void OnArticleMissing(Guid sessionId)
     {
+        if (!coordinator.IsAutomaticEnabled) return;
         if (reads.GetDavItemId(sessionId) is not { } id) return;
         var now = DateTimeOffset.UtcNow;
         if (_recent.TryGetValue(id, out var last) && now - last < RepeatGrace) return;
@@ -63,9 +65,10 @@ public sealed class PlaybackDamageRecheckService(
 
     internal async Task<bool> QueueAsync(DavDatabaseContext db, Guid id, CancellationToken ct)
     {
+        if (!coordinator.IsAutomaticEnabled) return false;
         // A known failure is already in Health and on its retry schedule.
-        var latest = await db.HealthCheckResults.AsNoTracking().Where(x => x.DavItemId == id)
-            .OrderByDescending(x => x.CreatedAt).Select(x => (HealthCheckResult.HealthResult?)x.Result)
+        var latest = await HealthCheckQueries.LatestResults(db.HealthCheckResults).AsNoTracking()
+            .Where(x => x.DavItemId == id).Select(x => (HealthCheckResult.HealthResult?)x.Result)
             .FirstOrDefaultAsync(ct).ConfigureAwait(false);
         if (latest == HealthCheckResult.HealthResult.Unhealthy) return false;
         int queued;

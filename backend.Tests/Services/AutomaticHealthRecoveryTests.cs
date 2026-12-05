@@ -1,10 +1,13 @@
+using System.Net;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using NzbWebDAV.Api.SabControllers;
+using NzbWebDAV.Clients.RadarrSonarr;
 using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
 using NzbWebDAV.Services;
+using NzbWebDAV.Utils;
 using static NzbWebDAV.Database.Models.HealthCheckResult;
 
 namespace NzbWebDAV.Tests.Services;
@@ -142,6 +145,145 @@ public class AutomaticHealthRecoveryTests
         Assert.Equal("Failed", states[recent.DavItemId]);
         Assert.Equal("Failed", states[other.DavItemId]);
         Assert.Equal("Failed", states[deleted.DavItemId]);
+    }
+
+    [Theory]
+    [InlineData("episode")]
+    [InlineData("season-pack")]
+    public async Task NonVideoFilesAreIgnoredAndDoNotStarveVideoRepairs(string scope)
+    {
+        await using var f = await Fixture.Create(enabled: true);
+        f.Set("repair.recovery-scope", scope);
+        for (var i = 0; i < 100; i++)
+            await f.AddFile(HealthResult.Unhealthy, fileName: $"subtitle-{i}.srt");
+        var video = await f.AddFile(HealthResult.Unhealthy, newer: true, fileName: "episode.mkv");
+
+        Assert.Equal(1, await f.Service.EnqueueAutomaticAsync(f.Db, default));
+        Assert.Equal(video.Id, (await f.Db.HealthRecoveries.SingleAsync()).ResultId);
+    }
+
+    [Fact]
+    public async Task StaleLibraryLinkFailuresDoNotStarveNewerRetriesAndIncompleteScansRetry()
+    {
+        await using var f = await Fixture.Create(enabled: true);
+        var oldTime = (DateTimeOffset.UtcNow - TimeSpan.FromHours(8)).ToUnixTimeMilliseconds();
+        for (var i = 0; i < 25; i++)
+        {
+            var stale = await f.AddFile(HealthResult.Unhealthy);
+            f.Db.HealthRecoveries.Add(new HealthRecovery
+            {
+                DavItemId = stale.DavItemId, ResultId = stale.Id, SourceNzbId = f.Source, Scope = "Episode",
+                State = "Failed", RunId = Guid.NewGuid(), Automatic = true,
+                Message = HealthRecoveryService.NoLibraryLinkMessage, RequestedAt = oldTime - 10_000 + i,
+            });
+            // Later recheck cleared the failure, so these older rows are no longer retryable.
+            f.Db.HealthCheckResults.Add(new HealthCheckResult
+            {
+                Id = Guid.NewGuid(), DavItemId = stale.DavItemId, Path = stale.Path,
+                Result = HealthResult.Healthy, CreatedAt = stale.CreatedAt.AddDays(1),
+            });
+        }
+        var incomplete = await f.AddFile(HealthResult.Unhealthy);
+        f.Db.HealthRecoveries.Add(new HealthRecovery
+        {
+            DavItemId = incomplete.DavItemId, ResultId = incomplete.Id, SourceNzbId = f.Source, Scope = "Episode",
+            State = "Failed", RunId = Guid.NewGuid(), Automatic = true,
+            Message = HealthRecoveryService.LibraryScanIncompleteMessage + ": Permission denied.",
+            RequestedAt = oldTime,
+        });
+        var unlinked = await f.AddFile(HealthResult.Unhealthy);
+        f.Db.HealthRecoveries.Add(new HealthRecovery
+        {
+            DavItemId = unlinked.DavItemId, ResultId = unlinked.Id, SourceNzbId = f.Source, Scope = "Episode",
+            State = "Failed", RunId = Guid.NewGuid(), Automatic = true,
+            Message = HealthRecoveryService.NoLibraryLinkMessage, RequestedAt = oldTime + 1,
+        });
+        await f.Db.SaveChangesAsync();
+
+        Assert.Equal(2, await f.Service.EnqueueAutomaticAsync(f.Db, default));
+        var states = await f.Db.HealthRecoveries.AsNoTracking().ToDictionaryAsync(x => x.DavItemId, x => x.State);
+        Assert.Equal("Queued", states[incomplete.DavItemId]);
+        Assert.Equal("Queued", states[unlinked.DavItemId]);
+    }
+
+    [Fact]
+    public async Task TransientArrErrorsBeforeDeletionRetryWithBackoffAndStopAtCap()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var statusCode = HttpStatusCode.ServiceUnavailable;
+        using var http = new HttpClient(new StatusHandler(() => statusCode));
+        var client = new HealthRecoveryArrClient("http://arr.test", "test", "Sonarr", http);
+        await using var f = await Fixture.Create(enabled: true, clients: () => [client],
+            scan: _ => Task.FromResult(new LibraryLinkScanner.ScanResult(
+                [new("/library/episode.mkv", f_itemId, new SymlinkAndStrmUtil.SymlinkInfo { SymlinkPath = "/library/episode.mkv", TargetPath = "/mount/.ids/" + f_itemId })],
+                [f_itemId], null)),
+            utcNow: () => now);
+        var failure = await f.AddFile(HealthResult.Unhealthy);
+        f_itemId = failure.DavItemId;
+
+        Assert.Equal(1, await f.Service.EnqueueAutomaticAsync(f.Db, default));
+        for (var attempt = 1; attempt <= HealthRecoveryService.MaxTransientArrAutoRetries; attempt++)
+        {
+            await f.Service.ProcessWithContextAsync(f.Db, failure.DavItemId, default);
+            var job = await f.Db.HealthRecoveries.AsNoTracking().SingleAsync();
+            Assert.Equal("Failed", job.State);
+            if (attempt < HealthRecoveryService.MaxTransientArrAutoRetries)
+            {
+                Assert.StartsWith(HealthRecoveryService.TransientArrErrorMessage, job.Message);
+                Assert.Equal(0, await f.Service.EnqueueAutomaticAsync(f.Db, default));
+                now = now.AddHours(2);
+                Assert.Equal(1, await f.Service.EnqueueAutomaticAsync(f.Db, default));
+            }
+            else
+            {
+                Assert.DoesNotContain(HealthRecoveryService.TransientArrErrorMessage, job.Message);
+                now = now.AddHours(2);
+                Assert.Equal(0, await f.Service.EnqueueAutomaticAsync(f.Db, default));
+            }
+        }
+
+        // Non-transient client errors (e.g. 401 Unauthorized) are not retried automatically.
+        statusCode = HttpStatusCode.Unauthorized;
+        var authFailure = await f.AddFile(HealthResult.Unhealthy);
+        f_itemId = authFailure.DavItemId;
+        Assert.Equal(1, await f.Service.EnqueueAutomaticAsync(f.Db, default));
+        await f.Service.ProcessWithContextAsync(f.Db, authFailure.DavItemId, default);
+        now = now.AddHours(2);
+        Assert.Equal(0, await f.Service.EnqueueAutomaticAsync(f.Db, default));
+    }
+
+    private Guid f_itemId;
+
+    [Fact]
+    public async Task RepeatedTrustedUnlinkedFailuresBackOffAndStopAfterCap()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await using var f = await Fixture.Create(enabled: true, clients: () => [],
+            scan: _ => Task.FromResult(new LibraryLinkScanner.ScanResult([], [], null)),
+            utcNow: () => now);
+        var failure = await f.AddFile(HealthResult.Unhealthy);
+        Assert.Equal(1, await f.Service.EnqueueAutomaticAsync(f.Db, default));
+
+        // Failure 1 -> waits 6 hours.
+        await f.Service.ProcessWithContextAsync(f.Db, failure.DavItemId, default);
+        now = now.AddHours(5);
+        Assert.Equal(0, await f.Service.EnqueueAutomaticAsync(f.Db, default));
+        now = now.AddHours(2);
+        Assert.Equal(1, await f.Service.EnqueueAutomaticAsync(f.Db, default));
+
+        // Failure 2 -> waits 24 hours.
+        await f.Service.ProcessWithContextAsync(f.Db, failure.DavItemId, default);
+        now = now.AddHours(12);
+        Assert.Equal(0, await f.Service.EnqueueAutomaticAsync(f.Db, default));
+        now = now.AddHours(13);
+        Assert.Equal(1, await f.Service.EnqueueAutomaticAsync(f.Db, default));
+
+        // Failure 3 -> cap reached, stops automatic retries.
+        await f.Service.ProcessWithContextAsync(f.Db, failure.DavItemId, default);
+        var finalJob = await f.Db.HealthRecoveries.AsNoTracking().SingleAsync();
+        Assert.StartsWith(HealthRecoveryService.NoLibraryLinkExhaustedMessage, finalJob.Message);
+        now = now.AddDays(5);
+        Assert.Equal(0, await f.Service.EnqueueAutomaticAsync(f.Db, default));
     }
 
     [Fact]
@@ -292,20 +434,33 @@ public class AutomaticHealthRecoveryTests
         Assert.False((await f.Db.HealthRecoveries.SingleAsync()).Automatic);
     }
 
-    private sealed class Fixture(SqliteConnection connection, DavDatabaseContext db, ConfigManager config) : IAsyncDisposable
+    private sealed class StatusHandler(Func<HttpStatusCode> status) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            Task.FromResult(new HttpResponseMessage(status()));
+    }
+
+    private sealed class Fixture(SqliteConnection connection, DavDatabaseContext db, ConfigManager config, HealthRecoveryService service) : IAsyncDisposable
     {
         public DavDatabaseContext Db => db;
         public ConfigManager Config => config;
         public Guid Source { get; } = Guid.NewGuid();
-        public HealthRecoveryService Service { get; private set; } = new(config);
+        public HealthRecoveryService Service { get; private set; } = service;
         public void Set(string name, string value) => config.UpdateValues([new() { ConfigName = name, ConfigValue = value }]);
-        public static async Task<Fixture> Create(bool enabled = false, string name = "Show.S22.nzb")
+        public static async Task<Fixture> Create(bool enabled = false, string name = "Show.S22.nzb",
+            Func<IEnumerable<HealthRecoveryArrClient>>? clients = null,
+            Func<CancellationToken, Task<LibraryLinkScanner.ScanResult>>? scan = null,
+            Func<DateTimeOffset>? utcNow = null)
         {
             var connection = new SqliteConnection("Data Source=:memory:");
             await connection.OpenAsync();
             var db = new DavDatabaseContext(new DbContextOptionsBuilder<DavDatabaseContext>().UseSqlite(connection).Options);
             await db.Database.EnsureCreatedAsync();
-            var fixture = new Fixture(connection, db, new ConfigManager());
+            var config = new ConfigManager();
+            var service = clients is not null && scan is not null
+                ? new HealthRecoveryService(config, clients, scan, utcNow)
+                : new HealthRecoveryService(config);
+            var fixture = new Fixture(connection, db, config, service);
             fixture.Set("media.library-dir", "/library");
             fixture.Set("arr.instances", "{\"SonarrInstances\":[{\"Host\":\"http://arr.test\",\"ApiKey\":\"test\"}]}");
             if (enabled) fixture.Set("repair.auto-recovery-enabled", "true");
@@ -313,9 +468,9 @@ public class AutomaticHealthRecoveryTests
             await db.SaveChangesAsync();
             return fixture;
         }
-        public async Task<HealthCheckResult> AddFile(HealthResult? verdict, bool newer = false)
+        public async Task<HealthCheckResult> AddFile(HealthResult? verdict, bool newer = false, string fileName = "episode.mkv")
         {
-            var file = new DavItem { Id = Guid.NewGuid(), IdPrefix = "test", Name = "episode.mkv", Path = "/content/episode.mkv",
+            var file = new DavItem { Id = Guid.NewGuid(), IdPrefix = "test", Name = fileName, Path = "/content/" + fileName,
                 Type = DavItem.ItemType.UsenetFile, NzbBlobId = Source };
             var result = new HealthCheckResult { Id = Guid.NewGuid(), DavItemId = file.Id, Path = file.Path,
                 Result = verdict ?? HealthResult.Unverified, CreatedAt = DateTimeOffset.FromUnixTimeSeconds(newer ? 99999 : 12345) };

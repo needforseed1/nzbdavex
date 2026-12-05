@@ -87,8 +87,10 @@ public class HealthCheckQueueTests : IAsyncLifetime
         var reads = new ActiveReadRegistry();
         var session = reads.GetOrCreate(file.Path, "client", file.Name, null);
         reads.UpdateContentIds(session, file.Id, null);
+        var config = new ConfigManager();
+        config.UpdateValues([new() { ConfigName = "repair.enable", ConfigValue = "true" }]);
         var service = new PlaybackDamageRecheckService(stats, reads,
-            new HealthRecheckCoordinator(new ConfigManager(), null!, null!, null!));
+            new HealthRecheckCoordinator(config, null!, null!, null!));
         stats.ArticleMissing += service.OnArticleMissing;
 
         stats.RecordZeroFill(session, 750_000);
@@ -102,6 +104,47 @@ public class HealthCheckQueueTests : IAsyncLifetime
         var job = await _db.HealthCheckJobs.AsNoTracking().SingleAsync();
         Assert.Equal(("Pending", false), (job.State, job.Manual));
         Assert.False(await service.QueueAsync(_db, damaged.Id, default));
+    }
+
+    [Fact]
+    public async Task PlaybackMissDoesNotQueueWhenAutomaticChecksAreDisabled()
+    {
+        var file = File("playing", Guid.NewGuid(), Now.AddDays(-3));
+        await _db.SaveChangesAsync();
+        var stats = new PlaybackSessionStats();
+        var reads = new ActiveReadRegistry();
+        var session = reads.GetOrCreate(file.Path, "client", file.Name, null);
+        reads.UpdateContentIds(session, file.Id, null);
+        var service = new PlaybackDamageRecheckService(stats, reads,
+            new HealthRecheckCoordinator(new ConfigManager(), null!, null!, null!));
+        stats.ArticleMissing += service.OnArticleMissing;
+
+        stats.RecordZeroFill(session, 750_000);
+        Assert.False(service.TryReadQueued(out _));
+        Assert.False(await service.QueueAsync(_db, file.Id, default));
+        Assert.Empty(await _db.HealthCheckJobs.AsNoTracking().ToListAsync());
+    }
+
+    [Fact]
+    public async Task PlaybackMissUsesInsertionOrderForSameSecondHealthResults()
+    {
+        var file = File("rechecked", Guid.NewGuid(), Now);
+        var sameSecond = DateTimeOffset.FromUnixTimeSeconds(Now.ToUnixTimeSeconds());
+        // Older Unhealthy followed by newer Healthy at the same second.
+        _db.HealthCheckResults.Add(new HealthCheckResult { Id = Guid.NewGuid(), DavItemId = file.Id,
+            Path = file.Path, CreatedAt = sameSecond, Result = HealthResult.Unhealthy });
+        await _db.SaveChangesAsync();
+        _db.HealthCheckResults.Add(new HealthCheckResult { Id = Guid.NewGuid(), DavItemId = file.Id,
+            Path = file.Path, CreatedAt = sameSecond, Result = HealthResult.Healthy });
+        await _db.SaveChangesAsync();
+
+        var config = new ConfigManager();
+        config.UpdateValues([new() { ConfigName = "repair.enable", ConfigValue = "true" }]);
+        var service = new PlaybackDamageRecheckService(new PlaybackSessionStats(), new ActiveReadRegistry(),
+            new HealthRecheckCoordinator(config, null!, null!, null!));
+
+        Assert.True(await service.QueueAsync(_db, file.Id, default));
+        Assert.Single(await _db.HealthCheckJobs.AsNoTracking().ToListAsync());
     }
 
     private DavItem File(string name, Guid nzb, DateTimeOffset lastCheck, DateTimeOffset? next = null)

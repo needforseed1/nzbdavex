@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
@@ -22,10 +23,17 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
     private readonly SemaphoreSlim _mutation = new(1, 1);
     private readonly Func<IEnumerable<HealthRecoveryArrClient>>? _clientFactory;
     private readonly Func<CancellationToken, Task<LibraryLinkScanner.ScanResult>>? _scan;
+    private readonly Func<DateTimeOffset> _utcNow = static () => DateTimeOffset.UtcNow;
+    private readonly ConcurrentDictionary<Guid, int> _unlinkedAutoRetries = new();
+    private readonly ConcurrentDictionary<Guid, int> _transientArrAutoRetries = new();
+    private readonly ConcurrentDictionary<Guid, PollBackoff> _attentionPollBackoff = new();
+    private DateTimeOffset _transientArrCooldownUntil = DateTimeOffset.MinValue;
+
+    private sealed record PollBackoff(Guid RunId, int Revision, int ConsecutivePolls, DateTimeOffset NextPollAt);
 
     internal HealthRecoveryService(ConfigManager config, Func<IEnumerable<HealthRecoveryArrClient>> clients,
-        Func<CancellationToken, Task<LibraryLinkScanner.ScanResult>> scan) : this(config)
-    { _clientFactory = clients; _scan = scan; }
+        Func<CancellationToken, Task<LibraryLinkScanner.ScanResult>> scan, Func<DateTimeOffset>? utcNow = null) : this(config)
+    { _clientFactory = clients; _scan = scan; if (utcNow is not null) _utcNow = utcNow; }
 
     public async Task<HealthRecovery> EnqueueAsync(DavDatabaseContext db, Guid resultId, Guid? previousRunId, CancellationToken ct)
     {
@@ -80,10 +88,16 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
             job.ResultId = resultId;
             job.ArrHost = job.ArrKind = job.TargetJson = null;
         }
+        if (!automatic)
+        {
+            _unlinkedAutoRetries.TryRemove(job.DavItemId, out _);
+            _transientArrAutoRetries.TryRemove(job.DavItemId, out _);
+        }
+        _attentionPollBackoff.TryRemove(job.DavItemId, out _);
         job.Automatic = automatic;
         job.RunId = Guid.NewGuid();
         job.Revision++;
-        job.RequestedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        job.RequestedAt = _utcNow().ToUnixTimeMilliseconds();
         job.SubmittedAt = 0;
         job.State = "Queued";
         job.Message = "Waiting to remove the selected Arr library files, then search for a replacement.";
@@ -118,8 +132,15 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
             dismissal.DismissedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             // Save the automatic-enrollment exclusion and remove the visible recovery atomically.
             // Explicit manual recovery does not consult this marker.
+            var sourceNzbId = job.SourceNzbId;
             db.HealthRecoveries.Remove(job);
             await db.SaveChangesAsync(ct);
+            if (sourceNzbId is { } blobId)
+                await db.Database.ExecuteSqlInterpolatedAsync(
+                    $"INSERT OR IGNORE INTO NzbBlobCleanupItems (Id) VALUES ({blobId})", ct);
+            _unlinkedAutoRetries.TryRemove(job.DavItemId, out _);
+            _transientArrAutoRetries.TryRemove(job.DavItemId, out _);
+            _attentionPollBackoff.TryRemove(job.DavItemId, out _);
             return true;
         }
         finally { _mutation.Release(); }
@@ -135,9 +156,15 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
         await _mutation.WaitAsync(ct);
         try
         {
-            return await db.HealthRecoveries.Where(x => x.TargetJson == null && !db.Items.Any(item => item.Id == x.DavItemId
-                    && item.Type == DavItem.ItemType.UsenetFile && item.HistoryItemId == null))
-                .ExecuteDeleteAsync(ct);
+            var orphaned = db.HealthRecoveries.Where(x => x.TargetJson == null && !db.Items.Any(item => item.Id == x.DavItemId
+                    && item.Type == DavItem.ItemType.UsenetFile && item.HistoryItemId == null));
+            var sourceIds = await orphaned.Where(x => x.SourceNzbId != null)
+                .Select(x => x.SourceNzbId!.Value).Distinct().ToListAsync(ct);
+            var deleted = await orphaned.ExecuteDeleteAsync(ct);
+            foreach (var blobId in sourceIds)
+                await db.Database.ExecuteSqlInterpolatedAsync(
+                    $"INSERT OR IGNORE INTO NzbBlobCleanupItems (Id) VALUES ({blobId})", ct);
+            return deleted;
         }
         finally { _mutation.Release(); }
     }
@@ -156,13 +183,26 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
                 await using var db = new DavDatabaseContext();
                 await PruneOrphanedAsync(db, stoppingToken);
                 await EnqueueAutomaticAsync(db, stoppingToken);
-                var ids = await db.HealthRecoveries.AsNoTracking()
+                var pending = await db.HealthRecoveries.AsNoTracking()
                     .Where(x => x.State == "Queued" || x.State == "Submitting" || x.State == "Monitoring" || x.State == "Attention")
-                    .OrderBy(x => x.RequestedAt).Select(x => x.DavItemId).ToListAsync(stoppingToken);
-                foreach (var id in ids)
+                    .OrderBy(x => x.RequestedAt)
+                    .Select(x => new { x.DavItemId, x.State, x.RunId, x.Revision, HasTarget = x.TargetJson != null })
+                    .ToListAsync(stoppingToken);
+                var activeAttention = pending.Where(x => x.State == "Attention").Select(x => x.DavItemId).ToHashSet();
+                foreach (var key in _attentionPollBackoff.Keys)
+                    if (!activeAttention.Contains(key)) _attentionPollBackoff.TryRemove(key, out _);
+                var preDeleteScan = CreateSweepScan();
+                var monitorScan = CreateSweepScan();
+                foreach (var item in pending)
                 {
                     stoppingToken.ThrowIfCancellationRequested();
-                    await ProcessAsync(id, stoppingToken);
+                    var now = _utcNow();
+                    if (item.State == "Attention" && ShouldSkipAttentionPoll(item.DavItemId, item.RunId, item.Revision, now))
+                        continue;
+                    if (item.State == "Queued" && !item.HasTarget && now < _transientArrCooldownUntil)
+                        continue;
+                    await ProcessAsync(item.DavItemId, stoppingToken,
+                        item.State == "Queued" ? preDeleteScan : monitorScan);
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
@@ -172,9 +212,91 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
         }
     }
 
-    private async Task ProcessAsync(Guid id, CancellationToken stoppingToken)
+    private Func<CancellationToken, Task<LibraryLinkScanner.ScanResult>> CreateSweepScan()
+    {
+        LibraryLinkScanner.ScanResult? cached = null;
+        return async ct =>
+        {
+            if (cached is not null) return cached;
+            cached = _scan is not null
+                ? await _scan(ct)
+                : await LibraryLinkScanner.ScanAsync(config, cancellationToken: ct);
+            return cached;
+        };
+    }
+
+    internal bool ShouldSkipAttentionPoll(Guid davItemId, Guid runId, int revision, DateTimeOffset now)
+    {
+        if (!_attentionPollBackoff.TryGetValue(davItemId, out var backoff)) return false;
+        if (backoff.RunId != runId || backoff.Revision != revision)
+        {
+            _attentionPollBackoff.TryRemove(davItemId, out _);
+            return false;
+        }
+        return now < backoff.NextPollAt;
+    }
+
+    internal void RecordMonitorOutcome(HealthRecovery job, DateTimeOffset now)
+    {
+        if (job.State != "Attention")
+        {
+            _attentionPollBackoff.TryRemove(job.DavItemId, out _);
+            return;
+        }
+        var polls = _attentionPollBackoff.TryGetValue(job.DavItemId, out var prev) && prev.RunId == job.RunId
+            ? prev.ConsecutivePolls + 1
+            : 1;
+        _attentionPollBackoff[job.DavItemId] = new(job.RunId, job.Revision, polls, now + AttentionPollDelay(polls));
+    }
+
+    internal static TimeSpan AttentionPollDelay(int consecutivePolls) => consecutivePolls switch
+    {
+        <= 1 => TimeSpan.FromMinutes(1),
+        2 => TimeSpan.FromMinutes(2),
+        3 => TimeSpan.FromMinutes(5),
+        _ => TimeSpan.FromMinutes(15),
+    };
+
+    internal static bool IsTransientArrError(Exception e, CancellationToken stoppingToken) => e switch
+    {
+        HttpRequestException hre => hre.StatusCode is null
+            or HttpStatusCode.RequestTimeout
+            or HttpStatusCode.TooManyRequests
+            or >= HttpStatusCode.InternalServerError,
+        TimeoutException => true,
+        OperationCanceledException when !stoppingToken.IsCancellationRequested => true,
+        _ => false,
+    };
+
+    internal TimeSpan RetryDelayFor(Guid davItemId, string message)
+    {
+        if (message.StartsWith(TransientArrErrorMessage, StringComparison.Ordinal))
+            return _transientArrAutoRetries.GetValueOrDefault(davItemId, 0) switch
+            {
+                <= 1 => TransientArrRetryDelay,
+                2 => TimeSpan.FromMinutes(15),
+                _ => TimeSpan.FromHours(1),
+            };
+        if (message.StartsWith(NoLibraryLinkMessage, StringComparison.Ordinal))
+            return _unlinkedAutoRetries.GetValueOrDefault(davItemId, 0) switch
+            {
+                <= 1 => LibraryLinkRetryDelay,
+                2 => TimeSpan.FromHours(24),
+                _ => TimeSpan.FromHours(72),
+            };
+        return LibraryLinkRetryDelay;
+    }
+
+    internal async Task ProcessAsync(Guid id, CancellationToken stoppingToken,
+        Func<CancellationToken, Task<LibraryLinkScanner.ScanResult>>? scanOverride = null)
     {
         await using var db = new DavDatabaseContext();
+        await ProcessWithContextAsync(db, id, stoppingToken, scanOverride);
+    }
+
+    internal async Task ProcessWithContextAsync(DavDatabaseContext db, Guid id, CancellationToken stoppingToken,
+        Func<CancellationToken, Task<LibraryLinkScanner.ScanResult>>? scanOverride = null)
+    {
         var job = (await db.HealthRecoveries.FindAsync([id], stoppingToken))!;
         if (job is null) return;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
@@ -193,9 +315,13 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
                 await _mutation.WaitAsync(ct);
                 try { await SetState(db, job, "Searching", "Preparing the saved recovery scope.", ct); }
                 finally { _mutation.Release(); }
-                await SearchAndGrabAsync(db, job, ct);
+                await SearchAndGrabAsync(db, job, ct, scanOverride);
             }
-            else if (HealthRecovery.MustMonitor(job.State)) await MonitorAsync(db, job, ct);
+            else if (HealthRecovery.MustMonitor(job.State))
+            {
+                await MonitorAsync(db, job, ct, scanOverride);
+                RecordMonitorOutcome(job, _utcNow());
+            }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
         catch (DbUpdateConcurrencyException) { /* A newer request owns the row. */ }
@@ -203,9 +329,27 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
         {
             // Never expose upstream URLs, response bodies or credentials.
             var uncertain = HealthRecovery.MustMonitor(job.State);
+            if (!uncertain && job.Automatic && job.TargetJson is null && IsTransientArrError(e, stoppingToken))
+            {
+                _transientArrCooldownUntil = _utcNow() + TimeSpan.FromSeconds(60);
+                var attempts = _transientArrAutoRetries.AddOrUpdate(job.DavItemId, 1, (_, count) => count + 1);
+                if (attempts < MaxTransientArrAutoRetries)
+                {
+                    await SetState(db, job, "Failed",
+                        $"{TransientArrErrorMessage} ({e.GetType().Name}). No library files were removed. Automatic repairs try again shortly.",
+                        stoppingToken);
+                    return;
+                }
+                _transientArrAutoRetries.TryRemove(job.DavItemId, out _);
+                await SetState(db, job, "Failed",
+                    $"Arr recovery could not proceed after repeated attempts ({e.GetType().Name}). No library files were removed.",
+                    stoppingToken);
+                return;
+            }
             var message = e is InvalidOperationException ? e.Message : $"Arr recovery could not proceed ({e.GetType().Name}).";
             await SetState(db, job, uncertain ? "Attention" : "Failed",
                 message + (uncertain ? " Check Arr; recovery will continue monitoring its downloads without resubmitting the initial grab." : job.TargetJson is not null ? " Selected library files may already be removed. Retry uses the saved target." : " No library files were removed."), stoppingToken);
+            if (uncertain) RecordMonitorOutcome(job, _utcNow());
         }
     }
 
@@ -228,13 +372,20 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
     // A library folder that is briefly unmounted hides every link in it, so these
     // failures happen before anything is deleted and automatic repairs retry them.
     internal const string NoLibraryLinkMessage = "No library link points to this file.";
+    internal const string NoLibraryLinkExhaustedMessage = "No library link points to this file after repeated checks.";
     internal const string LibraryScanDoubtMessage = "The library link scan looks incomplete";
+    internal const string LibraryScanIncompleteMessage = "The library link scan was incomplete";
+    internal const string TransientArrErrorMessage = "Arr was temporarily unavailable";
     internal static readonly TimeSpan LibraryLinkRetryDelay = TimeSpan.FromHours(6);
+    internal static readonly TimeSpan TransientArrRetryDelay = TimeSpan.FromMinutes(5);
+    internal const int MaxUnlinkedAutoRetries = 3;
+    internal const int MaxTransientArrAutoRetries = 5;
 
     private static string RetryNote(HealthRecovery job) =>
         job.Automatic ? $" Automatic repairs try again in {LibraryLinkRetryDelay.TotalHours:0} hours." : "";
 
-    internal async Task SearchAndGrabAsync(DavDatabaseContext db, HealthRecovery job, CancellationToken ct)
+    internal async Task SearchAndGrabAsync(DavDatabaseContext db, HealthRecovery job, CancellationToken ct,
+        Func<CancellationToken, Task<LibraryLinkScanner.ScanResult>>? scanOverride = null)
     {
         Target target;
         HealthRecoveryArrClient arr;
@@ -250,30 +401,53 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
         else
         {
             await EnsureCurrentAsync(db, job, ct);
-            var scan = _scan is not null ? await _scan(ct) : await LibraryLinkScanner.ScanAsync(config, cancellationToken: ct);
+            var scan = scanOverride is not null ? await scanOverride(ct)
+                : _scan is not null ? await _scan(ct) : await LibraryLinkScanner.ScanAsync(config, cancellationToken: ct);
             if (!scan.IsComplete)
             {
                 // The scanner reports local paths and find(1) stderr; keep the first line so the cause stays visible.
                 var reason = scan.ErrorMessage?.Split('\n', 2)[0].Trim();
-                throw new InvalidOperationException("The library link scan was incomplete"
-                    + (string.IsNullOrEmpty(reason) ? "." : $": {reason}") + " Check library directory and mount settings.");
+                throw new InvalidOperationException(LibraryScanIncompleteMessage
+                    + (string.IsNullOrEmpty(reason) ? "." : $": {reason}") + $" Check library directory and mount settings.{RetryNote(job)}");
             }
             if (job.SourceNzbId is not { } sourceNzbId)
                 throw new InvalidOperationException("The original NZB identity is unavailable.");
-            var sourceIds = await db.Items.Where(x => x.NzbBlobId == sourceNzbId && x.HistoryItemId == null
+            var sourceItems = await db.Items.Where(x => x.NzbBlobId == sourceNzbId && x.HistoryItemId == null
                     && (job.Scope != "Episode" || x.Id == job.DavItemId))
-                .Select(x => x.Id).ToListAsync(ct);
+                .Select(x => new { x.Id, x.Path }).ToListAsync(ct);
+            var sourceIds = sourceItems
+                .Where(x => x.Id == job.DavItemId || FilenameUtil.IsVideoFile(x.Path))
+                .Select(x => x.Id).ToList();
             var paths = scan.Links.Where(x => sourceIds.Contains(x.DavItemId)).Select(x => x.LinkPath).ToHashSet(StringComparer.Ordinal);
             if (paths.Count == 0)
-                throw new InvalidOperationException(HealthCheckLinkFilter.Distrust(scan) is { } doubt
+            {
+                if (HealthCheckLinkFilter.Distrust(scan) is { } doubt)
                     // An unmounted library folder hides its links; do not call the file unlinked.
-                    ? $"{LibraryScanDoubtMessage}: {doubt}.{RetryNote(job)}"
-                    : $"{NoLibraryLinkMessage} Arr recovery needs a matching imported movie or episode.{RetryNote(job)}");
+                    throw new InvalidOperationException($"{LibraryScanDoubtMessage}: {doubt}.{RetryNote(job)}");
+                if (job.Automatic)
+                {
+                    var attempts = _unlinkedAutoRetries.AddOrUpdate(job.DavItemId, 1, (_, count) => count + 1);
+                    if (attempts >= MaxUnlinkedAutoRetries)
+                    {
+                        _unlinkedAutoRetries.TryRemove(job.DavItemId, out _);
+                        throw new InvalidOperationException(
+                            $"{NoLibraryLinkExhaustedMessage} Arr recovery needs a matching imported movie or episode.");
+                    }
+                }
+                throw new InvalidOperationException($"{NoLibraryLinkMessage} Arr recovery needs a matching imported movie or episode.{RetryNote(job)}");
+            }
             var matches = new List<(HealthRecoveryArrClient Client, Target Target)>();
             foreach (var client in Clients())
                 matches.AddRange((await client.ResolveAsync(paths, ct)).Select(t => (client, t)));
             if (matches.Count == 0)
-                throw new InvalidOperationException("No Arr file matches the library path. Check that nzbdavex and Arr use the same library paths.");
+            {
+                var orderedPaths = paths.Order(StringComparer.Ordinal).ToArray();
+                var sample = orderedPaths.Length == 1
+                    ? orderedPaths[0]
+                    : $"{orderedPaths[0]} (+{orderedPaths.Length - 1} more)";
+                throw new InvalidOperationException(
+                    $"No Arr file matches the library path `{sample}`. It may be a leftover link, or nzbdavex and Arr may use different library paths.");
+            }
             if (matches.Select(m => (m.Client.Kind, m.Client.Host)).Distinct().Count() != 1
                 || matches.Select(m => m.Target.LinkPath).Distinct().Count() != matches.Count
                 || !paths.SetEquals(matches.Select(m => m.Target.LinkPath)))
@@ -327,6 +501,8 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
                 return;
             }
         }
+        _unlinkedAutoRetries.TryRemove(job.DavItemId, out _);
+        _transientArrAutoRetries.TryRemove(job.DavItemId, out _);
         job.ArrHost = arr.Host; job.ArrKind = arr.Kind;
         job.TargetJson = JsonSerializer.Serialize(target);
         job.ExcludedTitlesJson = JsonSerializer.Serialize(excluded.Distinct().ToArray());
@@ -378,7 +554,8 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
         ? Number(record, "movieId") == target.MediaId
         : Number(record, "seriesId") == target.MediaId && target.EpisodeIds.Contains(Number(record, "episodeId"));
 
-    internal async Task MonitorAsync(DavDatabaseContext db, HealthRecovery job, CancellationToken ct)
+    internal async Task MonitorAsync(DavDatabaseContext db, HealthRecovery job, CancellationToken ct,
+        Func<CancellationToken, Task<LibraryLinkScanner.ScanResult>>? scanOverride = null)
     {
         var arr = Clients().SingleOrDefault(c => c.Host == job.ArrHost && c.Kind == job.ArrKind)
             ?? throw new InvalidOperationException("The original Arr connection is unavailable. Restore it to track this replacement.");
@@ -408,6 +585,8 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
             .Select(h => Text(h, "downloadId")).OfType<string>().Where(id => id.Length > 0)
             .Append(job.DownloadId).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var failedIds = history.Where(h => Text(h, "eventType") == "downloadFailed")
+            .Select(h => Text(h, "downloadId")).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var ignoredIds = history.Where(h => Text(h, "eventType") == "downloadIgnored")
             .Select(h => Text(h, "downloadId")).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
         var localIds = downloadIds.Select(id => Guid.TryParse(id, out var parsed) ? (Guid?)parsed : null)
             .OfType<Guid>().ToArray();
@@ -449,12 +628,25 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
                 await SetState(db, job, "Partial", "The earlier file replacement imported, but replacement of the original NZB is not confirmed. Start a scope-matched recovery.", ct);
                 return;
             }
-            var scan = _scan is not null ? await _scan(ct) : await LibraryLinkScanner.ScanAsync(config, cancellationToken: ct);
-            var sourceIds = target.DeleteBeforeSearch && job.Scope == "Episode"
-                ? (target.SourceItemIds ?? [job.DavItemId]).ToList()
-                : (await db.Items.Where(x => x.NzbBlobId == job.SourceNzbId && x.HistoryItemId == null)
-                    .Select(x => x.Id).ToListAsync(ct)).Concat(target.SourceItemIds ?? []).Append(job.DavItemId).Distinct().ToList();
-            if (!scan.IsComplete || scan.Links.Any(link => sourceIds.Contains(link.DavItemId)))
+            var scan = scanOverride is not null ? await scanOverride(ct)
+                : _scan is not null ? await _scan(ct) : await LibraryLinkScanner.ScanAsync(config, cancellationToken: ct);
+            List<Guid> retiredIds;
+            List<Guid> checkedLinkIds;
+            if (target.DeleteBeforeSearch && job.Scope == "Episode")
+            {
+                retiredIds = (target.SourceItemIds ?? [job.DavItemId]).ToList();
+                checkedLinkIds = retiredIds;
+            }
+            else
+            {
+                var allSourceItems = await db.Items.Where(x => x.NzbBlobId == job.SourceNzbId && x.HistoryItemId == null)
+                    .Select(x => new { x.Id, x.Path }).ToListAsync(ct);
+                retiredIds = allSourceItems.Select(x => x.Id)
+                    .Concat(target.SourceItemIds ?? []).Append(job.DavItemId).Distinct().ToList();
+                checkedLinkIds = allSourceItems.Where(x => FilenameUtil.IsVideoFile(x.Path)).Select(x => x.Id)
+                    .Concat(target.SourceItemIds ?? []).Append(job.DavItemId).Distinct().ToList();
+            }
+            if (!scan.IsComplete || scan.Links.Any(link => checkedLinkIds.Contains(link.DavItemId)))
             {
                 await SetState(db, job, "Attention", "Arr reports import, but library links still depend on the original selected files or could not be checked. Recovery is not confirmed.", ct);
                 return;
@@ -465,16 +657,19 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
                 : target.SeasonPack
                 ? "All replacement season episodes verified and imported. No library links depend on the original NZB; it is retired from health checking, not marked healthy."
                 : "Same-scope replacement verified and imported. No library links depend on the original NZB; it is retired from health checking, not marked healthy.", ct);
-            await db.HealthCheckJobs.Where(x => sourceIds.Contains(x.DavItemId) && x.State == "Pending")
+            await db.HealthCheckJobs.Where(x => retiredIds.Contains(x.DavItemId) && x.State == "Pending")
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, "Cancelled")
                     .SetProperty(x => x.Message, "Selected original files replaced.").SetProperty(x => x.Revision, x => x.Revision + 1), ct);
             // Keep the replacement outcome attached to historical failures even
             // if normal cleanup later removes the old mounted files/NZB metadata.
-            await db.HealthCheckResults.Where(x => sourceIds.Contains(x.DavItemId)
+            await db.HealthCheckResults.Where(x => retiredIds.Contains(x.DavItemId)
                     && x.Result == HealthCheckResult.HealthResult.Unhealthy)
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.RepairStatus, HealthCheckResult.RepairAction.Replaced), ct);
-            await db.Items.Where(x => sourceIds.Contains(x.Id) && x.HistoryItemId == null)
+            await db.Items.Where(x => retiredIds.Contains(x.Id) && x.HistoryItemId == null)
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.NextHealthCheck, (DateTimeOffset?)null), ct);
+            if (job.SourceNzbId is { } replacedBlobId)
+                await db.Database.ExecuteSqlInterpolatedAsync(
+                    $"INSERT OR IGNORE INTO NzbBlobCleanupItems (Id) VALUES ({replacedBlobId})", ct);
             await transaction.CommitAsync(ct);
             return;
         }
@@ -482,9 +677,13 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
         var records = queue.Records.Where(r => r.DownloadId is not null && downloadIds.Contains(r.DownloadId)
             && !failedIds.Contains(r.DownloadId)).ToArray();
         var blocked = records.Any(r => r.TrackedDownloadStatus is "warning" or "error");
-        var overdue = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - job.SubmittedAt > TimeSpan.FromHours(1).TotalMilliseconds;
-        await SetState(db, job, blocked || overdue ? "Attention" : "Monitoring", blocked
+        var allRemovedOrIgnored = records.Length == 0 && ignoredIds.Count > 0
+            && downloadIds.All(id => failedIds.Contains(id) || ignoredIds.Contains(id));
+        var overdue = _utcNow().ToUnixTimeMilliseconds() - job.SubmittedAt > TimeSpan.FromHours(1).TotalMilliseconds;
+        await SetState(db, job, blocked || allRemovedOrIgnored || overdue ? "Attention" : "Monitoring", blocked
             ? "Arr needs attention before importing a replacement. Review its queue; recovery continues to follow Arr's retries."
+            : allRemovedOrIgnored
+                ? "The replacement download was removed or ignored in Arr without completing the repair. Review Arr and trigger a new search if needed."
             : overdue ? "Verified replacement import is not confirmed yet. Recovery continues to follow Arr; check its queue and failed-download settings."
             : failedIds.Count > 0 && records.Length == 0
                 ? "A replacement failed. Waiting for Arr's failed-download handling to choose another release; recovery remains active."
@@ -495,6 +694,7 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
 
     private static async Task SetState(DavDatabaseContext db, HealthRecovery job, string state, string message, CancellationToken ct)
     {
+        if (job.State == state && job.Message == message && !db.ChangeTracker.HasChanges()) return;
         job.State = state; job.Message = message; job.Revision++;
         await db.SaveChangesAsync(ct);
     }

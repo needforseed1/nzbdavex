@@ -46,6 +46,8 @@ public sealed class HealthRecheckCoordinator(
             if (_activeRun == runId) _activeCancellation?.Cancel();
     }
 
+    public bool IsAutomaticEnabled => HealthCheckOptions.Read(config).Enabled;
+
     public string? PauseReason(bool manual, bool overrideWindow, HealthCheckOptions? options = null)
     {
         options ??= HealthCheckOptions.Read(config);
