@@ -1,8 +1,16 @@
 # AIOStreams completion-manifest overlay
 
-A small, independent patch for stock AIOStreams. It removes recursive WebDAV
-file discovery after a freshly imported nzbdavex job completes. It does **not**
-change health verification, download timeouts, file selection, streaming, or
+Small, independent patches for stock AIOStreams:
+
+- **Completion manifest.** Removes recursive WebDAV file discovery after a
+  freshly imported nzbdavex job completes.
+- **Proxy upstream cleanup.** When a player cancels a proxied request before
+  nzbdavex has answered, stock AIOStreams skips the pipe but never closes the
+  upstream response (`bodyTimeout: 0`). The nzbdavex request then stays open at
+  0 B/s until AIOStreams restarts. The patch destroys any unconsumed upstream
+  body when the proxy handler exits.
+
+Neither changes health verification, download timeouts, file selection, or
 sports-query behavior.
 
 ## Build
@@ -11,12 +19,13 @@ From the nzbdavex repository root:
 
 ```sh
 docker build -f integrations/aiostreams/Dockerfile \
-  -t local/aiostreams:v2.34.0-davex-manifest.1 .
+  -t local/aiostreams:v2.36.0-davex-manifest.2 .
 ```
 
-The default base is stock v2.34.0 pinned by digest. Only two runtime files differ:
-`packages/core/dist/debrid/usenet-stream-base.js` and the new
-`packages/core/dist/debrid/nzbdav-manifest.js`. Nothing is built from the dirty
+The default base is stock v2.36.0 pinned by digest. Only three runtime files differ:
+`packages/core/dist/debrid/usenet-stream-base.js`, the new
+`packages/core/dist/debrid/nzbdav-manifest.js`, and
+`packages/server/dist/routes/api/proxy.js`. Nothing is built from the dirty
 sports fork. Tests and throwaway test configuration are not copied into the
 final image. Node 22.13+ is needed to run the local patcher/unit tests; the Docker
 build supplies its own toolchain.
@@ -25,6 +34,9 @@ The build runs manifest validation tests and integration tests against the real
 upstream adapter/dependencies. These cover the completion gate, failed health,
 legacy fallback, public URLs/auth, and season-pack episode selection. Tests use
 fake SAB/DAV responses and do not contact NNTP providers or mount production data.
+A proxy test mounts upstream's real proxy route in front of a local endless
+stream and checks that the upstream socket closes when the client disconnects,
+both before upstream headers and mid-body.
 
 ## Updating upstream
 
@@ -34,7 +46,7 @@ fake SAB/DAV responses and do not contact NNTP providers or mount production dat
    ```sh
    docker build -f integrations/aiostreams/Dockerfile \
      --build-arg AIOSTREAMS_IMAGE=ghcr.io/viren070/aiostreams:vVERSION@sha256:DIGEST \
-     -t local/aiostreams:vVERSION-davex-manifest.1 .
+     -t local/aiostreams:vVERSION-davex-manifest.2 .
    ```
 
 3. Exact patch anchors must match once. An already patched input, missing seam,
@@ -53,6 +65,8 @@ same seams to a fresh upstream source file:
 ```sh
 node integrations/aiostreams/apply-patch.mjs --source \
   /path/to/AIOStreams/packages/core/src/debrid/usenet-stream-base.ts
+node integrations/aiostreams/apply-patch.mjs --proxy-source \
+  /path/to/AIOStreams/packages/server/src/routes/api/proxy.ts
 ```
 
 This also installs the typed helper beside it. Review the diff, run the upstream
@@ -104,5 +118,5 @@ The nzbdavex half is deployed to Unraid on request. AIOStreams runs on core01.
 Its NzbDAV service must point at that Unraid backend to use the fast path; neither
 this overlay nor deployment scripts rewrite service URLs or proxy routing.
 A still-unpatched core01 nzbdavex continues to work via ordinary DAV fallback.
-Rollback of this overlay alone is an image change back to stock v2.34.0; the
+Rollback of this overlay alone is an image change back to stock v2.36.0; the
 extension adds no database migrations or persisted AIOStreams configuration.

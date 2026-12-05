@@ -35,8 +35,35 @@ export function patchAdapter(original, typescript = false) {
   return text;
 }
 
+/**
+ * Upstream's proxy route skips the pipe when the client left before upstream
+ * headers arrived, but never destroys the unread body. With bodyTimeout 0 that
+ * upstream response then stays open, stalled, until the process restarts.
+ */
+export function patchProxyRoute(original) {
+  const anchor = /^([ \t]*)\/\/ Ends this request only; the session idles out on its own\.$/m;
+  const matches = original.match(new RegExp(anchor.source, 'gm')) ?? [];
+  if (matches.length !== 1) throw new Error(`Upstream drift: expected one proxy finally anchor (${matches.length} found)`);
+  return original.replace(anchor, (line, pad) => [
+    `${pad}// nzbdavex: release an upstream body no pipe consumed (client left before headers).`,
+    `${pad}if (upstreamResponse?.body && !upstreamResponse.body.destroyed) {`,
+    `${pad}  upstreamResponse.body.on('error', () => {});`,
+    `${pad}  upstreamResponse.body.destroy();`,
+    `${pad}}`,
+    line,
+  ].join('\n'));
+}
+
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const [mode, target] = process.argv.slice(2);
+  if (mode === '--proxy-source' || mode === '--proxy-dist') {
+    if (!target) throw new Error('Usage: apply-patch.mjs --proxy-source|--proxy-dist /path/to/routes/api/proxy.ts|js');
+    const original = readFileSync(target, 'utf8');
+    if (original.includes('nzbdavex: release an upstream body')) throw new Error('Already patched; use a fresh upstream file');
+    writeFileSync(target, patchProxyRoute(original));
+    console.log('Applied nzbdavex proxy upstream cleanup (' + mode.slice(8) + ')');
+    process.exit(0);
+  }
   if (!['--source', '--dist'].includes(mode) || !target) throw new Error('Usage: apply-patch.mjs --source|--dist /path/to/usenet-stream-base.ts|js');
   const typescript = mode === '--source';
   const original = readFileSync(target, 'utf8');
