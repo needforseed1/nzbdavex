@@ -18,6 +18,7 @@ public class RemoveFromQueueRequest()
         {
             NzoIds = NzoIdsFromQueryParam(httpContext)
                 .Concat(await NzoIdsFromRequestBody(httpContext, cancellationToken).ConfigureAwait(false))
+                .Distinct()
                 .ToList(),
             CancellationToken = cancellationToken
         };
@@ -25,7 +26,15 @@ public class RemoveFromQueueRequest()
 
     private static IEnumerable<Guid> NzoIdsFromQueryParam(HttpContext httpContext)
     {
-        return httpContext.GetQueryParamValues("value").Select(Guid.Parse);
+        foreach (var raw in httpContext.GetQueryParamValues("value"))
+        {
+            foreach (var token in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (!Guid.TryParse(token, out var id))
+                    throw new BadHttpRequestException($"Invalid nzo_id value: '{token}'.");
+                yield return id;
+            }
+        }
     }
 
     private static async Task<List<Guid>> NzoIdsFromRequestBody(HttpContext httpContext, CancellationToken ct)

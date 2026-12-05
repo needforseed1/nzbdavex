@@ -274,50 +274,63 @@ public sealed class DavDatabaseClient(DavDatabaseContext ctx)
 
     public async Task RemoveHistoryItemsAsync(List<Guid> ids, bool deleteFiles, CancellationToken ct = default)
     {
-        // Capture group keys before delete so we can cascade-clean orphaned watchdog
-        // attempts below. Done up front because the deleteFiles=false path doesn't
-        // load the HistoryItem rows otherwise.
-        var groupKeys = await Ctx.HistoryItems
-            .Where(x => ids.Contains(x.Id) && x.ContentGroupKey != null)
-            .Select(x => x.ContentGroupKey!)
-            .Distinct()
-            .ToListAsync(ct).ConfigureAwait(false);
+        var distinctIds = ids.Distinct().ToList();
+        if (distinctIds.Count == 0) return;
 
+        var existingCleanupIds = (await Ctx.HistoryCleanupItems.AsNoTracking()
+            .Where(x => distinctIds.Contains(x.Id))
+            .Select(x => x.Id)
+            .ToListAsync(ct).ConfigureAwait(false)).ToHashSet();
+
+        var results = await (
+            from h in Ctx.HistoryItems
+            where distinctIds.Contains(h.Id)
+            join d in Ctx.Items on h.DownloadDirId equals d.Id into items
+            from d in items.DefaultIfEmpty()
+            select new { HistoryItem = h, DavItem = d }
+        ).ToListAsync(ct).ConfigureAwait(false);
+
+        if (results.Count == 0) return;
+
+        var groupKeys = results
+            .Where(r => r.HistoryItem.ContentGroupKey != null)
+            .Select(r => r.HistoryItem.ContentGroupKey!)
+            .Distinct()
+            .ToList();
+
+        var historyItems = results.Select(r => r.HistoryItem).DistinctBy(x => x.Id).ToList();
         if (deleteFiles)
         {
-            var results = await (
-                from h in Ctx.HistoryItems
-                where ids.Contains(h.Id)
-                join d in Ctx.Items on h.DownloadDirId equals d.Id into items
-                from d in items.DefaultIfEmpty()
-                select new { HistoryItem = h, DavItem = d }
-            ).ToListAsync(ct).ConfigureAwait(false);
+            // Only completed history items own mounted directories; never let
+            // a failed (e.g. legacy duplicate) history row delete another job's folder.
+            var davItems = results
+                .Where(r => r.HistoryItem.DownloadStatus == HistoryItem.DownloadStatusOption.Completed
+                            && r.DavItem != null
+                            && (r.DavItem.HistoryItemId == null || r.DavItem.HistoryItemId == r.HistoryItem.Id))
+                .Select(r => r.DavItem!)
+                .DistinctBy(x => x.Id)
+                .ToList();
+            if (davItems.Count > 0)
+                Ctx.Items.RemoveRange(davItems);
+        }
 
-            var historyItems = results.Select(r => r.HistoryItem).ToList();
-            var davItems = results.Where(r => r.DavItem != null).Select(r => r.DavItem!).ToList();
-            Ctx.Items.RemoveRange(davItems);
-            Ctx.HistoryItems.RemoveRange(historyItems);
-            Ctx.HistoryCleanupItems.AddRange(historyItems.Select(x => new HistoryCleanupItem
+        Ctx.HistoryItems.RemoveRange(historyItems);
+        var cleanupRows = historyItems
+            .Where(x => !existingCleanupIds.Contains(x.Id))
+            .Select(x => new HistoryCleanupItem
             {
                 Id = x.Id,
-                DeleteMountedFiles = deleteFiles
-            }));
-        }
-        else
-        {
-            Ctx.HistoryItems.RemoveRange(ids.Select(id => new HistoryItem() { Id = id }));
-            Ctx.HistoryCleanupItems.AddRange(ids.Select(x => new HistoryCleanupItem
-            {
-                Id = x,
-                DeleteMountedFiles = deleteFiles
-            }));
-        }
+                DeleteMountedFiles = deleteFiles && x.DownloadStatus == HistoryItem.DownloadStatusOption.Completed,
+            })
+            .ToList();
+        if (cleanupRows.Count > 0)
+            Ctx.HistoryCleanupItems.AddRange(cleanupRows);
 
         await CascadeWatchdogEntriesAsync(
             queueItemIds: [],
             contentGroupKeys: groupKeys,
             ct: ct,
-            excludeHistoryIds: ids).ConfigureAwait(false);
+            excludeHistoryIds: distinctIds).ConfigureAwait(false);
     }
 
     private class FileSizeResult

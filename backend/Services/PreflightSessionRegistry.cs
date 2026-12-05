@@ -10,11 +10,28 @@ public class PreflightSessionRegistry
     {
         var key = MakeKey(profileToken, type, id);
         var cts = new CancellationTokenSource();
-        var prior = _sessions.AddOrUpdate(key, _ => cts, (_, _) => cts);
-        if (!ReferenceEquals(prior, cts))
+        CancellationTokenSource? prior = null;
+        while (true)
         {
+            if (_sessions.TryGetValue(key, out var existing))
+            {
+                if (_sessions.TryUpdate(key, cts, existing))
+                {
+                    prior = existing;
+                    break;
+                }
+            }
+            else if (_sessions.TryAdd(key, cts))
+            {
+                break;
+            }
+        }
+
+        if (prior is not null)
+        {
+            // Only cancel the superseded session; its own Session.Dispose()
+            // handles disposal once the worker unwinds.
             try { prior.Cancel(); } catch (ObjectDisposedException) { }
-            prior.Dispose();
         }
         return new Session(this, key, cts);
     }

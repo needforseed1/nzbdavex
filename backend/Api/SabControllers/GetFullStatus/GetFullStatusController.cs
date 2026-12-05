@@ -13,11 +13,14 @@ public class GetFullStatusController(
     protected override Task<IActionResult> Handle()
     {
         // mimic sabnzbd fullstatus
+        var completeDir = configManager.GetImportStrategy() == "strm"
+            ? configManager.GetStrmCompletedDownloadDir()
+            : Path.Join(configManager.GetRcloneMountDir(), DavItem.SymlinkFolder.Name);
         var status = new GetFullStatusResponse()
         {
             Status = new GetFullStatusResponse.FullStatusObject()
             {
-                CompleteDir = Path.Join(configManager.GetRcloneMountDir(), DavItem.SymlinkFolder.Name),
+                CompleteDir = completeDir,
             }
         };
 

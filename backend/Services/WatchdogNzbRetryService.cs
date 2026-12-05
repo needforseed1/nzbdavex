@@ -27,7 +27,8 @@ public sealed class WatchdogNzbRetryService(
         string? Indexer,
         string Category,
         long Size,
-        long CreatedAtUnix);
+        long CreatedAtUnix,
+        string? FileName = null);
 
     public sealed record Resolution(WatchdogEntry Entry, IReadOnlyList<Match> Matches);
     public sealed record RetryResult(Guid QueueItemId, bool Existing);
@@ -43,14 +44,14 @@ public sealed class WatchdogNzbRetryService(
         {
             evidence.AddRange(await dbClient.Ctx.QueueItems.AsNoTracking()
                 .Where(x => x.Id == directId)
-                .Select(x => new Evidence(x.Id, true, "Queue", x.JobName, x.IndexerName,
+                .Select(x => new Evidence(x.Id, true, "Queue", x.JobName, x.FileName, x.IndexerName,
                     x.Category, x.TotalSegmentBytes, x.CreatedAt))
                 .ToListAsync(ct).ConfigureAwait(false));
             evidence.AddRange(await dbClient.Ctx.HistoryItems.AsNoTracking()
                 .Where(x => x.Id == directId && x.NzbBlobId != null)
                 .Select(x => new Evidence(x.NzbBlobId!.Value, true,
                     x.DownloadStatus == HistoryItem.DownloadStatusOption.Completed ? "Completed history" : "Failed history",
-                    x.JobName, x.IndexerName, x.Category, x.TotalSegmentBytes, x.CreatedAt))
+                    x.JobName, x.FileName, x.IndexerName, x.Category, x.TotalSegmentBytes, x.CreatedAt))
                 .ToListAsync(ct).ConfigureAwait(false));
         }
 
@@ -58,14 +59,14 @@ public sealed class WatchdogNzbRetryService(
         {
             evidence.AddRange(await dbClient.Ctx.QueueItems.AsNoTracking()
                 .Where(x => x.ContentGroupKey == entry.ContentGroupKey)
-                .Select(x => new Evidence(x.Id, false, "Queue", x.JobName, x.IndexerName,
+                .Select(x => new Evidence(x.Id, false, "Queue", x.JobName, x.FileName, x.IndexerName,
                     x.Category, x.TotalSegmentBytes, x.CreatedAt))
                 .ToListAsync(ct).ConfigureAwait(false));
             evidence.AddRange(await dbClient.Ctx.HistoryItems.AsNoTracking()
                 .Where(x => x.ContentGroupKey == entry.ContentGroupKey && x.NzbBlobId != null)
                 .Select(x => new Evidence(x.NzbBlobId!.Value, false,
                     x.DownloadStatus == HistoryItem.DownloadStatusOption.Completed ? "Completed history" : "Failed history",
-                    x.JobName, x.IndexerName, x.Category, x.TotalSegmentBytes, x.CreatedAt))
+                    x.JobName, x.FileName, x.IndexerName, x.Category, x.TotalSegmentBytes, x.CreatedAt))
                 .ToListAsync(ct).ConfigureAwait(false));
         }
 
@@ -87,7 +88,8 @@ public sealed class WatchdogNzbRetryService(
                 best.Indexer,
                 best.Category,
                 best.Size,
-                new DateTimeOffset(DateTime.SpecifyKind(best.CreatedAt, DateTimeKind.Local)).ToUnixTimeSeconds()));
+                new DateTimeOffset(DateTime.SpecifyKind(best.CreatedAt, DateTimeKind.Local)).ToUnixTimeSeconds(),
+                best.FileName));
         }
 
         return new Resolution(entry, matches
@@ -133,7 +135,7 @@ public sealed class WatchdogNzbRetryService(
                 ?? throw new WatchdogRetryUnavailableException("The saved NZB is no longer available.");
             var request = new AddFileRequest
             {
-                FileName = EnsureNzbExtension(selected.Title),
+                FileName = EnsureNzbExtension(string.IsNullOrWhiteSpace(selected.FileName) ? selected.Title : selected.FileName),
                 ContentType = "application/x-nzb",
                 NzbFileStream = blob,
                 Category = selected.Category,
@@ -146,7 +148,7 @@ public sealed class WatchdogNzbRetryService(
             };
             var controller = new AddFileController(httpContext, dbClient, queueManager, configManager, websocketManager);
             var response = await controller.AddFileAsync(request).ConfigureAwait(false);
-            return new RetryResult(Guid.Parse(response.NzoIds.Single()), false);
+            return new RetryResult(Guid.Parse(response.NzoIds.Single()), response.AlreadyQueued);
         }
         catch (FileNotFoundException)
         {
@@ -195,7 +197,7 @@ public sealed class WatchdogNzbRetryService(
         return a.Length > 0 && a == b;
     }
 
-    private sealed record Evidence(Guid BlobId, bool Direct, string SourceStatus, string Title,
+    private sealed record Evidence(Guid BlobId, bool Direct, string SourceStatus, string Title, string FileName,
         string? Indexer, string Category, long Size, DateTime CreatedAt);
 }
 

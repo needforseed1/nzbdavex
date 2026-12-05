@@ -161,6 +161,11 @@ public class PreflightOrchestrator(
                     if (!resp.IsSuccessStatusCode) return null;
                     return await resp.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
                 }
+                catch (OperationCanceledException) when (!innerCt.IsCancellationRequested)
+                {
+                    Log.Debug("Preflight NZB fetch timed out for {Url}", c.NzbUrl);
+                    return null;
+                }
                 catch (Exception e) when (!e.IsCancellationException())
                 {
                     Log.Debug("Preflight NZB fetch failed for {Url}: {Message}", c.NzbUrl, e.Message);

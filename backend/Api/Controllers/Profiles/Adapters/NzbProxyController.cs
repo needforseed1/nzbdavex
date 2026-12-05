@@ -64,11 +64,19 @@ public class NzbProxyController(
                 var client = ProxyHttpClientPool.GetClient(candidate.ProxyUrl);
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(innerCt);
                 cts.CancelAfter(fetchTimeout);
-                using var resp = await client
-                    .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token)
-                    .ConfigureAwait(false);
-                if (!resp.IsSuccessStatusCode) return null;
-                return await resp.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
+                try
+                {
+                    using var resp = await client
+                        .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token)
+                        .ConfigureAwait(false);
+                    if (!resp.IsSuccessStatusCode) return null;
+                    return await resp.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException e) when (!innerCt.IsCancellationRequested)
+                {
+                    throw new TimeoutException(
+                        $"Timed out fetching NZB from indexer after {fetchTimeout.TotalSeconds:0.#}s.", e);
+                }
             }, HttpContext.RequestAborted).ConfigureAwait(false);
         }
         catch (IndexerDownloadLimitException e)
@@ -78,9 +86,14 @@ public class NzbProxyController(
             return StatusCode(429,
                 "The source indexer's configured NZB download limit has been reached.");
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
         {
             return new EmptyResult();
+        }
+        catch (Exception e) when (e is TimeoutException or OperationCanceledException)
+        {
+            Log.Debug(e, "NZB proxy fetch timed out for {Url}", candidate.NzbUrl);
+            return StatusCode(504, "Timed out fetching NZB from source indexer.");
         }
         catch (Exception e)
         {
@@ -93,15 +106,13 @@ public class NzbProxyController(
             return StatusCode(502, "Source indexer failed to return the NZB.");
         }
 
-        Response.Headers["Content-Disposition"] =
-            $"attachment; filename=\"{SanitizeFileName(candidate.Title)}.nzb\"";
-        return File(bytes, "application/x-nzb");
+        return File(bytes, "application/x-nzb", $"{SanitizeFileName(candidate.Title)}.nzb");
     }
 
     private static string SanitizeFileName(string name)
     {
         var invalid = Path.GetInvalidFileNameChars();
-        var clean = new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim();
+        var clean = new string(name.Select(c => char.IsControl(c) || invalid.Contains(c) ? '_' : c).ToArray()).Trim();
         return string.IsNullOrEmpty(clean) ? "untitled" : clean;
     }
 

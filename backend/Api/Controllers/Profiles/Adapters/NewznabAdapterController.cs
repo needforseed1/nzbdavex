@@ -38,7 +38,7 @@ public class NewznabAdapterController(
         var op = (type ?? "").ToLowerInvariant();
         if (op is "" or "caps")
         {
-            return Content(BuildCapsXml(GetAdvertisedLimit()), "application/xml", Encoding.UTF8);
+            return Content(BuildCapsXml(GetAdvertisedLimit(profile)), "application/xml", Encoding.UTF8);
         }
 
         var ct = HttpContext.RequestAborted;
@@ -59,26 +59,40 @@ public class NewznabAdapterController(
         }
         else
         {
-            return Content(BuildFeedXml(profile, baseUrl, token, Array.Empty<NewznabResult>()), "application/xml", Encoding.UTF8);
+            var emptyType = op == "tvsearch" ? "series" : "movie";
+            return Content(BuildFeedXml(profile, baseUrl, token, Array.Empty<NewznabResult>(), emptyType, 0, 0),
+                "application/xml", Encoding.UTF8);
         }
 
         if (result is null) return NotFound();
 
-        var feedItems = result.Candidates
+        var allFeedItems = result.Candidates
             .Select((c, i) => new NewznabResult(c, result.PlayTokens[i]))
             .ToList();
+        var effectiveOffset = Math.Max(0, offset ?? 0);
+        var pagedItems = allFeedItems.Skip(effectiveOffset);
+        if (limit is int l && l > 0)
+            pagedItems = pagedItems.Take(l);
+        var feedItems = pagedItems.ToList();
 
-        return Content(BuildFeedXml(profile, baseUrl, token, feedItems), "application/xml", Encoding.UTF8);
+        return Content(
+            BuildFeedXml(profile, baseUrl, token, feedItems, result.Type, effectiveOffset, allFeedItems.Count),
+            "application/xml", Encoding.UTF8);
     }
 
-    // Advertise the largest result count this instance can actually return (the global default,
-    // raised by any per-indexer override) so downstream clients don't cap themselves below it.
-    private int GetAdvertisedLimit()
+    // Advertise the largest result count this profile can actually return (the global default,
+    // raised by any enabled profile indexer's override) so downstream clients don't cap themselves below it.
+    private int GetAdvertisedLimit(ProfileConfig.Profile profile)
     {
         var cfg = configManager.GetIndexerConfig();
         var globalLimit = cfg.SearchResultLimit is int g && g > 0 ? g : IndexerConfig.DefaultSearchResultLimit;
-        return cfg.Indexers.Aggregate(globalLimit, (max, i) =>
-            i.SearchResultLimit is int p && p > max ? p : max);
+        var allowedIds = profile.IndexerIds is { Count: > 0 }
+            ? new HashSet<string>(profile.IndexerIds, StringComparer.OrdinalIgnoreCase)
+            : null;
+        return cfg.Indexers
+            .Where(i => i.Enabled && (allowedIds is null || allowedIds.Contains(i.Id)))
+            .Aggregate(globalLimit, (max, i) =>
+                i.SearchResultLimit is int p && p > max ? p : max);
     }
 
     private static string BuildCapsXml(int limit)
@@ -120,8 +134,16 @@ public class NewznabAdapterController(
         ProfileConfig.Profile profile,
         string baseUrl,
         string token,
-        IReadOnlyList<NewznabResult> items)
+        IReadOnlyList<NewznabResult> items,
+        string contentType,
+        int offset,
+        int total)
     {
+        var isSeries = string.Equals(contentType, "series", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(contentType, "season", StringComparison.OrdinalIgnoreCase);
+        var categoryName = isSeries ? "TV" : "Movies";
+        var categoryId = isSeries ? "5000" : "2000";
+
         var channel = new XElement("channel",
             new XElement("title", $"NzbDav Search Profile: {profile.Name}"),
             new XElement("description", "Newznab adapter for a NzbDav Search Profile"),
@@ -133,8 +155,8 @@ public class NewznabAdapterController(
                 new XAttribute("rel", "self"),
                 new XAttribute("type", "application/rss+xml")),
             new XElement(Newznab + "response",
-                new XAttribute("offset", "0"),
-                new XAttribute("total", items.Count.ToString())));
+                new XAttribute("offset", offset.ToString()),
+                new XAttribute("total", total.ToString())));
 
         foreach (var r in items)
         {
@@ -145,14 +167,14 @@ public class NewznabAdapterController(
                 new XElement("link", nzbUrl),
                 new XElement("comments", string.Empty),
                 new XElement("pubDate", (r.Candidate.Posted ?? DateTimeOffset.UtcNow).ToString("R")),
-                new XElement("category", "Movies"),
+                new XElement("category", categoryName),
                 new XElement("description", r.Candidate.Title),
                 new XElement("enclosure",
                     new XAttribute("url", nzbUrl),
                     new XAttribute("length", r.Candidate.Size.ToString()),
                     new XAttribute("type", "application/x-nzb")),
                 new XElement(Newznab + "attr", new XAttribute("name", "size"), new XAttribute("value", r.Candidate.Size.ToString())),
-                new XElement(Newznab + "attr", new XAttribute("name", "category"), new XAttribute("value", "2000")));
+                new XElement(Newznab + "attr", new XAttribute("name", "category"), new XAttribute("value", categoryId)));
 
             if (r.Candidate.Grabs.HasValue)
                 item.Add(new XElement(Newznab + "attr",

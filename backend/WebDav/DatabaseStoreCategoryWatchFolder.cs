@@ -57,10 +57,17 @@ public class DatabaseStoreCategoryWatchFolder(
             CancellationToken = request.CancellationToken
         };
         var response = await controller.AddFileAsync(addFileRequest).ConfigureAwait(false);
+        var nzoId = Guid.Parse(response.NzoIds[0]);
         var queueItem = dbClient.Ctx.ChangeTracker
             .Entries<QueueItem>()
             .Select(x => x.Entity)
-            .First(x => x.Id.ToString() == response.NzoIds[0]);
+            .FirstOrDefault(x => x.Id == nzoId)
+            ?? await dbClient.Ctx.QueueItems
+                .AsNoTracking()
+                .FirstOrDefaultAsync(x => x.Id == nzoId, request.CancellationToken)
+                .ConfigureAwait(false);
+        if (queueItem is null)
+            return new StoreItemResult(DavStatusCode.Conflict);
         return new StoreItemResult(DavStatusCode.Created, new DatabaseStoreQueueItem(queueItem, dbClient));
     }
 

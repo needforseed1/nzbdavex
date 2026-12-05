@@ -43,14 +43,18 @@ public class JsonSearchController(
             return BadRequest(new { error = "type and id are required (type=movie|series, id=tt1234567)." });
         }
 
-        if (type.Equals("series", StringComparison.OrdinalIgnoreCase)
-            && season.HasValue && episode.HasValue
-            && !id.Contains(':'))
+        var normalizedType = type.Trim().ToLowerInvariant();
+        var normalizedId = id.Trim();
+        if (normalizedType == "series" && season.HasValue && episode.HasValue)
         {
-            id = $"{id}:{season.Value}:{episode.Value}";
+            var parts = normalizedId.Split(':');
+            var needsSeasonEpisode = parts.Length == 1
+                || (parts.Length == 2 && !parts[0].StartsWith("tt", StringComparison.OrdinalIgnoreCase));
+            if (needsSeasonEpisode)
+                normalizedId = $"{normalizedId}:{season.Value}:{episode.Value}";
         }
 
-        result = await searchService.SearchByImdbAsync(token, type, id, ct, q).ConfigureAwait(false);
+        result = await searchService.SearchByImdbAsync(token, normalizedType, normalizedId, ct, q).ConfigureAwait(false);
 
         if (result is null) return NotFound();
 

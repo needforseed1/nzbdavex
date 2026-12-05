@@ -163,6 +163,8 @@ public class QueueManager : IDisposable
             {
                 _retryAttempts.TryRemove(id, out _);
                 _unverifiableAttempts.TryRemove(id, out _);
+                _providerUsageTracker.Clear(id);
+                _sourceTracker.ConsumeIsProfileFlow(id);
             }
         }).ConfigureAwait(false);
     }

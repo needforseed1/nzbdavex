@@ -28,8 +28,8 @@ public class MultipartMkvAggregator(
         foreach (var multipartMkvFile in multipartMkvFiles)
         {
             var fileParts = multipartMkvFile.Parts;
-            var parentDirectory = MountDirectory;
-            var name = multipartMkvFile.Filename;
+            var parentDirectory = EnsureParentDirectory(multipartMkvFile.Filename);
+            var name = Path.GetFileName(multipartMkvFile.Filename);
 
             var davMultipartFile = new DavMultipartFile()
             {

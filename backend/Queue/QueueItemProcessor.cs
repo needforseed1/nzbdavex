@@ -221,7 +221,10 @@ public class QueueItemProcessor(
         if (isDuplicateNzb && duplicateNzbBehavior == "mark-failed")
         {
             const string error = "Duplicate nzb: the download folder for this nzb already exists.";
-            await MarkQueueItemCompleted(startTime, error, () => Task.FromResult(existingMountFolder))
+            // Never point a failed duplicate at the original completed job's live
+            // mount folder; deleting the failed duplicate with deleteFiles=true
+            // would otherwise remove the original download's files.
+            await MarkQueueItemCompleted(startTime, error, databaseOperations: null)
                 .ConfigureAwait(false);
             return;
         }
@@ -1358,7 +1361,9 @@ public class QueueItemProcessor(
         try
         {
             var downloadClients = await arrClient.GetDownloadClientsAsync().ConfigureAwait(false);
-            if (downloadClients.All(x => x.Category != queueItem.Category)) return;
+            if (!downloadClients.Any(x => x.Enable
+                    && string.Equals(x.Category, queueItem.Category, StringComparison.OrdinalIgnoreCase)))
+                return;
             var queueCount = await arrClient.GetQueueCountAsync().ConfigureAwait(false);
             if (queueCount < 300) await arrClient.RefreshMonitoredDownloads().ConfigureAwait(false);
         }

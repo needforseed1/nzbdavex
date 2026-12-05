@@ -31,6 +31,7 @@ public class AddFileController(
 
     public async Task<AddFileResponse> AddFileAsync(AddFileRequest request)
     {
+        await using var stream = request.NzbFileStream;
         ValidateCategory(request.Category);
         queueManager.BeginQueuePrewarm();
         var id = Guid.NewGuid();
@@ -38,7 +39,6 @@ public class AddFileController(
         Log.Information("queue-intake nzo={NzoId} file={FileName} stage=store start", id, request.FileName);
 
         // the same nzb may already be queued, for example by a concurrent add
-        await using var stream = request.NzbFileStream;
         var queuedId = await QueueIntakeStore
             .FindQueuedAsync(dbClient.Ctx, request.Category, request.FileName, request.CancellationToken)
             .ConfigureAwait(false);

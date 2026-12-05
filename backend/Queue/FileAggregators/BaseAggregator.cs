@@ -43,6 +43,20 @@ public abstract class BaseAggregator
     {
         if (_directoryCache.TryGetValue(pathKey, out var cachedDirectory)) return cachedDirectory;
 
+        // Reuse directories already staged in this DbContext by another
+        // aggregator (e.g. a RAR extracting Subs/en.srt alongside a loose Subs/fr.srt)
+        // so we never violate the unique (ParentId, Name) index on SaveChanges.
+        var existingStaged = DBClient.Ctx.ChangeTracker.Entries<DavItem>()
+            .Select(e => e.Entity)
+            .FirstOrDefault(d => d.ParentId == parentDirectory.Id
+                                 && d.Type == DavItem.ItemType.Directory
+                                 && d.Name == directoryName);
+        if (existingStaged is not null)
+        {
+            _directoryCache.Add(pathKey, existingStaged);
+            return existingStaged;
+        }
+
         var directory = DavItem.New(
             id: Guid.NewGuid(),
             parent: parentDirectory,

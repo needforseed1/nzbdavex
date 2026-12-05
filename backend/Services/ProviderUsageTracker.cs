@@ -15,6 +15,9 @@ public class ProviderUsageTracker(ActiveReadRegistry? activeReadRegistry = null)
     private static readonly AsyncLocal<Guid?> CurrentScope = new();
     private static readonly AsyncLocal<int> PrepAttemptCaptureDepth = new();
     private static readonly AsyncLocal<Action<QueueRecoveryNotice?>?> RecoveryNoticeCallback = new();
+    private const int MaxTrackedScopes = 4096;
+    private readonly ConcurrentQueue<Guid> _scopeOrder = new();
+    private readonly ConcurrentDictionary<Guid, byte> _trackedScopes = new();
     private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<string, long>> _usage = new();
     private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<string, long>> _bytes = new();
     private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<string, PrepProviderAttemptStat>> _prepAttempts = new();
@@ -65,11 +68,32 @@ public class ProviderUsageTracker(ActiveReadRegistry? activeReadRegistry = null)
     {
         var qid = CurrentScope.Value;
         if (qid == null || string.IsNullOrEmpty(providerHost)) return;
+        TrackScope(qid.Value);
         var counts = _usage.GetOrAdd(qid.Value, _ => new ConcurrentDictionary<string, long>());
         counts.AddOrUpdate(providerHost, 1, (_, v) => v + 1);
         // Keep the active-read entry alive while NNTP fetches are flowing for
         // this scope. No-op when the scope id isn't a registered read session.
         activeReadRegistry?.Touch(qid.Value, 0);
+    }
+
+    private void TrackScope(Guid scopeId)
+    {
+        if (!_trackedScopes.TryAdd(scopeId, 0)) return;
+        _scopeOrder.Enqueue(scopeId);
+        if (_trackedScopes.Count <= MaxTrackedScopes) return;
+
+        var activeIds = activeReadRegistry?.Snapshot().Select(x => x.Id).ToHashSet();
+        var attempts = 0;
+        while (_trackedScopes.Count > MaxTrackedScopes && attempts++ < 64 && _scopeOrder.TryDequeue(out var oldest))
+        {
+            if (activeIds is not null && activeIds.Contains(oldest))
+            {
+                _scopeOrder.Enqueue(oldest);
+                continue;
+            }
+            if (_trackedScopes.TryRemove(oldest, out _))
+                Clear(oldest);
+        }
     }
 
     public void RecordFailoverSave()
@@ -241,6 +265,7 @@ public class ProviderUsageTracker(ActiveReadRegistry? activeReadRegistry = null)
 
     public void Clear(Guid queueItemId)
     {
+        _trackedScopes.TryRemove(queueItemId, out _);
         _usage.TryRemove(queueItemId, out _);
         _bytes.TryRemove(queueItemId, out _);
         _prepAttempts.TryRemove(queueItemId, out _);

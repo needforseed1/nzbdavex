@@ -138,7 +138,7 @@ public class SabApiController(
 
             case "history" when HttpContext.GetRequestParam("name") == "delete":
                 return new RemoveFromHistoryController(
-                    HttpContext, dbClient, configManager, websocketManager);
+                    HttpContext, dbClient, configManager, websocketManager, providerUsageTracker);
             case "history":
                 return new GetHistoryController(
                     HttpContext, dbClient, configManager, providerUsageTracker);

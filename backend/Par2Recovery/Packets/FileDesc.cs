@@ -4,6 +4,13 @@ namespace NzbWebDAV.Par2Recovery.Packets
 {
     public class FileDesc : Par2Packet
     {
+        private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+        static FileDesc()
+        {
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        }
+
         public const string PacketType = "PAR 2.0\0FileDesc";
 
         public byte[] FileID { get; protected set; }
@@ -47,61 +54,18 @@ namespace NzbWebDAV.Par2Recovery.Packets
 
         private static bool IsUTF8(byte[] input)
         {
-            if (input == null)
-                return false;
-            if (input.Length == 0)
+            if (input == null || input.Length == 0)
                 return false;
 
-            // TODO: Check for a BOM.
-
-            for (int i = 0; i < input.Length; i++)
+            try
             {
-                // Skip low bytes.
-                if (input[i] < 0x80)
-                    continue;
-
-                // Start of 4-byte sequence
-                if ((input[i] & 0xF8) == 0xF0)
-                {
-                    if (i + 3 >= input.Length)
-                        return false; // Invalid sequence length.
-                    if ((input[i + 1] & 0xC0) != 0x80)
-                        return false; // Invalid sequence.
-                    if ((input[i + 2] & 0xC0) != 0x80)
-                        return false; // Invalid sequence.
-                    if ((input[i + 3] & 0xC0) != 0x80)
-                        return false; // Invalid sequence.
-                    i += 3; // Valid sequence. Skip to the next character.
-                    continue;
-                }
-
-                // Start of 3-byte sequence
-                if ((input[i] & 0xF0) == 0xE0)
-                {
-                    if (i + 2 >= input.Length)
-                        return false; // Invalid sequence length.
-                    if ((input[i + 1] & 0xC0) != 0x80)
-                        return false; // Invalid sequence.
-                    if ((input[i + 2] & 0xC0) != 0x80)
-                        return false; // Invalid sequence.
-                    i += 2; // Valid sequence. Skip to the next character.
-                    continue;
-                }
-
-                // Start of 2-byte sequence
-                if ((input[i] & 0xE0) == 0xC0)
-                {
-                    if (i + 1 >= input.Length)
-                        return false; // Invalid sequence length.
-                    if ((input[i + 1] & 0xC0) != 0x80)
-                        return false; // Invalid sequence.
-                    i += 1; // Valid sequence. Skip to the next character.
-                    continue;
-                }
+                _ = StrictUtf8.GetCharCount(input);
+                return true;
             }
-
-            // Either all high bytes are valid sequences, or there are no high bytes, and US-ASCII is valid UTF-8.
-            return true;
+            catch (DecoderFallbackException)
+            {
+                return false;
+            }
         }
 
         public override string ToString()
