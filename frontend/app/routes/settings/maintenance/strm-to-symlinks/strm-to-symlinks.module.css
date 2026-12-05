@@ -1,42 +1,34 @@
-.container {
-    max-width: 600px;
-}
-
 .task {
-    background-color: transparent;
-    padding: 4px 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
     color: var(--text-secondary);
 }
 
-.alert {
-    margin-top: 8px;
+.intro {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-muted);
 }
 
-.run {
-    margin-top: 12px;
+.toolbar {
     display: flex;
-    flex-direction: row;
-    gap: 10px;
+    flex-wrap: wrap;
     align-items: center;
+    gap: 12px;
 }
 
-.run-button {
+.runButton {
     flex-shrink: 0;
 }
 
-.dryrun-button {
-    padding: 0 5px;
-}
-
-.task-progress {
-    font-size:12px;
+.taskProgress {
+    font-size: 12px;
     white-space: pre-line;
+    color: var(--text-muted);
 }
 
-.list {
-    margin-bottom: 0;
-}
-
-.list-item {
-    margin-top: 5px
+.alert {
+    margin: 0;
 }

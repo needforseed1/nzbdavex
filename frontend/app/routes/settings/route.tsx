@@ -302,7 +302,7 @@ function Body(props: BodyProps) {
                             <AdvancedItem
                                 eventKey="maintenance"
                                 title="Maintenance"
-                                description="Database vacuum, scheduled cleanup, and one-off migration tasks."
+                                description="Unlinked file cleanup, database vacuum, and one-off migration tools."
                                 isUpdated={isMaintenanceUpdated}>
                                 <Maintenance
                                     savedConfig={config}

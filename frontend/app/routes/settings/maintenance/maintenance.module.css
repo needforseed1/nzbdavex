@@ -1,62 +1,106 @@
-.tasksContainer {
+.container {
     max-width: 700px;
 }
 
-.settingsContainer {
-    max-width: 560px;
+.section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.sectionHeading {
+    margin: 0;
+    color: var(--text-primary);
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.005em;
+}
+
+.scheduleBlock {
+    margin-top: 6px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.divider {
+    margin: 20px 0;
+    border: 0;
+    border-top: 1px solid var(--border-subtle);
+    opacity: 1;
 }
 
 .input {
-    margin-bottom: 8px;
+    margin-bottom: 6px;
 }
 
 .scheduleRow {
     display: flex;
     gap: 10px;
-    margin-top: 14px;
+    margin-top: 10px;
     margin-bottom: 8px;
-    max-width: 320px;
+    max-width: 300px;
 }
 
 .scheduleRow > * {
     flex: 1;
 }
 
-.accordionItem {
+.migrationCard {
+    margin-top: 6px;
+    padding: 12px 14px;
     border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-md) !important;
-    overflow: hidden;
-    margin-bottom: 8px;
-    background-color: var(--bg-elevated) !important;
+    border-radius: var(--radius-md);
+    background-color: var(--bg-surface);
 }
 
-.accordionHeader button {
-    background-color: var(--bg-elevated) !important;
-    color: var(--text-primary) !important;
-    box-shadow: none !important;
-    border-radius: var(--radius-md) !important;
+.disclosure {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background-color: var(--bg-surface);
+}
+
+.disclosureSummary {
+    padding: 11px 14px;
+    color: var(--text-secondary);
+    font-size: 13px;
     font-weight: 500;
-    font-size: 14px;
-    padding: 14px 16px;
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
 }
 
-.accordionHeader button[aria-expanded="true"] {
-    background-color: var(--bg-surface) !important;
-    color: var(--text-primary) !important;
+.disclosureSummary::-webkit-details-marker {
+    display: none;
+}
+
+.disclosureSummary::after {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-right: 1.5px solid var(--text-muted);
+    border-bottom: 1.5px solid var(--text-muted);
+    transform: rotate(45deg);
+    transition: transform 140ms ease;
+    margin-top: -3px;
+}
+
+.disclosure[open] > .disclosureSummary {
+    color: var(--text-primary);
     border-bottom: 1px solid var(--border-subtle);
-    border-radius: var(--radius-md) var(--radius-md) 0 0 !important;
 }
 
-.accordionHeader button:hover {
-    background-color: var(--bg-surface) !important;
+.disclosure[open] > .disclosureSummary::after {
+    transform: rotate(-135deg);
+    margin-top: 3px;
 }
 
-.accordionHeader button::after {
-    filter: invert(0.7);
+.disclosureSummary:hover {
+    color: var(--text-primary);
 }
 
-.accordionBody {
-    background-color: var(--bg-elevated) !important;
-    color: var(--text-secondary) !important;
-    padding: 16px;
+.disclosureBody {
+    padding: 14px;
 }

@@ -1,7 +1,8 @@
-import { Alert, Button, Form } from "react-bootstrap";
+import { Alert, Button } from "react-bootstrap";
 import styles from "./strm-to-symlinks.module.css";
 import { useCallback, useEffect, useState } from "react";
 import { connectWebsocket, receiveMessage } from "~/utils/websocket-util";
+import { ConfirmModal } from "~/components/confirm-modal/confirm-modal";
 
 const cleanupTaskTopic = { 'st2sy': 'state' };
 
@@ -10,85 +11,87 @@ type ConvertStrmToSymlinksProps = {
 };
 
 export function ConvertStrmToSymlinks({ savedConfig }: ConvertStrmToSymlinksProps) {
-    // stateful variables
     const [connected, setConnected] = useState<boolean>(false);
     const [progress, setProgress] = useState<string | null>(null);
     const [isFetching, setIsFetching] = useState<boolean>(false);
+    const [isConfirming, setIsConfirming] = useState<boolean>(false);
+    const [error, setError] = useState<string | null>(null);
 
-    // derived variables
     const libraryDir = savedConfig["media.library-dir"];
-    const isDone = progress?.startsWith("Done");
     const isFinished = progress?.startsWith("Done") || progress?.startsWith("Failed");
     const isRunning = !isFinished && (isFetching || progress !== null);
-    const isRunButtonEnabled = !!libraryDir && connected && !isRunning;
-    const runButtonVariant = isRunButtonEnabled ? 'success' : 'secondary';
-    const runButtonLabel = isRunning ? "⌛ Running.." : '▶ Run Task';
+    const canRun = !!libraryDir && connected && !isRunning;
 
-    // effects
     useEffect(() => {
         return connectWebsocket((ws) => {
             ws.onmessage = receiveMessage((_, message) => setProgress(message));
-            ws.onopen = () => { setConnected(true); ws.send(JSON.stringify(cleanupTaskTopic)); }
+            ws.onopen = () => { setConnected(true); ws.send(JSON.stringify(cleanupTaskTopic)); };
             ws.onclose = () => { setConnected(false); setProgress(null); };
         });
-    }, [setProgress, setConnected]);
+    }, []);
 
-    // events
-    const onRun = useCallback(async () => {
+    const onConfirmRun = useCallback(async () => {
+        setIsConfirming(false);
         setIsFetching(true);
-        await fetch("/api/convert-strm-to-symlinks");
-        setIsFetching(false);
-    }, [setIsFetching]);
+        setError(null);
+        try {
+            const response = await fetch("/api/convert-strm-to-symlinks");
+            if (!response.ok) {
+                throw new Error(`Conversion request failed with HTTP ${response.status}.`);
+            }
+        } catch (requestError) {
+            setError(requestError instanceof Error ? requestError.message : "Conversion request failed.");
+        } finally {
+            setIsFetching(false);
+        }
+    }, []);
 
     return (
         <>
-            {!libraryDir &&
-                <Alert className={styles.alert} variant="warning">
-                    Warning
-                    <ul className={styles.list}>
-                        <li className={styles["list-item"]}>
-                            You must first configure the Library Directory setting before running this task.
-                            Configure it under Advanced → Repairs.
-                        </li>
-                    </ul>
-                </Alert>
-            }
-            {libraryDir &&
-                <Alert className={styles.alert} variant="danger">
-                    <span style={{ fontWeight: 'bold' }}>Danger</span>
-                    <ul className={styles.list}>
-                        <li className={styles["list-item"]}>
-                            Make a backup of your entire Library Dir prior to running this task
-                        </li>
-                        <li className={styles["list-item"]}>
-                            STRM files will be deleted from `{libraryDir}` and will not be recoverable without a backup.
-                        </li>
-                    </ul>
-                </Alert>
-            }
             <div className={styles.task}>
-                <Form.Group>
-                    <div className={styles.run}>
-                        <Button
-                            className={styles["run-button"]}
-                            variant={runButtonVariant}
-                            onClick={onRun}
-                            disabled={!isRunButtonEnabled}
-                        >
-                            {runButtonLabel}
-                        </Button>
-                        <div className={styles["task-progress"]}>
-                            {progress}
-                        </div>
-                    </div>
-                    <Form.Text id="cleanup-task-progress-help" muted>
-                        <br />
-                        This task will scan your organized media library for all *.strm files.
-                        Every *.strm file that links to nzbdav media will be deleted and be replaced by a symlink.
-                        The newly created symlinks will all point to the corresponding file within your rclone mount.
-                    </Form.Text>
-                </Form.Group>
+                {!libraryDir && (
+                    <Alert className={styles.alert} variant="warning">
+                        Set the Library Directory under Advanced → Library health before running this task.
+                    </Alert>
+                )}
+
+                <p className={styles.intro}>
+                    One-time migration: scans your library for <code>*.strm</code> files pointing to nzbdavex media,
+                    deletes them, and replaces each one with a symlink to your rclone mount. Back up your library
+                    directory first.
+                </p>
+
+                <div className={styles.toolbar}>
+                    <Button
+                        className={styles.runButton}
+                        variant={canRun ? "outline-danger" : "secondary"}
+                        size="sm"
+                        onClick={() => setIsConfirming(true)}
+                        disabled={!canRun}
+                    >
+                        {isRunning ? "Converting…" : "Convert STRM files"}
+                    </Button>
+                    {progress && <div className={styles.taskProgress}>{progress}</div>}
+                </div>
+
+                {error && <Alert className={styles.alert} variant="danger">{error}</Alert>}
             </div>
+
+            {libraryDir && (
+                <ConfirmModal
+                    show={isConfirming}
+                    title="Convert STRM files to symlinks?"
+                    message={<>
+                        All nzbdavex <code>*.strm</code> files under <strong>{libraryDir}</strong> will be deleted and
+                        replaced with symlinks to your rclone mount. Back up your library directory before continuing—this
+                        cannot be undone.
+                    </>}
+                    cancelText="Cancel"
+                    confirmText="Convert STRM files"
+                    onCancel={() => setIsConfirming(false)}
+                    onConfirm={onConfirmRun}
+                />
+            )}
         </>
     );
 }

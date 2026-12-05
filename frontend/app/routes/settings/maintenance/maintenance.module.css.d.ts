@@ -1,10 +1,14 @@
 declare const styles: {
-  readonly "tasksContainer": string;
-  readonly "settingsContainer": string;
+  readonly "container": string;
+  readonly "section": string;
+  readonly "sectionHeading": string;
+  readonly "scheduleBlock": string;
+  readonly "divider": string;
   readonly "input": string;
   readonly "scheduleRow": string;
-  readonly "accordionItem": string;
-  readonly "accordionHeader": string;
-  readonly "accordionBody": string;
+  readonly "migrationCard": string;
+  readonly "disclosure": string;
+  readonly "disclosureSummary": string;
+  readonly "disclosureBody": string;
 };
 export = styles;

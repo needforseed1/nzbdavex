@@ -1,5 +1,5 @@
-import { Accordion, Form } from "react-bootstrap";
-import styles from "./maintenance.module.css"
+import { Form } from "react-bootstrap";
+import styles from "./maintenance.module.css";
 import { RemoveUnlinkedFiles } from "./remove-unlinked-files/remove-unlinked-files";
 import { ConvertStrmToSymlinks } from "./strm-to-symlinks/strm-to-symlinks";
 import { MigrateDatabaseFilesToBlobstore } from "./migrate-database-files-to-blobstore/migrate-database-files-to-blobstore";
@@ -25,131 +25,127 @@ export function Maintenance({
     const hideBlobMigration = useCallback(() => setShowBlobMigration(false), []);
 
     return (
-        <div>
-            <div className={styles.settingsContainer}>
+        <div className={styles.container}>
+            <section className={styles.section} aria-labelledby="maintenance-unlinked-heading">
+                <h4 id="maintenance-unlinked-heading" className={styles.sectionHeading}>Unlinked files</h4>
+                <RemoveUnlinkedFiles savedConfig={savedConfig} />
+
+                <div className={styles.scheduleBlock}>
+                    <Form.Group>
+                        <Form.Check
+                            className={styles.input}
+                            type="switch"
+                            id="remove-orphaned-schedule-enabled-checkbox"
+                            aria-describedby="remove-orphaned-schedule-help"
+                            label="Scan for unlinked files daily"
+                            checked={scheduleEnabled}
+                            disabled={!scheduleEnabled && !hasLibraryDirectory}
+                            isInvalid={scheduleEnabled && (!hasLibraryDirectory || !scheduleTimeValid)}
+                            onChange={e => {
+                                if (e.target.checked && !hasLibraryDirectory) return;
+                                setNewConfig({
+                                    ...config,
+                                    "maintenance.remove-orphaned-schedule-enabled": "" + e.target.checked,
+                                    ...(e.target.checked && !scheduleTimeValid
+                                        ? { "maintenance.remove-orphaned-schedule-time": "0" }
+                                        : {}),
+                                });
+                            }} />
+                        {scheduleEnabled && (
+                            <div className={styles.scheduleRow}>
+                                <Form.Select
+                                    aria-label="Daily scan hour"
+                                    value={getScheduledTime(config).hour}
+                                    onChange={e => setNewConfig({
+                                        ...config,
+                                        "maintenance.remove-orphaned-schedule-time": buildScheduledTime(
+                                            parseInt(e.target.value),
+                                            getScheduledTime(config).minute,
+                                            getScheduledTime(config).period
+                                        )
+                                    })}>
+                                    {Array.from({ length: 12 }, (_, i) => i + 1).map(h => (
+                                        <option key={h} value={h}>{h}</option>
+                                    ))}
+                                </Form.Select>
+                                <Form.Select
+                                    aria-label="Daily scan minute"
+                                    value={getScheduledTime(config).minute}
+                                    onChange={e => setNewConfig({
+                                        ...config,
+                                        "maintenance.remove-orphaned-schedule-time": buildScheduledTime(
+                                            getScheduledTime(config).hour,
+                                            parseInt(e.target.value),
+                                            getScheduledTime(config).period
+                                        )
+                                    })}>
+                                    <option value={0}>00</option>
+                                    <option value={15}>15</option>
+                                    <option value={30}>30</option>
+                                    <option value={45}>45</option>
+                                </Form.Select>
+                                <Form.Select
+                                    aria-label="Daily scan period"
+                                    value={getScheduledTime(config).period}
+                                    onChange={e => setNewConfig({
+                                        ...config,
+                                        "maintenance.remove-orphaned-schedule-time": buildScheduledTime(
+                                            getScheduledTime(config).hour,
+                                            getScheduledTime(config).minute,
+                                            e.target.value as "am" | "pm"
+                                        )
+                                    })}>
+                                    <option value="am">am</option>
+                                    <option value="pm">pm</option>
+                                </Form.Select>
+                            </div>
+                        )}
+                        <Form.Text id="remove-orphaned-schedule-help" muted>
+                            {!hasLibraryDirectory
+                                ? "Configure a Library Directory under Library health before enabling this schedule."
+                                : !scheduleTimeValid && scheduleEnabled
+                                    ? "The stored schedule time is invalid. Choose a time between midnight and 23:59."
+                                    : "Runs a daily scan at the selected time without deleting anything. Review the report above to remove files. Set the TZ environment variable if needed for local time."}
+                        </Form.Text>
+                    </Form.Group>
+                </div>
+            </section>
+
+            <hr className={styles.divider} />
+
+            <section className={styles.section} aria-labelledby="maintenance-database-heading">
+                <h4 id="maintenance-database-heading" className={styles.sectionHeading}>Database</h4>
                 <Form.Group>
                     <Form.Check
                         className={styles.input}
                         type="switch"
                         id="db-startup-vacuum-enabled-checkbox"
                         aria-describedby="db-startup-vacuum-enabled-help"
-                        label="Perform Database Vacuum on Start"
+                        label="Vacuum database on startup"
                         checked={config["db.is-startup-vacuum-enabled"] === "true"}
                         onChange={e => setNewConfig({ ...config, "db.is-startup-vacuum-enabled": "" + e.target.checked })} />
                     <Form.Text id="db-startup-vacuum-enabled-help" muted>
-                        When enabled, nzbdav will run a SQLite VACUUM on the database at every startup. This reclaims unused disk space and can improve query performance over time, but may increase startup time for large databases.
+                        Runs SQLite VACUUM at every startup to reclaim unused disk space and keep queries fast. May add startup time on large databases.
                     </Form.Text>
                 </Form.Group>
-                <hr />
-                <Form.Group>
-                    <Form.Check
-                        className={styles.input}
-                        type="switch"
-                        id="remove-orphaned-schedule-enabled-checkbox"
-                        aria-describedby="remove-orphaned-schedule-help"
-                        label="Scan for Orphaned Files Daily"
-                        checked={scheduleEnabled}
-                        disabled={!scheduleEnabled && !hasLibraryDirectory}
-                        isInvalid={scheduleEnabled && (!hasLibraryDirectory || !scheduleTimeValid)}
-                        onChange={e => {
-                            if (e.target.checked && !hasLibraryDirectory) return;
-                            setNewConfig({
-                                ...config,
-                                "maintenance.remove-orphaned-schedule-enabled": "" + e.target.checked,
-                                ...(e.target.checked && !scheduleTimeValid
-                                    ? { "maintenance.remove-orphaned-schedule-time": "0" }
-                                    : {}),
-                            });
-                        }} />
-                    <div className={styles.scheduleRow}>
-                        <Form.Select
-                            disabled={!isScheduledOrphanTaskEnabled(config)}
-                            value={getScheduledTime(config).hour}
-                            onChange={e => setNewConfig({
-                                ...config,
-                                "maintenance.remove-orphaned-schedule-time": buildScheduledTime(
-                                    parseInt(e.target.value),
-                                    getScheduledTime(config).minute,
-                                    getScheduledTime(config).period
-                                )
-                            })}>
-                            {Array.from({ length: 12 }, (_, i) => i + 1).map(h => (
-                                <option key={h} value={h}>{h}</option>
-                            ))}
-                        </Form.Select>
-                        <Form.Select
-                            disabled={!isScheduledOrphanTaskEnabled(config)}
-                            value={getScheduledTime(config).minute}
-                            onChange={e => setNewConfig({
-                                ...config,
-                                "maintenance.remove-orphaned-schedule-time": buildScheduledTime(
-                                    getScheduledTime(config).hour,
-                                    parseInt(e.target.value),
-                                    getScheduledTime(config).period
-                                )
-                            })}>
-                            <option value={0}>00</option>
-                            <option value={15}>15</option>
-                            <option value={30}>30</option>
-                            <option value={45}>45</option>
-                        </Form.Select>
-                        <Form.Select
-                            disabled={!isScheduledOrphanTaskEnabled(config)}
-                            value={getScheduledTime(config).period}
-                            onChange={e => setNewConfig({
-                                ...config,
-                                "maintenance.remove-orphaned-schedule-time": buildScheduledTime(
-                                    getScheduledTime(config).hour,
-                                    getScheduledTime(config).minute,
-                                    e.target.value as "am" | "pm"
-                                )
-                            })}>
-                            <option value="am">am</option>
-                            <option value="pm">pm</option>
-                        </Form.Select>
+
+                {showBlobMigration && (
+                    <div className={styles.migrationCard}>
+                        <MigrateDatabaseFilesToBlobstore
+                            remaining={blobMigrationRemaining}
+                            onComplete={hideBlobMigration} />
                     </div>
-                    <Form.Text id="remove-orphaned-schedule-help" muted>
-                        {!hasLibraryDirectory
-                            ? "Configure a Library Directory under Repairs before enabling this schedule."
-                            : !scheduleTimeValid && scheduleEnabled
-                                ? "The stored schedule time is invalid. Choose a time between midnight and 23:59."
-                                : <>When enabled, nzbdavex scans for orphaned files every day at the specified time. The scan
-                                    never removes files: review its report under "Remove Orphaned Files" below and remove
-                                    them yourself. You may need to set the TZ env variable to ensure the correct timezone.</>}
-                    </Form.Text>
-                </Form.Group>
-            </div>
-            <div className={styles.tasksContainer}>
-                <hr />
-                <Accordion>
-                    <Accordion.Item className={styles.accordionItem} eventKey="remove-unlinked-files">
-                        <Accordion.Header className={styles.accordionHeader}>
-                            Remove Orphaned Files
-                        </Accordion.Header>
-                        <Accordion.Body className={styles.accordionBody}>
-                            <RemoveUnlinkedFiles savedConfig={savedConfig} />
-                        </Accordion.Body>
-                    </Accordion.Item>
-                    <Accordion.Item className={styles.accordionItem} eventKey="strm-to-symlinks">
-                        <Accordion.Header className={styles.accordionHeader}>
-                            Convert STRM Files to Symlinks
-                        </Accordion.Header>
-                        <Accordion.Body className={styles.accordionBody}>
-                            <ConvertStrmToSymlinks savedConfig={savedConfig} />
-                        </Accordion.Body>
-                    </Accordion.Item>
-                    {showBlobMigration && (
-                        <Accordion.Item className={styles.accordionItem} eventKey="migrate-database-files-to-blobstore">
-                            <Accordion.Header className={styles.accordionHeader}>
-                                Migrate Large Database Blobs to Blobstore ({blobMigrationRemaining} remaining)
-                            </Accordion.Header>
-                            <Accordion.Body className={styles.accordionBody}>
-                                <MigrateDatabaseFilesToBlobstore onComplete={hideBlobMigration} />
-                            </Accordion.Body>
-                        </Accordion.Item>
-                    )}
-                </Accordion>
-            </div>
+                )}
+            </section>
+
+            <hr className={styles.divider} />
+
+            <details className={styles.disclosure}>
+                <summary className={styles.disclosureSummary}>Convert STRM files to symlinks</summary>
+                <div className={styles.disclosureBody}>
+                    <ConvertStrmToSymlinks savedConfig={savedConfig} />
+                </div>
+            </details>
         </div>
     );
 }

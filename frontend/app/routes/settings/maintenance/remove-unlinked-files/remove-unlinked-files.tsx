@@ -172,7 +172,7 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
         <>
             {!libraryDir &&
                 <Alert className="mb-2" variant="warning">
-                    Set the Library Directory under Advanced → Repairs before scanning.
+                    Set the Library Directory under Advanced → Library health before scanning.
                 </Alert>
             }
 
@@ -250,7 +250,7 @@ export function RemoveUnlinkedFiles({ savedConfig }: RemoveUnlinkedFilesProps) {
 
                 {run && run.state === "Ready" && run.candidateCount === 0 &&
                     <Alert className={styles.alert} variant="success">
-                        No orphaned files{checkedCount && <>: all {checkedCount} checked files are linked from your library</>}.
+                        No unlinked files{checkedCount && <>: all {checkedCount} checked files are linked from your library</>}.
                     </Alert>
                 }
 
