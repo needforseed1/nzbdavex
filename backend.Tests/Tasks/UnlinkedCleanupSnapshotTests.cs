@@ -2,7 +2,9 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
+using NzbWebDAV.Services;
 using NzbWebDAV.Tasks;
+using NzbWebDAV.Utils;
 
 namespace NzbWebDAV.Tests.Tasks;
 
@@ -200,6 +202,98 @@ public sealed class UnlinkedCleanupSnapshotTests
         Assert.Contains(completed.Candidates, x => x.DavItemId == changedType && x.Reason!.Contains("no longer an eligible"));
     }
 
+    [Fact]
+    public void ValidateScanForCleanupRejectsEmptyMountedFolderAndUnrecognizedLinks()
+    {
+        var ids = Enumerable.Range(0, 10).Select(_ => Guid.NewGuid()).ToArray();
+        var healthy = new LibraryLinkScanner.ScanResult([], ids, null, [], [new("/user/media/tv", 6), new("/user/media/movie", 4)]);
+        var emptyFolder = new LibraryLinkScanner.ScanResult([], ids, null, [], [new("/user/media/tv", 10), new("/user/media/movie", 0)]);
+        var unrecognized = new LibraryLinkScanner.ScanResult([], ids, null, [new("/user/media/tv/a.mkv", "/old/.ids/x")], [new("/user/media/tv", 10)]);
+
+        Assert.Null(RemoveUnlinkedFilesTask.ValidateScanForCleanup(healthy));
+        Assert.Contains("/user/media/movie", RemoveUnlinkedFilesTask.ValidateScanForCleanup(emptyFolder));
+        Assert.Contains("match no file", RemoveUnlinkedFilesTask.ValidateScanForCleanup(unrecognized));
+    }
+
+    [Fact]
+    public async Task ActiveReadsAndActiveHealthRecoveriesAreProtectedWhileReplacedFilesDelete()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var playing = await fixture.AddFileAsync("/content/playing.mkv");
+        var episodeRepair = await fixture.AddFileAsync("/content/ep1.mkv");
+        var packSource = Guid.NewGuid();
+        var packAnchor = await fixture.AddFileAsync("/content/pack-ep1.mkv", nzbBlobId: packSource);
+        var packSibling = await fixture.AddFileAsync("/content/pack-ep2.mkv", nzbBlobId: packSource);
+        var failed = await fixture.AddFileAsync("/content/failed.mkv");
+        var replaced = await fixture.AddFileAsync("/content/replaced.mkv");
+
+        fixture.Db.HealthRecoveries.AddRange(
+            new HealthRecovery { DavItemId = episodeRepair, ResultId = Guid.NewGuid(), RunId = Guid.NewGuid(), Scope = "Episode", State = "Monitoring" },
+            new HealthRecovery { DavItemId = packAnchor, SourceNzbId = packSource, ResultId = Guid.NewGuid(), RunId = Guid.NewGuid(), Scope = "SeasonPack", State = "Attention" },
+            new HealthRecovery { DavItemId = failed, ResultId = Guid.NewGuid(), RunId = Guid.NewGuid(), Scope = "Movie", State = "Failed" },
+            new HealthRecovery { DavItemId = replaced, ResultId = Guid.NewGuid(), RunId = Guid.NewGuid(), Scope = "Movie", State = "Replaced" });
+        await fixture.Db.SaveChangesAsync();
+
+        var report = await fixture.CreateSnapshotAsync([]);
+        var completed = await fixture.ProcessSnapshotAsync(report.RunId, [], activeReadIds: new HashSet<Guid> { playing });
+
+        Assert.True(await fixture.ExistsAsync(playing));
+        Assert.True(await fixture.ExistsAsync(episodeRepair));
+        Assert.True(await fixture.ExistsAsync(packAnchor));
+        Assert.True(await fixture.ExistsAsync(packSibling));
+        Assert.False(await fixture.ExistsAsync(failed));
+        Assert.False(await fixture.ExistsAsync(replaced));
+        Assert.Equal(2, completed.DeletedCount);
+        Assert.Equal(4, completed.SkippedCount);
+        Assert.Contains(completed.Candidates, x => x.DavItemId == playing && x.Reason!.Contains("played"));
+        Assert.Contains(completed.Candidates, x => x.DavItemId == packSibling && x.Reason!.Contains("active health recovery"));
+    }
+
+    [Fact]
+    public async Task InterruptedProcessingRunsAreRecoveredAsFailed()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.AddFileAsync("/content/orphan.mkv");
+        var report = await fixture.CreateSnapshotAsync([]);
+        Assert.True((await UnlinkedFileCleanup.ClaimSnapshotAsync(
+            fixture.Db, report.RunId, DateTimeOffset.UtcNow, CancellationToken.None)).Claimed);
+
+        Assert.Equal(1, await UnlinkedFileCleanup.FailInterruptedProcessingRunsAsync(
+            fixture.Db, DateTimeOffset.UtcNow, CancellationToken.None));
+        var recovered = await UnlinkedFileCleanup.GetSnapshotReportAsync(fixture.Db, report.RunId, CancellationToken.None);
+        Assert.Equal(UnlinkedCleanupRunStatus.Failed, recovered!.Status);
+        Assert.Contains("restart", recovered.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task NzbBlobCleanupRetainsNzbDuringActiveRecoveryAndDeletesOnceReplaced()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var blobId = Guid.NewGuid();
+        var recovery = new HealthRecovery
+        {
+            DavItemId = Guid.NewGuid(), SourceNzbId = blobId, ResultId = Guid.NewGuid(),
+            RunId = Guid.NewGuid(), Scope = "Movie", State = "NoMatch",
+        };
+        fixture.Db.HealthRecoveries.Add(recovery);
+        fixture.Db.NzbNames.Add(new NzbName { Id = blobId, FileName = "Movie.2026.nzb" });
+        fixture.Db.NzbBlobCleanupItems.Add(new NzbBlobCleanupItem { Id = blobId });
+        await fixture.Db.SaveChangesAsync();
+
+        var deletedBlobs = new List<Guid>();
+        Assert.True(await NzbBlobCleanupService.ProcessNextAsync(fixture.Db, CancellationToken.None, deletedBlobs.Add));
+        Assert.Empty(deletedBlobs);
+        Assert.NotNull(await fixture.Db.NzbNames.AsNoTracking().SingleOrDefaultAsync(x => x.Id == blobId));
+
+        // Once replaced and re-queued, both the blob and NzbName are cleaned up.
+        recovery.State = "Replaced";
+        fixture.Db.NzbBlobCleanupItems.Add(new NzbBlobCleanupItem { Id = blobId });
+        await fixture.Db.SaveChangesAsync();
+        Assert.True(await NzbBlobCleanupService.ProcessNextAsync(fixture.Db, CancellationToken.None, deletedBlobs.Add));
+        Assert.Equal([blobId], deletedBlobs);
+        Assert.Null(await fixture.Db.NzbNames.AsNoTracking().SingleOrDefaultAsync(x => x.Id == blobId));
+    }
+
     private sealed class Fixture(SqliteConnection connection, DavDatabaseContext db) : IAsyncDisposable
     {
         public DavDatabaseContext Db { get; } = db;
@@ -217,13 +311,13 @@ public sealed class UnlinkedCleanupSnapshotTests
         }
 
         public async Task<Guid> AddFileAsync(
-            string path, Guid? historyItemId = null, DateTime? createdAt = null)
+            string path, Guid? historyItemId = null, DateTime? createdAt = null, Guid? nzbBlobId = null)
         {
             var id = Guid.NewGuid();
             await Db.Database.ExecuteSqlInterpolatedAsync($"""
-                INSERT INTO DavItems (Id, IdPrefix, CreatedAt, Name, Type, SubType, Path, HistoryItemId)
+                INSERT INTO DavItems (Id, IdPrefix, CreatedAt, Name, Type, SubType, Path, HistoryItemId, NzbBlobId)
                 VALUES ({id}, {id.ToString()[..5]}, {createdAt ?? Cutoff.AddDays(-1)}, {Path.GetFileName(path)},
-                        {(int)DavItem.ItemType.UsenetFile}, {(int)DavItem.ItemSubType.NzbFile}, {path}, {historyItemId})
+                        {(int)DavItem.ItemType.UsenetFile}, {(int)DavItem.ItemSubType.NzbFile}, {path}, {historyItemId}, {nzbBlobId})
                 """);
             return id;
         }
@@ -256,14 +350,14 @@ public sealed class UnlinkedCleanupSnapshotTests
         }
 
         public async Task<UnlinkedFileCleanup.SnapshotReport> ProcessSnapshotAsync(
-            Guid runId, IReadOnlyCollection<Guid> linked)
+            Guid runId, IReadOnlyCollection<Guid> linked, IReadOnlySet<Guid>? activeReadIds = null)
         {
             var claim = await UnlinkedFileCleanup.ClaimSnapshotAsync(
                 Db, runId, DateTimeOffset.UtcNow, CancellationToken.None);
             Assert.True(claim.Claimed);
             await UnlinkedFileCleanup.StageLinkedIdsAsync(Db, linked, CancellationToken.None);
             await UnlinkedFileCleanup.DeleteSnapshotCandidatesAsync(
-                Db, runId, linked.ToHashSet(), DateTimeOffset.UtcNow, CancellationToken.None);
+                Db, runId, linked.ToHashSet(), DateTimeOffset.UtcNow, CancellationToken.None, activeReadIds);
             await UnlinkedFileCleanup.CompleteSnapshotAsync(
                 Db,
                 runId,

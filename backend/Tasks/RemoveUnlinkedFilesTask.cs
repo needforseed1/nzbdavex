@@ -1,6 +1,7 @@
 ﻿using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
+using NzbWebDAV.Services;
 using NzbWebDAV.Utils;
 using NzbWebDAV.Websocket;
 using Serilog;
@@ -20,7 +21,8 @@ public class RemoveUnlinkedFilesTask(
     ConfigManager configManager,
     WebsocketManager websocketManager,
     RemoveUnlinkedFilesMode mode,
-    Guid? reviewedRunId = null
+    Guid? reviewedRunId = null,
+    ActiveReadRegistry? activeReads = null
 ) : BaseTask
 {
     private readonly object _reportLock = new();
@@ -150,6 +152,7 @@ public class RemoveUnlinkedFilesTask(
         await Report($"Revalidating {SnapshotReport!.CandidateCount} reviewed candidates against a fresh library scan...")
             .ConfigureAwait(false);
 
+        var emptyDirectoryCutoff = DateTime.Now.AddMinutes(-5);
         var scan = await ScanLibraryAsync().ConfigureAwait(false);
         if (!await ValidateLinkedFileGuardAsync(scan).ConfigureAwait(false))
         {
@@ -168,9 +171,11 @@ public class RemoveUnlinkedFilesTask(
         await UnlinkedFileCleanup.StageLinkedIdsAsync(dbContext, scan.UniqueDavItemIds, CancellationToken)
             .ConfigureAwait(false);
         var linkedIds = scan.UniqueDavItemIds.ToHashSet();
+        var activeReadIds = activeReads?.GetRecentlyReadIds(StreamedDamageRemovalService.RecentReadGrace);
         var processedAt = DateTimeOffset.UtcNow;
         var deleted = await UnlinkedFileCleanup.DeleteSnapshotCandidatesAsync(
-            dbContext, reviewedRunId.Value, linkedIds, processedAt, CancellationToken).ConfigureAwait(false);
+            dbContext, reviewedRunId.Value, linkedIds, processedAt, CancellationToken, activeReadIds)
+            .ConfigureAwait(false);
 
         if (deleted.Count > 0)
         {
@@ -182,7 +187,7 @@ public class RemoveUnlinkedFilesTask(
             }).ToList());
         }
 
-        await RemoveEmptyDirectoriesAsync(DateTime.Now).ConfigureAwait(false);
+        await RemoveEmptyDirectoriesAsync(emptyDirectoryCutoff).ConfigureAwait(false);
         await UnlinkedFileCleanup.CompleteSnapshotAsync(
             dbContext,
             reviewedRunId.Value,
@@ -214,11 +219,21 @@ public class RemoveUnlinkedFilesTask(
         return scan;
     }
 
+    internal static string? ValidateScanForCleanup(LibraryLinkScanner.ScanResult scan)
+    {
+        if (HealthCheckLinkFilter.Distrust(scan) is { } doubt)
+            return $"The library link scan cannot be trusted ({doubt}). " +
+                   "The operation was cancelled to prevent accidental bulk deletion.";
+        if (scan.UniqueDavItemIds.Count < 5)
+            return "There are fewer than five unique linked files in the library. " +
+                   "The operation was cancelled to prevent accidental bulk deletion.";
+        return null;
+    }
+
     private async Task<bool> ValidateLinkedFileGuardAsync(LibraryLinkScanner.ScanResult scan)
     {
-        if (scan.UniqueDavItemIds.Count >= 5) return true;
-        ErrorMessage = "There are fewer than five unique linked files in the library. " +
-                       "The operation was cancelled to prevent accidental bulk deletion.";
+        if (ValidateScanForCleanup(scan) is not { } error) return true;
+        ErrorMessage = error;
         await Report($"Aborted: {ErrorMessage}").ConfigureAwait(false);
         return false;
     }

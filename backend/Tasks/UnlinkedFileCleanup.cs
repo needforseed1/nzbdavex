@@ -251,8 +251,10 @@ internal static class UnlinkedFileCleanup
         Guid runId,
         IReadOnlySet<Guid> linkedIds,
         DateTimeOffset processedAt,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlySet<Guid>? activeReadIds = null)
     {
+        await StageProtectedIdsAsync(db, (IReadOnlyCollection<Guid>?)activeReadIds ?? [], ct).ConfigureAwait(false);
         var deletedItems = new List<Item>();
         while (true)
         {
@@ -265,6 +267,13 @@ internal static class UnlinkedFileCleanup
                       AND i.Type = {(int)DavItem.ItemType.UsenetFile}
                       AND i.HistoryItemId IS NULL
                       AND NOT EXISTS (SELECT 1 FROM TMP_LINKED_FILES t WHERE t.Id = i.Id)
+                      AND NOT EXISTS (SELECT 1 FROM TMP_ACTIVE_READS r WHERE r.Id = i.Id)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM HealthRecoveries hr
+                          WHERE hr.State IN ('Queued', 'Deleting', 'Searching', 'Submitting', 'Monitoring', 'Attention')
+                            AND (hr.DavItemId = i.Id
+                                OR (hr.Scope != 'Episode' AND i.NzbBlobId IS NOT NULL AND hr.SourceNzbId = i.NzbBlobId))
+                      )
                     LIMIT 100
                 ) RETURNING Id, Type, Path
                 """).ToListAsync(ct).ConfigureAwait(false);
@@ -291,20 +300,35 @@ internal static class UnlinkedFileCleanup
             var ids = batch.Select(x => x.DavItemId).ToArray();
             var current = await db.Set<DavItem>().AsNoTracking()
                 .Where(x => ids.Contains(x.Id))
-                .Select(x => new { x.Id, x.Type, x.HistoryItemId })
+                .Select(x => new { x.Id, x.Type, x.HistoryItemId, x.NzbBlobId })
                 .ToDictionaryAsync(x => x.Id, ct).ConfigureAwait(false);
+            var nzbIds = current.Values.Select(x => x.NzbBlobId).OfType<Guid>().Distinct().ToArray();
+            var activeStates = new[] { "Queued", "Deleting", "Searching", "Submitting", "Monitoring", "Attention" };
+            var activeRecoveries = await db.Set<HealthRecovery>().AsNoTracking()
+                .Where(hr => activeStates.Contains(hr.State)
+                    && (ids.Contains(hr.DavItemId)
+                        || (hr.Scope != "Episode" && hr.SourceNzbId != null && nzbIds.Contains(hr.SourceNzbId.Value))))
+                .Select(hr => new { hr.DavItemId, hr.SourceNzbId, hr.Scope })
+                .ToListAsync(ct).ConfigureAwait(false);
 
             foreach (var candidate in batch)
             {
-                var reason = !current.TryGetValue(candidate.DavItemId, out var item)
+                var hasActiveRecovery = current.TryGetValue(candidate.DavItemId, out var item)
+                    && activeRecoveries.Any(hr => hr.DavItemId == item.Id
+                        || (hr.Scope != "Episode" && item.NzbBlobId is { } sourceId && hr.SourceNzbId == sourceId));
+                var reason = item is null
                     ? "DavItem no longer exists"
                     : linkedIds.Contains(candidate.DavItemId)
                         ? "Linked in the library after the dry-run"
-                        : item.Type != DavItem.ItemType.UsenetFile
-                            ? "DavItem is no longer an eligible Usenet file"
-                            : item.HistoryItemId is not null
-                                ? "DavItem gained HistoryItemId after the dry-run"
-                                : "DavItem state changed during deletion; skipped conservatively";
+                        : activeReadIds?.Contains(candidate.DavItemId) == true
+                            ? "File is being played or was read recently"
+                            : hasActiveRecovery
+                                ? "File has an active health recovery"
+                                : item.Type != DavItem.ItemType.UsenetFile
+                                    ? "DavItem is no longer an eligible Usenet file"
+                                    : item.HistoryItemId is not null
+                                        ? "DavItem gained HistoryItemId after the dry-run"
+                                        : "DavItem state changed during deletion; skipped conservatively";
 
                 await db.Set<UnlinkedCleanupCandidate>()
                     .Where(x => x.RunId == runId && x.DavItemId == candidate.DavItemId &&
@@ -318,6 +342,44 @@ internal static class UnlinkedFileCleanup
         }
 
         return deletedItems;
+    }
+
+    private static async Task StageProtectedIdsAsync(DbContext db, IReadOnlyCollection<Guid> ids, CancellationToken ct)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            DROP TABLE IF EXISTS TMP_ACTIVE_READS;
+            CREATE TABLE TMP_ACTIVE_READS (Id TEXT NOT NULL PRIMARY KEY);
+            """, ct).ConfigureAwait(false);
+        foreach (var batch in ids.Chunk(100))
+        {
+            var values = string.Join(",", batch.Select((_, i) => $"({{{i}}})"));
+            var command = FormattableStringFactory.Create($"INSERT OR IGNORE INTO TMP_ACTIVE_READS (Id) VALUES {values}",
+                batch.Cast<object>().ToArray());
+            await db.Database.ExecuteSqlInterpolatedAsync(command, ct).ConfigureAwait(false);
+        }
+        await transaction.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    public static async Task<int> FailInterruptedProcessingRunsAsync(
+        DbContext db, DateTimeOffset completedAt, CancellationToken ct)
+    {
+        var stuckIds = await db.Set<UnlinkedCleanupRun>().AsNoTracking()
+            .Where(x => x.Status == UnlinkedCleanupRunStatus.Processing)
+            .Select(x => x.Id)
+            .ToListAsync(ct).ConfigureAwait(false);
+        foreach (var runId in stuckIds)
+        {
+            await CompleteSnapshotAsync(
+                db,
+                runId,
+                UnlinkedCleanupRunStatus.Failed,
+                completedAt,
+                "Interrupted by application restart before completion.",
+                ct).ConfigureAwait(false);
+        }
+        return stuckIds.Count;
     }
 
     public static async Task CompleteSnapshotAsync(
@@ -350,6 +412,7 @@ internal static class UnlinkedFileCleanup
             DELETE FROM DavItems WHERE Id IN (
                 SELECT d.Id FROM DavItems d
                 WHERE d.SubType = {(int)DavItem.ItemSubType.Directory}
+                  AND d.HistoryItemId IS NULL
                   AND d.CreatedAt < {createdBefore}
                   AND NOT EXISTS (SELECT 1 FROM DavItems c WHERE c.ParentId = d.Id)
                 LIMIT 100

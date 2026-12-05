@@ -2,6 +2,7 @@
 using Microsoft.AspNetCore.Mvc;
 using NzbWebDAV.Config;
 using NzbWebDAV.Database;
+using NzbWebDAV.Services;
 using NzbWebDAV.Tasks;
 using NzbWebDAV.Websocket;
 
@@ -11,7 +12,8 @@ namespace NzbWebDAV.Api.Controllers.RemoveUnlinkedFiles;
 [Route("api/remove-unlinked-files")]
 public class RemoveUnlinkedFilesController(
     ConfigManager configManager,
-    WebsocketManager websocketManager
+    WebsocketManager websocketManager,
+    ActiveReadRegistry activeReads
 ) : BaseApiController
 {
     protected override IReadOnlySet<string>? AllowedMethods =>
@@ -23,7 +25,7 @@ public class RemoveUnlinkedFilesController(
             throw new BadHttpRequestException("A valid reviewed dry-run ID is required.");
 
         var task = new RemoveUnlinkedFilesTask(
-            configManager, websocketManager, RemoveUnlinkedFilesMode.ManualDeleteReviewed, runId);
+            configManager, websocketManager, RemoveUnlinkedFilesMode.ManualDeleteReviewed, runId, activeReads);
         var executed = await task.Execute().ConfigureAwait(false);
         if (!executed)
             return StatusCode(StatusCodes.Status409Conflict,

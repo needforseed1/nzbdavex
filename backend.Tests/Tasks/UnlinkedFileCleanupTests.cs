@@ -51,6 +51,7 @@ public class UnlinkedFileCleanupTests
         var leaf = await fixture.AddAsync(directory: true, parentId: parent);
         var occupied = await fixture.AddAsync(directory: true);
         await fixture.AddAsync(parentId: occupied);
+        var historyDir = await fixture.AddAsync(directory: true, historyId: Guid.NewGuid());
         await fixture.AddAsync(directory: true, createdAt: Cutoff.AddDays(1));
         var root = await fixture.AddAsync(directory: true);
         await fixture.Db.Database.ExecuteSqlInterpolatedAsync(
@@ -63,6 +64,7 @@ public class UnlinkedFileCleanupTests
         Assert.Equal(leaf, Assert.Single(first).Id);
         Assert.Equal(parent, Assert.Single(second).Id);
         Assert.Empty(third);
+        Assert.Equal(1, await fixture.Db.Database.SqlQuery<int>($"SELECT COUNT(*) AS Value FROM DavItems WHERE Id = {historyDir}").SingleAsync());
     }
 
     [Fact]

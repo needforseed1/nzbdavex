@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Hosting;
 using NzbWebDAV.Config;
+using NzbWebDAV.Database;
 using NzbWebDAV.Tasks;
 using NzbWebDAV.Utils;
 using NzbWebDAV.Websocket;
@@ -36,6 +37,20 @@ public class RemoveOrphanedFilesSchedulerService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        try
+        {
+            await using var startupDb = new DavDatabaseContext();
+            var recovered = await UnlinkedFileCleanup
+                .FailInterruptedProcessingRunsAsync(startupDb, DateTimeOffset.UtcNow, stoppingToken)
+                .ConfigureAwait(false);
+            if (recovered > 0)
+                Log.Warning("RemoveOrphanedFilesScheduler: marked {Count} interrupted cleanup runs as failed on startup", recovered);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            Log.Warning(e, "RemoveOrphanedFilesScheduler: could not reconcile interrupted cleanup runs on startup");
+        }
+
         while (!stoppingToken.IsCancellationRequested)
         {
             try
