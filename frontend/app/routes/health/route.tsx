@@ -4,7 +4,6 @@ import { backendClient, type HealthCheckQueueResponse, type HealthCheckHistoryRe
 import { HealthStats } from "./components/health-stats/health-stats";
 import { recoveryLabel, type Recovery } from "./components/health-result-details";
 import { HealthResultExpansion } from "./components/health-result-expansion";
-import { HealthActionIcon } from "./components/health-action-icon";
 import { loadHealthSnapshot } from "./health-data";
 import { loadRecheckProgress, mergePendingRechecks, reconcilePendingRechecks,
     type RecheckProgress, type RecheckRun } from "./recheck-data";
@@ -56,10 +55,10 @@ function HealthResultRow({ item, busy, recheck, recheckPending, recovery, recove
         : relatedRecoveries.length === 1 ? recoveryLabel(relatedRecoveries[0].state)
         : replaced ? "Repaired" : "Details";
     return <>
-        <tr>
-            <td style={{ overflowWrap: "anywhere" }}>{recovery?.scope === "Episode"
+        <tr className={styles.issueRow}>
+            <td className={styles.issueName}>{recovery?.scope === "Episode"
                 ? <span title={item.path}>{item.path.split("/").at(-1)}</span> : <NzbName path={item.path} />}</td>
-            <td>
+            <td className={styles.issueStatus}>
                 {!replaced && <div className={styles.reasonSummary}>
                     {item.result === 2 ? "Unverified" : group?.confirmedMissingArticles != null && group.confirmedMissingArticles > 0
                         ? `${group.confirmedMissingArticles.toLocaleString()} missing articles${group.files.length > 1 ? ` · ${group.files.length} files` : ""}`
@@ -76,29 +75,30 @@ function HealthResultRow({ item, busy, recheck, recheckPending, recovery, recove
                     </svg>
                 </button>
             </td>
-            <td><div className={styles.rowActions}>
+            <td className={styles.issueActions}><div className={styles.rowActions}>
                 {!replaced && <>
                     <Button size="sm" variant="secondary" className={styles.actionButton}
-                        aria-label={recheckPending ? "Health recheck pending" : "Recheck health"}
                         title={!hasRecheckFiles ? "No mounted files remain to recheck"
                             : recheckPending ? "Health recheck queued or running" : "Recheck all files in this NZB"}
                         disabled={busy || recheckPending || !hasRecheckFiles || item.repairStatus === 1 || item.repairStatus === 2} onClick={recheck}>
-                        <HealthActionIcon action="check" />
+                        {recheckPending ? "Queued" : "Recheck"}
                     </Button>
                     {streamedJobId ? <Button size="sm" variant="secondary" className={styles.actionButton}
-                        aria-label="Remove streamed download"
                         title="No Arr knows this file. Remove the download so the next play fetches it again."
                         disabled={busy || !removeStreamed} onClick={() => removeStreamed?.(streamedJobId)}>
-                        <HealthActionIcon action="remove" />
+                        Remove
                     </Button> : <RecoveryActions newRecoveryResultId={newRecoveryResultId} recovery={retryRecoveryTarget}
-                        busy={busy} onRecover={recover} className={styles.actionButton}
-                        retryChildren={<HealthActionIcon action="retry" />}>
-                        <HealthActionIcon action="replacement" />
-                    </RecoveryActions>}
+                        busy={busy} onRecover={recover} className={styles.actionButton} />}
                 </>}
+                {recovery?.canDismiss && dismissRecovery && <Button size="sm" variant="secondary"
+                    className={styles.actionButton} disabled={busy}
+                    title="Stop tracking this repair. Automatic repair stays off for it; manual repair remains available."
+                    onClick={() => dismissRecovery(recovery.resultId, recovery.runId)}>
+                    Dismiss
+                </Button>}
             </div></td>
         </tr>
-        {expanded && <tr><td colSpan={3}>
+        {expanded && <tr className={styles.detailsRow}><td colSpan={3}>
             <HealthResultExpansion id={detailsId} item={item} recovery={recovery} revision={revision}
                 otherRecoveries={otherRecoveries} replaced={replaced} busy={busy} retryRecovery={retryRecovery}
                 dismissRecovery={dismissRecovery} />
@@ -357,7 +357,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
         </div>
         <div className={styles.section}>
             <h3>Health issues</h3>
-            <Table responsive><thead><tr><th>NZB</th><th>Status</th><th>Action</th></tr></thead>
+            <Table responsive className={styles.issueTable}><thead><tr><th>NZB</th><th>Status</th><th>Action</th></tr></thead>
                 <tbody>{history.items.map(item => {
                     const recovery = recoveries.find(x => x.davItemId === item.davItemId);
                     const relatedRecoveries = recoveries.filter(x => x.scope === "Episode"
@@ -389,7 +389,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
             <summary>Repaired / replaced ({repaired.totalCount})</summary>
             {repairedVisible && <>
             {repairedLoading && <p role="status">Loading replacements…</p>}
-            <Table responsive aria-busy={repairedLoading}><thead><tr><th>NZB</th><th>Status</th><th>Action</th></tr></thead>
+            <Table responsive aria-busy={repairedLoading} className={styles.issueTable}><thead><tr><th>NZB</th><th>Status</th><th>Action</th></tr></thead>
                 <tbody>{!repairedLoading && repaired.items.map(item => <HealthResultRow key={item.id} item={item} busy={busy} recheckPending={false} revision={refresh}
                     recovery={recoveries.find(x => x.resultId === item.id) ?? recoveries.find(x => x.davItemId === item.davItemId)}
                     dismissRecovery={dismissRecovery} recheck={() => {}} recover={() => {}} />)}</tbody>
@@ -427,7 +427,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
                         checked={runNow} onChange={e => setRunNow(e.target.checked)} />
                     <span>{queue.uncheckedCount.toLocaleString()} files awaiting an initial check</span>
                 </div>
-                <Table responsive aria-busy={loading}>
+                <Table responsive aria-busy={loading} className={styles.queueTable}>
                     <thead><tr><th><Form.Check aria-label="Select this page" disabled={loading || queue.items.length === 0}
                         checked={queue.items.length > 0 && queue.items.every(x => selected.has(x.id))}
                         onChange={e => setSelected(e.target.checked ? new Set(queue.items.map(x => x.id)) : new Set())} /></th>
@@ -435,7 +435,8 @@ export default function Health({ loaderData }: Route.ComponentProps) {
                     <tbody>{queue.items.map(item => <tr key={item.id}>
                         <td><Form.Check aria-label={`Select ${item.name}`} disabled={loading} checked={selected.has(item.id)}
                             onChange={e => setSelected(current => { const next = new Set(current); if (e.target.checked) next.add(item.id); else next.delete(item.id); return next; })} /></td>
-                        <td style={{ overflowWrap: "anywhere" }}><NzbName path={item.path} /></td><td>{date(item.lastHealthCheck)}</td>
+                        <td className={styles.queueName}><NzbName path={item.path} /></td>
+                        <td className={styles.queueDate}><span className={styles.mobileLabel}>Last attempt </span>{date(item.lastHealthCheck)}</td>
                     </tr>)}</tbody>
                 </Table>
                 {!loading && queue.items.length === 0 && <p>No matching files.</p>}

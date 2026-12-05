@@ -47,12 +47,6 @@
     color: var(--warning);
 }
 
-.textAction {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-}
-
 .filename,
 .reason,
 .release,

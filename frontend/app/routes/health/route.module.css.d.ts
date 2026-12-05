@@ -10,5 +10,15 @@ declare const styles: {
   readonly "detailsToggle": string;
   readonly "detailsChevron": string;
   readonly "detailsChevronOpen": string;
+  readonly "issueName": string;
+  readonly "queueName": string;
+  readonly "mobileLabel": string;
+  readonly "issueTable": string;
+  readonly "issueRow": string;
+  readonly "issueStatus": string;
+  readonly "issueActions": string;
+  readonly "detailsRow": string;
+  readonly "queueTable": string;
+  readonly "queueDate": string;
 };
 export = styles;

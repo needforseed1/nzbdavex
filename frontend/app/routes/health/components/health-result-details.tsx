@@ -1,7 +1,6 @@
 import { Button, Table } from "react-bootstrap";
 import type { HealthCheckResult, HealthRecovery as Recovery } from "~/clients/backend-client.server";
 import styles from "./health-result-details.module.css";
-import { HealthActionIcon } from "./health-action-icon";
 import { checkCoverage, checkSummary, missingArticleLabel, recoveryReason } from "../health-result-copy";
 
 export type { HealthRecovery as Recovery } from "~/clients/backend-client.server";
@@ -67,12 +66,12 @@ export function HealthResultDetails({ id, item, recovery, otherRecoveries, repla
                                     {needsAttention(job.state) && job.message && <> — {recoveryReason(job.message)}</>}
                                 </div>
                                 {job.runId !== recovery?.runId && job.canRetry && retryRecovery && <Button
-                                    variant="outline-secondary" size="sm" disabled={busy} className={styles.textAction}
+                                    variant="outline-secondary" size="sm" disabled={busy}
                                     aria-label={`Retry replacement for ${label}`}
                                     onClick={() => retryRecovery(job.resultId)}>
-                                    <HealthActionIcon action="retry" size={14} /> Retry replacement
+                                    Retry repair
                                 </Button>}
-                                {job.canDismiss && dismissRecovery && <Button
+                                {job.runId !== recovery?.runId && job.canDismiss && dismissRecovery && <Button
                                     variant="outline-secondary" size="sm" disabled={busy}
                                     aria-label={`Dismiss replacement for ${label}`}
                                     onClick={() => dismissRecovery(job.resultId, job.runId)}>Dismiss</Button>}

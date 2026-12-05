@@ -20,7 +20,6 @@ declare const styles: {
   readonly "release": string;
   readonly "section": string;
   readonly "technicalDetails": string;
-  readonly "textAction": string;
 };
 export = styles;
 

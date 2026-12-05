@@ -40,18 +40,7 @@
 }
 
 .actionButton {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 36px;
-    height: 36px;
-    padding: 0;
-    flex: 0 0 36px;
-    border-radius: 9px;
-}
-
-.actionButton svg {
-    flex-shrink: 0;
+    white-space: nowrap;
 }
 
 /* Bootstrap disables pointer events, which hides the title explaining why an action is unavailable. */
@@ -99,4 +88,127 @@
 
 @media (prefers-reduced-motion: reduce) {
     .detailsChevron { transition: none; }
+}
+
+.issueName,
+.queueName {
+    overflow-wrap: anywhere;
+}
+
+.mobileLabel {
+    display: none;
+}
+
+/* Phones: each issue becomes a card. The NZB name gets the full width, since
+   the part that tells two releases apart is usually at the end of it. */
+@media not (min-width: 720px) {
+    .container {
+        padding: 14px 10px;
+    }
+
+    .issueTable > thead {
+        display: none;
+    }
+
+    .issueTable,
+    .issueTable > tbody,
+    .issueTable > tbody > tr,
+    .queueTable,
+    .queueTable > thead,
+    .queueTable > tbody {
+        display: block;
+    }
+
+    .issueTable > tbody > tr > td {
+        display: block;
+        padding: 0;
+        border: 0;
+    }
+
+    .issueRow {
+        padding: 12px 2px;
+        border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .issueName {
+        color: var(--text-primary);
+        font-weight: 500;
+        line-height: 1.35;
+    }
+
+    .issueStatus {
+        display: flex !important;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 10px;
+        margin-top: 6px;
+    }
+
+    .issueStatus .reasonSummary {
+        min-width: 0;
+        max-width: 100%;
+    }
+
+    .issueStatus .detailsToggle {
+        margin-top: 0;
+    }
+
+    .issueActions {
+        margin-top: 10px;
+    }
+
+    .issueActions:has(> .rowActions:empty) {
+        display: none !important;
+    }
+
+    .issueActions .actionButton {
+        min-height: 40px;
+    }
+
+    .detailsRow > td {
+        padding: 0 0 12px !important;
+        border-bottom: 1px solid var(--border-subtle) !important;
+    }
+
+    /* The row above already has a divider; the open details sit under it. */
+    .issueRow:has(+ .detailsRow) {
+        border-bottom: 0;
+    }
+
+    .queueTable > thead > tr,
+    .queueTable > tbody > tr {
+        display: grid;
+        grid-template-columns: 2.25rem minmax(0, 1fr);
+        border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .queueTable > thead > tr > th,
+    .queueTable > tbody > tr > td {
+        padding: 10px 4px;
+        border: 0;
+    }
+
+    .queueTable > thead > tr > th:last-child {
+        display: none;
+    }
+
+    .queueTable > tbody > tr > td:first-child {
+        grid-row: span 2;
+    }
+
+    .queueName {
+        padding-bottom: 2px !important;
+        color: var(--text-primary);
+    }
+
+    .queueDate {
+        grid-column: 2;
+        padding-top: 0 !important;
+        color: var(--text-muted);
+        font-size: 0.8rem;
+    }
+
+    .mobileLabel {
+        display: inline;
+    }
 }

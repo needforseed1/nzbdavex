@@ -44,4 +44,8 @@ test("replacement failures become short actionable messages", () => {
         "No eligible replacement found; the original file has been removed.");
     assert.equal(recoveryReason("Arr reports import, but library links still depend on the original selected files or could not be checked. Recovery is not confirmed."),
         "Original library links remain, so the replacement could not be confirmed.");
+    assert.equal(recoveryReason("No Arr file matches the library path `/user/media/movie/Old.(2015)/old.mkv`. It may be a leftover link, or nzbdavex and Arr may use different library paths. No library files were removed."),
+        "No matching file in Arr for /user/media/movie/Old.(2015)/old.mkv—check for a leftover link or library path mappings.");
+    assert.equal(recoveryReason("No Arr file matches the library path. Check that nzbdavex and Arr use the same library paths. No library files were removed."),
+        "No matching file in Arr—check library path mappings.");
 });

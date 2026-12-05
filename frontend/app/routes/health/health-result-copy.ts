@@ -49,6 +49,9 @@ export function checkCoverage(details: CheckDetails | null) {
 }
 
 export function recoveryReason(message: string) {
+    const unmatchedPath = message.match(/^No Arr file matches the library path `([^`]+)`\./)?.[1];
+    if (unmatchedPath)
+        return `No matching file in Arr for ${unmatchedPath}—check for a leftover link or library path mappings.`;
     if (message.startsWith("No Arr file matches the library path."))
         return "No matching file in Arr—check library path mappings.";
     if (message.startsWith("Verified replacement import is not confirmed yet."))
