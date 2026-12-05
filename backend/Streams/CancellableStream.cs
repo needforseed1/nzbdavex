@@ -1,4 +1,5 @@
-﻿using UsenetSharp.Streams;
+﻿using NzbWebDAV.Clients.Usenet.Contexts;
+using UsenetSharp.Streams;
 
 namespace NzbWebDAV.Streams;
 
@@ -37,9 +38,9 @@ public class CancellableStream(Stream innerStream, CancellationToken token) : Fa
             .ConfigureAwait(false);
     }
 
-    private CancellationTokenSource? LinkTokensIfNeeded(CancellationToken cancellationToken) =>
+    private ContextualCancellationTokenSource? LinkTokensIfNeeded(CancellationToken cancellationToken) =>
         token.CanBeCanceled && cancellationToken.CanBeCanceled && token != cancellationToken
-            ? CancellationTokenSource.CreateLinkedTokenSource(token, cancellationToken)
+            ? ContextualCancellationTokenSource.CreateLinkedTokenSource(token, cancellationToken)
             : null;
 
     // Some third-party async readers call Stream.ReadAsync with

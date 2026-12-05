@@ -105,6 +105,7 @@ public class GetAndHeadHandlerPatch : IRequestHandler
         // Conditional requests and HEAD only need stored metadata. Opening a
         // multipart stream can resolve RAR volumes (including every encrypted
         // volume), even though neither response will consume its content.
+        long? knownFileSize = null;
         if (entry is BaseStoreItem file)
         {
             if (etag != null && request.Headers.IfNoneMatch == etag)
@@ -113,10 +114,11 @@ public class GetAndHeadHandlerPatch : IRequestHandler
                 return true;
             }
 
-            if (isHeadRequest)
+            knownFileSize = TryGetKnownFileSize(file);
+            if (isHeadRequest && knownFileSize.HasValue)
             {
                 response.Headers.AcceptRanges = "bytes";
-                response.ContentLength = file.FileSize;
+                response.ContentLength = knownFileSize.Value;
                 response.SetStatus(DavStatusCode.Ok);
                 return true;
             }
@@ -124,12 +126,12 @@ public class GetAndHeadHandlerPatch : IRequestHandler
 
         var range = HttpByteRange.Parse(request, etag, response.Headers.LastModified.ToString());
         var playbackPath = request.GetUri().AbsolutePath;
-        var playbackIdFile = entry as NzbWebDAV.WebDav.DatabaseStoreIdFile;
-        var playbackFileName = playbackIdFile is not null
-            ? playbackIdFile.FriendlyName
-            : !string.IsNullOrEmpty(entry.Name)
+        var (contentDavItemId, contentHistoryItemId, contentFriendlyName) =
+            NzbWebDAV.WebDav.StoreItemContentIdentity.Resolve(entry);
+        var playbackFileName = contentFriendlyName
+            ?? (!string.IsNullOrEmpty(entry.Name)
                 ? entry.Name
-                : System.IO.Path.GetFileName(playbackPath);
+                : System.IO.Path.GetFileName(playbackPath));
         Guid? sessionId = null;
         PlaybackRequestDiagnostics? diagnostics = null;
         if (!isHeadRequest)
@@ -140,15 +142,15 @@ public class GetAndHeadHandlerPatch : IRequestHandler
             var clientAddress = ClientAddressUtil.Resolve(httpContext);
             var clientKey = $"{clientAddress}|{request.Headers.UserAgent}";
             sessionId = _activeReadRegistry.GetOrCreate(
-                playbackPath, clientKey, playbackFileName, fileSize: null);
+                playbackPath, clientKey, playbackFileName, fileSize: knownFileSize);
             _activeReadRegistry.MarkRequestStarted(
                 sessionId.Value,
                 clientAddress,
                 request.Headers.UserAgent.ToString());
             _activeReadRegistry.UpdateContentIds(
                 sessionId.Value,
-                playbackIdFile?.DavItemId,
-                playbackIdFile?.HistoryItemId);
+                contentDavItemId,
+                contentHistoryItemId);
             diagnostics = new PlaybackRequestDiagnostics(
                 sessionId.Value,
                 playbackPath,
@@ -249,7 +251,8 @@ public class GetAndHeadHandlerPatch : IRequestHandler
                                 onBytesServed: (bytes, position) =>
                                     _activeReadRegistry.Touch(sessionId.Value, bytes, position),
                                 onSourceError: null,
-                                cancellationToken: httpContext.RequestAborted)
+                                cancellationToken: httpContext.RequestAborted,
+                                expectedLength: response.ContentLength)
                             .ConfigureAwait(false);
                     }
                 }
@@ -279,6 +282,7 @@ public class GetAndHeadHandlerPatch : IRequestHandler
                 "playback-session session={SessionId} stage=client-gone offset={Offset} " +
                 "stalledMs={StalledMs} file={File}",
                 sessionId, e.Offset, e.StalledMs, playbackFileName);
+            httpContext.Abort();
             return true;
         }
         catch (Exception exception)
@@ -338,6 +342,18 @@ public class GetAndHeadHandlerPatch : IRequestHandler
             if (current is TimeoutException)
                 return true;
         return false;
+    }
+
+    private static long? TryGetKnownFileSize(BaseStoreItem file)
+    {
+        try
+        {
+            return file.FileSize;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     private static long? TryGetLength(Stream stream)

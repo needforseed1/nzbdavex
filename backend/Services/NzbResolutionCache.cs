@@ -7,6 +7,7 @@ public class NzbResolutionCache
 {
     private static readonly TimeSpan Ttl = TimeSpan.FromHours(24);
     private static readonly TimeSpan CleanupInterval = TimeSpan.FromMinutes(1);
+    private const int MaxEntries = 10_000;
     private readonly ConcurrentDictionary<string, Entry> _entries = new();
     private readonly TimeProvider _timeProvider;
     private readonly CacheSweepGate _sweep = new(CleanupInterval);
@@ -39,7 +40,23 @@ public class NzbResolutionCache
             };
             tokens[i] = token;
         }
+        if (_entries.Count > MaxEntries)
+            EnforceCapacity(now);
         return tokens;
+    }
+
+    private void EnforceCapacity(DateTime now)
+    {
+        var cutoff = now - Ttl;
+        foreach (var kv in _entries)
+            if (kv.Value.CreatedAt <= cutoff)
+                _entries.TryRemove(kv);
+
+        if (_entries.Count <= MaxEntries) return;
+
+        var excess = _entries.Count - MaxEntries;
+        foreach (var kv in _entries.OrderBy(x => x.Value.CreatedAt).Take(excess).ToList())
+            _entries.TryRemove(kv);
     }
 
     public Entry? Get(string token)

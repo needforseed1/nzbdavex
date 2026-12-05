@@ -70,6 +70,12 @@ public class PlaybackSessionStats
             accumulator.EndWait(isUpstream);
     }
 
+    public void RecordCompletedUpstreamWait(Guid sessionId, long elapsedMs)
+    {
+        var accumulator = _sessions.GetOrAdd(sessionId, _ => new Accumulator());
+        accumulator.RecordCompletedUpstreamWait(elapsedMs);
+    }
+
     public void RecordZeroFill(Guid sessionId, long bytes, bool isNewSegment = true)
     {
         var accumulator = _sessions.GetOrAdd(sessionId, _ => new Accumulator());

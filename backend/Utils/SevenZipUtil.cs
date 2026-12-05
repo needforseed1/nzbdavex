@@ -32,20 +32,28 @@ public static class SevenZipUtil
             .ToList();
     }
 
-    public class SevenZipEntry(SevenZipArchiveEntry entry, SevenZipArchive archive, int index, string? password)
+    public class SevenZipEntry
     {
-        public SevenZipArchiveEntry Entry => entry;
-        public string PathWithinArchive { get; } = entry.Key!;
-        public CompressionType CompressionType { get; } = entry.GetCompressionType();
-        public bool IsEncrypted { get; } = entry.IsEncrypted;
-        public bool IsSolid { get; } = entry.IsSolid;
+        public SevenZipEntry(SevenZipArchiveEntry entry, SevenZipArchive archive, int index, string? password)
+        {
+            Entry = entry;
+            PathWithinArchive = entry.Key!;
+            CompressionType = entry.GetCompressionType();
+            IsEncrypted = entry.IsEncrypted;
+            IsSolid = entry.IsSolid;
+            AesParams = AesParams.FromCoderInfo(entry.GetAesCoderInfoProps(), password, entry.Size);
+            FolderStartByteOffset = entry.GetFolderStartByteOffset();
+            var (startOffset, byteLength) = entry.GetArchiveByteSpan();
+            ByteRangeWithinArchive = LongRange.FromStartAndSize(startOffset, byteLength);
+        }
 
-        public AesParams? AesParams { get; } =
-            AesParams.FromCoderInfo(entry.GetAesCoderInfoProps(), password, entry.Size);
-
-        public long FolderStartByteOffset { get; } = entry.GetFolderStartByteOffset();
-
-        public LongRange ByteRangeWithinArchive { get; } =
-            LongRange.FromStartAndSize(archive.GetEntryStartByteOffset(index), archive.GetPackSize(index));
+        public SevenZipArchiveEntry Entry { get; }
+        public string PathWithinArchive { get; }
+        public CompressionType CompressionType { get; }
+        public bool IsEncrypted { get; }
+        public bool IsSolid { get; }
+        public AesParams? AesParams { get; }
+        public long FolderStartByteOffset { get; }
+        public LongRange ByteRangeWithinArchive { get; }
     }
 }

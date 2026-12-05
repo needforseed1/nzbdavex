@@ -60,6 +60,12 @@ public class SevenZipProcessor : BaseProcessor
                 throw new NonRetryableDownloadException(message);
             }
 
+            if (sevenZipEntries.Any(x => x.IsEncrypted && x.AesParams is null))
+            {
+                const string message = "Encrypted 7z archive requires a password.";
+                throw new NonRetryableDownloadException(message);
+            }
+
             return new Result()
             {
                 SevenZipFiles = sevenZipEntries.Select(x => new SevenZipFile()
@@ -157,7 +163,10 @@ public class SevenZipProcessor : BaseProcessor
     private static int GetPartNumber(string filename)
     {
         var match = Regex.Match(filename, @"\.7z(\.(\d+))?$", RegexOptions.IgnoreCase);
-        return string.IsNullOrEmpty(match.Groups[2].Value) ? -1 : int.Parse(match.Groups[2].Value);
+        if (string.IsNullOrEmpty(match.Groups[2].Value)) return -1;
+        if (!int.TryParse(match.Groups[2].Value, out var partNum))
+            throw new NonRetryableDownloadException($"Invalid 7z volume number in '{filename}'.");
+        return partNum;
     }
 
     private DavMultipartFile.Meta GetDavMultipartFileMeta
@@ -166,6 +175,14 @@ public class SevenZipProcessor : BaseProcessor
         MultipartFile multipartFile
     )
     {
+        if (sevenZipEntry.ByteRangeWithinArchive.Count == 0)
+        {
+            return new DavMultipartFile.Meta()
+            {
+                AesParams = null,
+                FileParts = [],
+            };
+        }
         var (startIndexInclusive, startIndexByteRange) = InterpolationSearch.Find(
             sevenZipEntry.ByteRangeWithinArchive.StartInclusive,
             new LongRange(0, multipartFile.FileParts.Count),

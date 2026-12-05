@@ -67,6 +67,41 @@ public class ProfilePlayController(
         }
     }
 
+    [HttpHead]
+    public async Task<IActionResult> Head(string token, string nzbToken)
+    {
+        Response.Headers["Cache-Control"] = "no-store, no-cache, must-revalidate";
+        var profile = configManager.GetProfileConfig().Profiles.FirstOrDefault(x => x.Token == token);
+        if (profile is null) return NotFound();
+
+        var entry = cache.Get(nzbToken);
+        if (entry is null) return NotFound();
+
+        var skipLegacyMatch = false;
+        if (variantResolver.IsEnabled)
+        {
+            var decision = await variantResolver.ResolveAsync(dbClient.Ctx, entry, HttpContext.RequestAborted)
+                .ConfigureAwait(false);
+            if (decision.ReuseMatch is not null)
+            {
+                var variantRedirect = await BuildRedirectForHistoryItemAsync(
+                    decision.ReuseMatch.Row.HistoryItemId, entry, HttpContext.RequestAborted).ConfigureAwait(false);
+                if (variantRedirect is not null) return variantRedirect;
+            }
+            skipLegacyMatch = decision.GroupHasMembers;
+        }
+
+        if (!skipLegacyMatch)
+        {
+            var existingResolved = await TryResolveExistingAsync(entry, HttpContext.RequestAborted).ConfigureAwait(false);
+            if (existingResolved is not null) return existingResolved;
+        }
+
+        Response.Headers["Accept-Ranges"] = "bytes";
+        Response.ContentType = "video/x-matroska";
+        return Ok();
+    }
+
     private async Task<IActionResult> HandleAsync(string token, string nzbToken)
     {
         var profile = configManager.GetProfileConfig().Profiles.FirstOrDefault(x => x.Token == token);
@@ -108,19 +143,27 @@ public class ProfilePlayController(
             if (waitRedirect is not null) return waitRedirect;
         }
 
-        return await ResolveAndCommitAsync(nzbToken, entry).ConfigureAwait(false);
+        return await ResolveAndCommitAsync(nzbToken, entry, skipLegacyMatch).ConfigureAwait(false);
     }
 
-    private async Task<IActionResult> ResolveAndCommitAsync(string nzbToken, NzbResolutionCache.Entry entry)
+    private async Task<IActionResult> ResolveAndCommitAsync(
+        string nzbToken, NzbResolutionCache.Entry entry, bool skipLegacyMatch)
     {
         var coalesceKey = VariantResolver.BuildContentGroupKey(entry);
         PlayResolutionCoalescer.Lease? coalesceLease = null;
         if (coalesceKey is not null)
         {
-            coalesceLease = playCoalescer.Acquire(coalesceKey);
-            if (!coalesceLease.IsLeader)
+            for (var attempt = 0; attempt < 3; attempt++)
             {
-                var followed = await FollowResolvedLeaderAsync(coalesceLease, entry, HttpContext.RequestAborted)
+                if (HttpContext.RequestAborted.IsCancellationRequested)
+                    return new EmptyResult();
+
+                coalesceLease = playCoalescer.Acquire(coalesceKey);
+                if (coalesceLease.IsLeader)
+                    break;
+
+                var followed = await FollowResolvedLeaderAsync(
+                        coalesceLease, entry, skipLegacyMatch, HttpContext.RequestAborted)
                     .ConfigureAwait(false);
                 if (followed is not null) return followed;
                 coalesceLease = null;
@@ -128,9 +171,11 @@ public class ProfilePlayController(
         }
 
         var resolvedNzoId = new StrongBox<Guid?>(null);
+        using var leaderParticipant = coalesceLease?.AttachParticipant(HttpContext.RequestAborted);
+        var workAborted = coalesceLease?.SharedCancellationToken ?? HttpContext.RequestAborted;
         try
         {
-            return await ResolveLeaderBodyAsync(nzbToken, entry, resolvedNzoId).ConfigureAwait(false);
+            return await ResolveLeaderBodyAsync(nzbToken, entry, resolvedNzoId, workAborted).ConfigureAwait(false);
         }
         finally
         {
@@ -139,7 +184,7 @@ public class ProfilePlayController(
     }
 
     private async Task<IActionResult?> FollowResolvedLeaderAsync(
-        PlayResolutionCoalescer.Lease lease, NzbResolutionCache.Entry entry, CancellationToken ct)
+        PlayResolutionCoalescer.Lease lease, NzbResolutionCache.Entry entry, bool skipLegacyMatch, CancellationToken ct)
     {
         Guid? nzoId;
         try
@@ -159,8 +204,24 @@ public class ProfilePlayController(
             if (redirect is not null) return redirect;
         }
 
-        var existing = await TryResolveExistingAsync(entry, ct).ConfigureAwait(false);
-        if (existing is not null) return existing;
+        if (variantResolver.IsEnabled)
+        {
+            var decision = await variantResolver.ResolveAsync(dbClient.Ctx, entry, ct).ConfigureAwait(false);
+            if (decision.ReuseMatch is not null)
+            {
+                var variantRedirect = await BuildRedirectForHistoryItemAsync(
+                    decision.ReuseMatch.Row.HistoryItemId, entry, ct).ConfigureAwait(false);
+                if (variantRedirect is not null) return variantRedirect;
+            }
+            if (decision.GroupHasMembers)
+                skipLegacyMatch = true;
+        }
+
+        if (!skipLegacyMatch)
+        {
+            var existing = await TryResolveExistingAsync(entry, ct).ConfigureAwait(false);
+            if (existing is not null) return existing;
+        }
 
         var inflight = variantResolver.IsEnabled
             ? await variantResolver.FindInFlightAsync(dbClient.Ctx, entry, ct).ConfigureAwait(false)
@@ -172,7 +233,7 @@ public class ProfilePlayController(
     }
 
     private async Task<IActionResult> ResolveLeaderBodyAsync(
-        string nzbToken, NzbResolutionCache.Entry entry, StrongBox<Guid?> resolvedNzoId)
+        string nzbToken, NzbResolutionCache.Entry entry, StrongBox<Guid?> resolvedNzoId, CancellationToken workAborted)
     {
         var totalBudget = TimeSpan.FromSeconds(configManager.GetPlayTotalBudgetSeconds());
         var hedgeDelay = TimeSpan.FromSeconds(configManager.GetPlayHedgeDelaySeconds());
@@ -182,7 +243,7 @@ public class ProfilePlayController(
         var verifySampleCount = configManager.GetPlayVerifySampleCount();
         var watchdogEnabled = configManager.IsPlaybackWatchdogEnabled();
 
-        using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted);
+        using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(workAborted);
         totalCts.CancelAfter(totalBudget);
         var deadline = DateTimeOffset.UtcNow + totalBudget;
 
@@ -210,7 +271,7 @@ public class ProfilePlayController(
             var committedNzoId = new StrongBox<Guid?>(null);
             var (result, reason, newNzoId, prepDurationMs, healthDurationMs, healthWaitDurationMs,
                     prepStats, healthStats, failureDetails) =
-                await CommitAsync(nzbToken, single, deadline, totalCts.Token, committedNzoId).ConfigureAwait(false);
+                await CommitAsync(nzbToken, single, deadline, totalCts.Token, workAborted, committedNzoId).ConfigureAwait(false);
             RecordAttempt(clickId, entry.Primary, contentType, requestedTitle, 0,
                 MapCommitReason(reason), failureDetails ?? CommitReasonToMessage(reason), startsAt,
                 isWinner: reason == CommitReason.Completed,
@@ -301,7 +362,7 @@ public class ProfilePlayController(
             sawAnyBatch = true;
 
             var batch = await RunBatchAsync(pool, rankIndex, nzbToken, contentType, requestedTitle,
-                clickId, startsAt, verifyMode, verifySampleCount, hedgeDelay, deadline, totalCts, contentGroupKey).ConfigureAwait(false);
+                clickId, startsAt, verifyMode, verifySampleCount, hedgeDelay, deadline, totalCts, workAborted, contentGroupKey).ConfigureAwait(false);
 
             // RunBatchAsync always starts at least the primary, so this makes progress.
             attemptsUsed += batch.StartedCount;
@@ -387,6 +448,7 @@ public class ProfilePlayController(
         TimeSpan hedgeDelay,
         DateTimeOffset deadline,
         CancellationTokenSource totalCts,
+        CancellationToken workAborted,
         string? contentGroupKey)
     {
         foreach (var c in pool) startsAt[c.NzbUrl] = DateTimeOffset.UtcNow;
@@ -419,7 +481,7 @@ public class ProfilePlayController(
                                && preVerifies[0].IsCompletedSuccessfully
                                && preVerifies[0].Result.Verdict == PlaybackFastVerifier.Verdict.Available;
 
-            if (!primaryReady)
+            if (!primaryReady && !totalCts.IsCancellationRequested)
             {
                 for (var i = 1; i < pool.Count; i++)
                 {
@@ -487,7 +549,7 @@ public class ProfilePlayController(
                 var committedNzoId = new StrongBox<Guid?>(null);
                 var (action, reason, newNzoId, prepDurationMs, healthDurationMs, healthWaitDurationMs,
                         prepStats, healthStats, failureDetails) =
-                    await CommitAsync(nzbToken, best, deadline, totalCts.Token, committedNzoId).ConfigureAwait(false);
+                    await CommitAsync(nzbToken, best, deadline, totalCts.Token, workAborted, committedNzoId).ConfigureAwait(false);
                 RecordAttempt(clickId, best.Candidate, contentType, requestedTitle,
                     rankIndex[best.Candidate.NzbUrl],
                     MapCommitReason(reason), failureDetails ?? CommitReasonToMessage(reason), startsAt,
@@ -524,7 +586,7 @@ public class ProfilePlayController(
                         rankIndex, startsAt, remaining, taskCandidates, ready, totalCts,
                         "Client disconnected; loser cancelled",
                         contentGroupKey);
-                    return new BatchResult(BatchOutcome.Cancelled, new EmptyResult(), null, taskCandidates.Count, Unstarted());
+                    return new BatchResult(BatchOutcome.Cancelled, new EmptyResult(), committedNzoId.Value, taskCandidates.Count, Unstarted());
                 }
                 if (reason == CommitReason.BudgetTimeout)
                 {
@@ -885,8 +947,11 @@ public class ProfilePlayController(
         PreVerifyResult preVerify,
         DateTimeOffset deadline,
         CancellationToken ct,
+        CancellationToken workAborted,
         StrongBox<Guid?> committedNzoId)
     {
+        CommitReason ClassifyCancellation() =>
+            workAborted.IsCancellationRequested ? CommitReason.Cancelled : CommitReason.BudgetTimeout;
         var c = preVerify.Candidate;
         var commitTimer = Stopwatch.StartNew();
         var nzbBytes = preVerify.NzbBytes!;
@@ -956,7 +1021,7 @@ public class ProfilePlayController(
         }
         catch (OperationCanceledException)
         {
-            return (null, CommitReason.Cancelled, null, null, null, null, null, null, null);
+            return (null, ClassifyCancellation(), newlyEnqueuedNzoId, null, null, null, null, null, null);
         }
         catch (Exception e)
         {
@@ -981,7 +1046,7 @@ public class ProfilePlayController(
         while (DateTimeOffset.UtcNow < deadline)
         {
             if (ct.IsCancellationRequested)
-                return (null, CommitReason.Cancelled, newlyEnqueuedNzoId, null, null, null, null, null, null);
+                return (null, ClassifyCancellation(), newlyEnqueuedNzoId, null, null, null, null, null, null);
 
             HistoryItem? history;
             try
@@ -991,7 +1056,41 @@ public class ProfilePlayController(
             }
             catch (OperationCanceledException)
             {
-                return (null, CommitReason.Cancelled, newlyEnqueuedNzoId, null, null, null, null, null, null);
+                return (null, ClassifyCancellation(), newlyEnqueuedNzoId, null, null, null, null, null, null);
+            }
+
+            if (history is null)
+            {
+                bool stillQueued;
+                try
+                {
+                    stillQueued = await dbClient.Ctx.QueueItems.AsNoTracking()
+                        .AnyAsync(q => q.Id == nzoId, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return (null, ClassifyCancellation(), newlyEnqueuedNzoId, null, null, null, null, null, null);
+                }
+
+                if (!stillQueued)
+                {
+                    try
+                    {
+                        history = await dbClient.Ctx.HistoryItems.AsNoTracking()
+                            .FirstOrDefaultAsync(x => x.Id == nzoId, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return (null, ClassifyCancellation(), newlyEnqueuedNzoId, null, null, null, null, null, null);
+                    }
+
+                    if (history is null)
+                    {
+                        _playLastSeen.TryRemove(nzoId, out _);
+                        return (null, CommitReason.QueueFailed, newlyEnqueuedNzoId, null, null, null, null, null,
+                            "Queue item was removed before completion");
+                    }
+                }
             }
 
             if (history is not null)
@@ -1056,7 +1155,7 @@ public class ProfilePlayController(
             try { await Task.Delay(PollInterval, ct).ConfigureAwait(false); }
             catch (OperationCanceledException)
             {
-                return (null, CommitReason.Cancelled, newlyEnqueuedNzoId, null, null, null, null, null, null);
+                return (null, ClassifyCancellation(), newlyEnqueuedNzoId, null, null, null, null, null, null);
             }
         }
 
@@ -1193,7 +1292,6 @@ public class ProfilePlayController(
     private async Task<IActionResult?> WaitForInFlightAsync(Guid nzoId, NzbResolutionCache.Entry entry, CancellationToken ct)
     {
         var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(configManager.GetPlayTotalBudgetSeconds());
-        _playLastSeen[nzoId] = DateTimeOffset.UtcNow;
         while (DateTimeOffset.UtcNow < deadline)
         {
             if (ct.IsCancellationRequested) return null;
@@ -1204,6 +1302,33 @@ public class ProfilePlayController(
                     .FirstOrDefaultAsync(h => h.Id == nzoId, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { return null; }
+
+            if (history is null)
+            {
+                bool stillQueued;
+                try
+                {
+                    stillQueued = await dbClient.Ctx.QueueItems.AsNoTracking()
+                        .AnyAsync(q => q.Id == nzoId, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { return null; }
+
+                if (!stillQueued)
+                {
+                    try
+                    {
+                        history = await dbClient.Ctx.HistoryItems.AsNoTracking()
+                            .FirstOrDefaultAsync(h => h.Id == nzoId, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) { return null; }
+
+                    if (history is null)
+                    {
+                        _playLastSeen.TryRemove(nzoId, out _);
+                        return null;
+                    }
+                }
+            }
 
             if (history is not null)
             {

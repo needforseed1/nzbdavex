@@ -82,13 +82,26 @@ public class NzbFileStream(
         long? authoritativeSize = null, bool estimateTransientFailures = true)
     {
         var searchSize = authoritativeSize ?? SegmentSearchSize;
-        var avg = fileSegmentIds.Length > 0 ? Math.Max(1, searchSize / fileSegmentIds.Length) : 0;
         HashSet<int>? transientEstimates = null;
+        HashSet<int>? missingEstimates = null;
+
+        static LongRange EstimateWithinBounds(int guess, LongRange idxRange, LongRange byteRange)
+        {
+            var count = Math.Max(1L, idxRange.Count);
+            var rel = guess - idxRange.StartInclusive;
+            var start = byteRange.StartInclusive + (long)Math.Floor((double)byteRange.Count * rel / count);
+            var end = guess >= idxRange.EndExclusive - 1
+                ? byteRange.EndExclusive
+                : byteRange.StartInclusive + (long)Math.Floor((double)byteRange.Count * (rel + 1) / count);
+            if (end <= start) end = Math.Min(byteRange.EndExclusive, start + 1);
+            return new LongRange(start, Math.Max(start, Math.Min(byteRange.EndExclusive, end)));
+        }
+
         var result = await InterpolationSearch.Find(
             byteOffset,
             new LongRange(0, fileSegmentIds.Length),
             new LongRange(0, searchSize),
-            async (guess) =>
+            async (guess, currentIndexRange, currentByteRange) =>
             {
                 try
                 {
@@ -101,17 +114,14 @@ public class NzbFileStream(
                 }
                 catch (UsenetArticleNotFoundException e) when (!authoritativeSize.HasValue)
                 {
-                    // The probe segment itself is missing — fall back to a
-                    // synthetic uniform-size range so interpolation can still
-                    // converge. The actual body read of this segment (if it
-                    // turns out to be the seek target) gets zero-filled by
-                    // MultiSegmentStream.
+                    // The probe segment itself is missing — synthesize a range strictly
+                    // inside the current narrowed search bounds so interpolation converges
+                    // cleanly even when the final segment is shorter than normal.
                     Log.Warning(
                         "Seek probe hit missing article {SegmentId} (segment index {Index}). Using estimated range.",
                         e.SegmentId, guess);
-                    var start = guess * avg;
-                    var end = Math.Min(searchSize, start + avg);
-                    return new LongRange(start, end);
+                    (missingEstimates ??= []).Add(guess);
+                    return EstimateWithinBounds(guess, currentIndexRange, currentByteRange);
                 }
                 catch (Exception e) when (estimateTransientFailures && !authoritativeSize.HasValue &&
                                           readAheadBytes > 0 && !ct.IsCancellationRequested)
@@ -119,13 +129,67 @@ public class NzbFileStream(
                     Log.Warning(e,
                         "Seek probe transient failure on segment index {Index}. Using estimated range.", guess);
                     (transientEstimates ??= []).Add(guess);
-                    var start = guess * avg;
-                    var end = Math.Min(searchSize, start + avg);
-                    return new LongRange(start, end);
+                    return EstimateWithinBounds(guess, currentIndexRange, currentByteRange);
                 }
             },
             ct
         ).ConfigureAwait(false);
+
+        if (missingEstimates?.Contains(result.FoundIndex) == true)
+        {
+            // Bound the missing target segment using adjacent real headers when
+            // available so the initial discard offset does not shift or bleed
+            // into the next segment.
+            var refinedStart = result.FoundByteRange.StartInclusive;
+            var refinedEnd = result.FoundByteRange.EndExclusive;
+            if (result.FoundIndex > 0)
+            {
+                try
+                {
+                    var prev = await usenetClient.GetYencHeadersAsync(fileSegmentIds[result.FoundIndex - 1], ct)
+                        .ConfigureAwait(false);
+                    var prevEnd = prev.PartOffset + prev.PartSize;
+                    if (prevEnd >= 0 && prevEnd <= searchSize)
+                        refinedStart = prevEnd;
+                }
+                catch (Exception e) when (!ct.IsCancellationRequested && !e.IsCancellationException()) { }
+            }
+            if (result.FoundIndex + 1 < fileSegmentIds.Length)
+            {
+                try
+                {
+                    var next = await usenetClient.GetYencHeadersAsync(fileSegmentIds[result.FoundIndex + 1], ct)
+                        .ConfigureAwait(false);
+                    if (next.PartOffset > refinedStart && next.PartOffset <= searchSize)
+                        refinedEnd = next.PartOffset;
+                }
+                catch (Exception e) when (!ct.IsCancellationRequested && !e.IsCancellationException()) { }
+            }
+
+            if (refinedEnd > refinedStart)
+            {
+                var refined = new LongRange(refinedStart, refinedEnd);
+                if (refined.Contains(byteOffset))
+                    return new InterpolationSearch.Result(result.FoundIndex, refined);
+                if (byteOffset < refinedStart && result.FoundIndex > 0)
+                {
+                    var prevHeader = await usenetClient.GetYencHeadersAsync(fileSegmentIds[result.FoundIndex - 1], ct)
+                        .ConfigureAwait(false);
+                    var prevRange = new LongRange(prevHeader.PartOffset, prevHeader.PartOffset + prevHeader.PartSize);
+                    if (prevRange.Contains(byteOffset))
+                        return new InterpolationSearch.Result(result.FoundIndex - 1, prevRange);
+                }
+                else if (byteOffset >= refinedEnd && result.FoundIndex + 1 < fileSegmentIds.Length)
+                {
+                    var nextHeader = await usenetClient.GetYencHeadersAsync(fileSegmentIds[result.FoundIndex + 1], ct)
+                        .ConfigureAwait(false);
+                    var nextRange = new LongRange(nextHeader.PartOffset, nextHeader.PartOffset + nextHeader.PartSize);
+                    if (nextRange.Contains(byteOffset))
+                        return new InterpolationSearch.Result(result.FoundIndex + 1, nextRange);
+                }
+            }
+        }
+
         if (transientEstimates?.Contains(result.FoundIndex) != true) return result;
 
         // An estimated range may steer the search, but serving from it would
@@ -173,8 +237,11 @@ public class NzbFileStream(
         var stream = GetMultiSegmentStream(foundSegment.FoundIndex, failFastOnFirstSegment: false, cancellationToken);
         try
         {
-            await stream.DiscardBytesAsync(rangeStart - foundSegment.FoundByteRange.StartInclusive, cancellationToken)
-                .ConfigureAwait(false);
+            var rawDiscard = rangeStart - foundSegment.FoundByteRange.StartInclusive;
+            var maxDiscard = Math.Max(0L, foundSegment.FoundByteRange.Count - 1);
+            var discard = Math.Clamp(rawDiscard, 0L, maxDiscard);
+            if (discard > 0)
+                await stream.DiscardBytesAsync(discard, cancellationToken).ConfigureAwait(false);
             return stream;
         }
         catch
@@ -200,21 +267,27 @@ public class NzbFileStream(
             {
                 response = await usenetClient.DecodedBodyAsync(fileSegmentIds[index], ct).ConfigureAwait(false);
             }
-            catch
+            catch (Exception e) when (!ct.IsCancellationRequested && !e.IsCancellationException())
             {
                 return null;
             }
 
             var body = response.Stream;
+            if (body is null) return null;
             UsenetYencHeader? header;
             try
             {
                 header = await body.GetYencHeadersAsync(ct).ConfigureAwait(false);
             }
-            catch
+            catch (Exception e) when (!ct.IsCancellationRequested && !e.IsCancellationException())
             {
                 await body.DisposeAsync().ConfigureAwait(false);
                 return null;
+            }
+            catch
+            {
+                await body.DisposeAsync().ConfigureAwait(false);
+                throw;
             }
 
             if (header == null)

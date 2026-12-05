@@ -3,6 +3,7 @@ using NzbWebDAV.Extensions;
 using NzbWebDAV.Exceptions;
 using NzbWebDAV.Models;
 using NzbWebDAV.Queue.FileProcessors;
+using NzbWebDAV.Streams;
 using NzbWebDAV.Utils;
 using SharpCompress.Common.Rar;
 using SharpCompress.Common.Rar.Headers;
@@ -109,7 +110,7 @@ internal static class CachedRarHeaderParser
             IRarHeader? header;
             try
             {
-                await using var stream = new MemoryStream(pending.HeaderPrefix!, writable: false);
+                await using var stream = new LongSeekablePrefixStream(pending.HeaderPrefix!);
                 header = await RarUtil.FindContinuationHeaderAsync(
                     stream, source.Password, source.PathInArchive, rar3, rar5, ct).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();

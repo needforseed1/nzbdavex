@@ -55,9 +55,43 @@ internal sealed class LifetimeYencStream : YencStream
         if (inactivityTimeout is not null) inner.ArmReadInactivityWatchdog(inactivityTimeout.Value);
     }
 
-    public override ValueTask<UsenetYencHeader?> GetYencHeadersAsync(
-        CancellationToken cancellationToken = default) =>
-        _inner.GetYencHeadersAsync(cancellationToken);
+    public override void ArmReadInactivityWatchdog(TimeSpan inactivity) =>
+        _inner.ArmReadInactivityWatchdog(inactivity);
+
+    public override long DecodedBytes => _inner.DecodedBytes;
+
+    public override async ValueTask<UsenetYencHeader?> GetYencHeadersAsync(
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        try
+        {
+            return await _inner.GetYencHeadersAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (ReadInactivityTimeoutException e)
+        {
+            _onStall?.Invoke();
+            var stalled = new BodyProgressStalledException(
+                $"The article body delivered {_inner.DecodedBytes} bytes and then stopped.",
+                _inner.DecodedBytes,
+                _providerId,
+                _providerHost,
+                e);
+            ReportFailure(stalled);
+            throw stalled;
+        }
+        catch (Exception e)
+        {
+            if (e is not OperationCanceledException)
+            {
+                _onStall?.Invoke();
+                ReportFailure(e);
+            }
+            throw;
+        }
+    }
 
     public override async ValueTask<int> ReadAsync(
         Memory<byte> buffer,
@@ -93,8 +127,13 @@ internal sealed class LifetimeYencStream : YencStream
         {
             // A player closing its range request is not a failed provider body.
             // The request's terminal diagnostics account for the abort.
+            // Fatal decode/transport errors must also stop the background body
+            // pump instead of leaving the socket uncancelled until its read timeout.
             if (e is not OperationCanceledException)
+            {
+                _onStall?.Invoke();
                 ReportFailure(e);
+            }
             throw;
         }
 

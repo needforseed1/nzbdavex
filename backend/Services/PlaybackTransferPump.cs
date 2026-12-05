@@ -43,7 +43,8 @@ internal static class PlaybackTransferPump
         Action<long, long>? onBytesServed,
         Action<Exception, long>? onSourceError,
         CancellationToken cancellationToken,
-        TimeSpan? downstreamWriteTimeout = null)
+        TimeSpan? downstreamWriteTimeout = null,
+        long? expectedLength = null)
     {
         var writeTimeout = downstreamWriteTimeout ?? DownstreamWriteTimeout;
         if (seekSource && startOffset > 0)
@@ -53,7 +54,13 @@ internal static class PlaybackTransferPump
             source.Seek(startOffset, SeekOrigin.Begin);
         }
 
-        var bytesToRead = endOffset - startOffset + 1 ?? long.MaxValue;
+        long? expectedBytes = endOffset is { } end
+            ? Math.Max(0L, end - startOffset + 1)
+            : expectedLength is { } len
+                ? Math.Max(0L, len)
+                : null;
+        var hasExpectedLength = expectedBytes.HasValue;
+        var bytesToRead = expectedBytes ?? long.MaxValue;
         var buffer = new byte[CopyBufferSize];
         var position = startOffset;
 
@@ -96,12 +103,33 @@ internal static class PlaybackTransferPump
                 if (exception is not OperationCanceledException) onSourceError?.Invoke(exception, position);
                 throw;
             }
+            if (bytesRead == 0)
+            {
+                readTimer.Stop();
+                if (hasExpectedLength && bytesToRead > 0)
+                {
+                    diagnostics.RecordAbandonedWait(
+                        isUpstream: true,
+                        readTimer.ElapsedMilliseconds,
+                        upstreamReportedMs,
+                        position,
+                        "failed",
+                        upstreamOnset);
+                    diagnostics.EndWait(isUpstream: true, upstreamReportedMs);
+                    var eofException = new EndOfStreamException(
+                        $"Upstream stream ended prematurely at offset {position} ({bytesToRead} bytes short of expected length).");
+                    onSourceError?.Invoke(eofException, position);
+                    throw eofException;
+                }
+
+                // End of stream: the source owed nothing more, so the time spent
+                // learning that is not a wait the viewer was subjected to. Counting
+                // it would add a phantom stall to the tail of every request.
+                diagnostics.EndWait(isUpstream: true, upstreamReportedMs);
+                return;
+            }
             diagnostics.EndWait(isUpstream: true, upstreamReportedMs);
             readTimer.Stop();
-            // End of stream: the source owed nothing more, so the time spent
-            // learning that is not a wait the viewer was subjected to. Counting
-            // it would add a phantom stall to the tail of every request.
-            if (bytesRead == 0) return;
 
             var downstreamOnset = diagnostics.CaptureBufferState();
             var writeTimer = Stopwatch.StartNew();
@@ -235,10 +263,14 @@ internal static class PlaybackTransferPump
             // Do not cancel the reporting tick with the request token. A stream
             // that is slow to observe cancellation would otherwise spin through
             // already-cancelled delays until its I/O finally returned.
-            var delay = Task.Delay(WaitProgressInterval);
+            // Cancel the local CTS once the operation finishes so high-bitrate
+            // transfers do not leave thousands of dangling 1-second timers behind.
+            using var delayCts = new CancellationTokenSource();
+            var delay = Task.Delay(WaitProgressInterval, delayCts.Token);
             var finished = await Task.WhenAny(operation, delay).ConfigureAwait(false);
             if (!ReferenceEquals(finished, delay))
             {
+                delayCts.Cancel();
                 // Task.WhenAny reports only which task finished. Await again so
                 // a delayed destination failure or cancellation is not mistaken
                 // for a successful write.

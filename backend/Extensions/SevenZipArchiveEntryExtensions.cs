@@ -8,22 +8,36 @@ public static class SevenZipArchiveEntryExtensions
 {
     public static CompressionType GetCompressionType(this SevenZipArchiveEntry entry)
     {
+        if (!entry.HasStream()) return CompressionType.None;
+
+        var coders = entry?.GetCoders()?.ToList();
+        if (coders is { Count: > 0 })
+        {
+            const ulong copyMethodId = 0;
+            const ulong aesMethodId = 0x06F10701;
+            var allSupportedUncompressed = coders.All(c =>
+            {
+                var id = GetCoderMethodId(c);
+                return id == copyMethodId || id == aesMethodId;
+            });
+            return allSupportedUncompressed ? CompressionType.None : CompressionType.Unknown;
+        }
+
         try
         {
-            return entry.CompressionType;
+            return entry!.CompressionType;
         }
-        // SharpCompress 0.39 reported an unrecognized coder as
-        // NotImplementedException; 0.48 reports the same condition as
-        // InvalidFormatException. Inspecting the coder remains necessary for
-        // encrypted stored archives, where AES wraps uncompressed data.
         catch (Exception e) when (e is NotImplementedException or InvalidFormatException)
         {
-            var coders = entry?.GetCoders();
-            var compressionMethodId = GetCoderMethodId(coders?.FirstOrDefault());
-            return compressionMethodId == 0 ? CompressionType.None
-                : compressionMethodId == 116459265 ? CompressionType.None
-                : CompressionType.Unknown;
+            return CompressionType.Unknown;
         }
+    }
+
+    public static bool HasStream(this SevenZipArchiveEntry entry)
+    {
+        var filePart = entry?.GetReflectionProperty("FilePart");
+        var header = filePart?.GetReflectionProperty("Header");
+        return (bool?)header?.GetReflectionProperty("HasStream") ?? false;
     }
 
     public static byte[]? GetAesCoderInfoProps(this SevenZipArchiveEntry entry)
@@ -37,13 +51,55 @@ public static class SevenZipArchiveEntryExtensions
 
     public static long GetFolderStartByteOffset(this SevenZipArchiveEntry entry)
     {
+        if (!entry.HasStream()) return 0;
         var filePart = entry?.GetReflectionProperty("FilePart");
         var folder = filePart?.GetReflectionProperty("Folder");
+        if (folder is null) return 0;
         var database = filePart?.GetReflectionField("_database");
-        var folderFirstPackStreamId = (int)folder?.GetReflectionField("_firstPackStreamId")!;
+        var folderFirstPackStreamId = (int)folder.GetReflectionField("_firstPackStreamId")!;
         var databaseDataStartPosition = (long)database?.GetReflectionField("_dataStartPosition")!;
         var databasePackStreamStartPositions = (List<long>)database?.GetReflectionField("_packStreamStartPositions")!;
         return databaseDataStartPosition + databasePackStreamStartPositions[folderFirstPackStreamId];
+    }
+
+    public static (long StartOffset, long ByteLength) GetArchiveByteSpan(this SevenZipArchiveEntry entry)
+    {
+        if (!entry.HasStream()) return (0, 0);
+
+        var filePart = entry.GetReflectionProperty("FilePart");
+        var folder = filePart?.GetReflectionProperty("Folder");
+        var database = filePart?.GetReflectionField("_database");
+        if (folder is null || database is null) return (0, 0);
+
+        var folderFirstPackStreamId = (int)folder.GetReflectionField("_firstPackStreamId")!;
+        var dataStartPosition = (long)database.GetReflectionField("_dataStartPosition")!;
+        var packStreamStartPositions = (List<long>)database.GetReflectionField("_packStreamStartPositions")!;
+        var packSizes = (List<long>)database.GetReflectionField("_packSizes")!;
+        var folderStart = dataStartPosition + packStreamStartPositions[folderFirstPackStreamId];
+
+        if (entry.IsEncrypted)
+        {
+            // Non-solid encrypted 7z entries occupy their own folder with AES
+            // ciphertext padded to a 16-byte multiple (stored in _packSizes).
+            return (folderStart, packSizes[folderFirstPackStreamId]);
+        }
+
+        // Uncompressed stored entries (including multi-file solid stored folders)
+        // lie sequentially inside their folder at the sum of preceding file sizes.
+        var folders = (IList)database.GetReflectionField("_folders")!;
+        var folderIndex = folders.IndexOf(folder);
+        var folderStartFileIndex = (List<int>)database.GetReflectionField("_folderStartFileIndex")!;
+        var firstFileIndex = folderStartFileIndex[folderIndex];
+        var entryIndex = (int)filePart!.GetReflectionProperty("Index")!;
+        var files = (IList)database.GetReflectionField("_files")!;
+        long skipSize = 0;
+        for (var i = firstFileIndex; i < entryIndex; i++)
+        {
+            var prevSize = (long)files[i]!.GetReflectionProperty("Size")!;
+            skipSize = checked(skipSize + prevSize);
+        }
+
+        return (checked(folderStart + skipSize), entry.Size);
     }
 
     public static long? GetPackedSize(this SevenZipArchiveEntry entry)

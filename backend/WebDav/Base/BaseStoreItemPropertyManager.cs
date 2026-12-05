@@ -19,7 +19,8 @@ public class BaseStoreItemPropertyManager() : PropertyManager<BaseStoreItem>(Dav
         },
         new DavGetContentType<BaseStoreItem>
         {
-            Getter = item => ContentTypeUtil.GetContentType(item.Name)
+            Getter = item => ContentTypeUtil.GetContentType(
+                item is DatabaseStoreIdFile idFile ? idFile.FriendlyName : item.Name)
         },
         new DavGetLastModified<BaseStoreItem>
         {

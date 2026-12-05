@@ -174,10 +174,14 @@ internal sealed class PlaybackReadAheadTracker(TimeProvider? timeProvider = null
             return;
         }
 
-        if (_pendingMinimumBytes is null || _bufferedBytes > _pendingMinimumBytes.Value)
+        if (_pendingMinimumBytes is null)
         {
             _pendingMinimumBytes = _bufferedBytes;
             _pendingMinimumStartedAt = now;
+        }
+        else if (_bufferedBytes > _pendingMinimumBytes.Value)
+        {
+            _pendingMinimumBytes = _bufferedBytes;
         }
     }
 

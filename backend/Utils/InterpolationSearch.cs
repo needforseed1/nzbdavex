@@ -22,12 +22,26 @@ public static class InterpolationSearch
         ).GetAwaiter().GetResult();
     }
 
-    public static async Task<Result> Find
+    public static Task<Result> Find
     (
         long searchByte,
         LongRange indexRangeToSearch,
         LongRange byteRangeToSearch,
         Func<int, ValueTask<LongRange>> getByteRangeOfGuessedIndex,
+        CancellationToken cancellationToken
+    ) => Find(
+        searchByte,
+        indexRangeToSearch,
+        byteRangeToSearch,
+        (guess, _, _) => getByteRangeOfGuessedIndex(guess),
+        cancellationToken);
+
+    public static async Task<Result> Find
+    (
+        long searchByte,
+        LongRange indexRangeToSearch,
+        LongRange byteRangeToSearch,
+        Func<int, LongRange, LongRange, ValueTask<LongRange>> getByteRangeOfGuessedIndex,
         CancellationToken cancellationToken
     )
     {
@@ -44,7 +58,8 @@ public static class InterpolationSearch
             var bytesPerIndex = (double)byteRangeToSearch.Count / indexRangeToSearch.Count;
             var guessFromStart = (long)Math.Floor(searchByteFromStart / bytesPerIndex);
             var guessedIndex = (int)(indexRangeToSearch.StartInclusive + guessFromStart);
-            var byteRangeOfGuessedIndex = await getByteRangeOfGuessedIndex(guessedIndex).ConfigureAwait(false);
+            var byteRangeOfGuessedIndex = await getByteRangeOfGuessedIndex(
+                guessedIndex, indexRangeToSearch, byteRangeToSearch).ConfigureAwait(false);
 
             // make sure the result is within the range of our search space
             if (!byteRangeOfGuessedIndex.IsContainedWithin(byteRangeToSearch))

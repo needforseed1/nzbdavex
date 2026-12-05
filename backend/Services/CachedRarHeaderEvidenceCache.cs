@@ -42,24 +42,20 @@ internal sealed class CachedRarHeaderEvidenceCache : IDisposable
         Append(hash, aes.DecodedSize);
         Append(hash, aes.Key);
         Append(hash, aes.Iv);
-        Append(hash, meta.FileParts.Length);
+        Append(hash, meta.FileParts[0].FilePartByteRange.StartInclusive);
+        Append(hash, meta.FileParts[0].FilePartByteRange.EndExclusive);
+        // Bind to ordered full-archive membership across resolved + pending
+        // parts so a partial commit of leading volumes preserves warmup
+        // evidence for the remaining volumes at their absolute ordinals.
+        Append(hash, meta.FileParts.Length + meta.PendingParts.Length);
         foreach (var part in meta.FileParts)
-        {
             Append(hash, part.SegmentIds, part.SegmentIdByteRange);
-            Append(hash, part.FilePartByteRange.StartInclusive);
-            Append(hash, part.FilePartByteRange.EndExclusive);
-        }
-        // Bind to ordered membership too: a valid volume in another archive
-        // position must not bypass that archive's split/identity checks.
-        Append(hash, meta.PendingParts.Length);
         foreach (var part in meta.PendingParts)
-        {
             Append(hash, part.SegmentIds, part.SegmentIdByteRange);
-            Append(hash, part.EstimatedDataSize);
-        }
+
         var ordinals = new Dictionary<DavMultipartFile.PendingPart, int>(ReferenceEqualityComparer.Instance);
         for (var i = 0; i < meta.PendingParts.Length; i++)
-            if (!ordinals.TryAdd(meta.PendingParts[i], i)) return null;
+            if (!ordinals.TryAdd(meta.PendingParts[i], meta.FileParts.Length + i)) return null;
         return new Scope(this, hash.GetHashAndReset(), ordinals);
     }
 

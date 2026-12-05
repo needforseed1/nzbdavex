@@ -35,11 +35,15 @@ public class RarProcessor(
 
         var archiveName = GetArchiveName();
         var partNumber = GetPartNumber(headers);
-        return new Result()
-        {
-            StoredFileSegments = headers
-                .Where(x => x.HeaderType == HeaderType.File)
-                .Select(x => new StoredFileSegment()
+        var storedSegments = headers
+            .Where(x => x.HeaderType == HeaderType.File)
+            .Select(x =>
+            {
+                var aesParams = x.GetAesParams(password, ct);
+                if (x.GetIsEncrypted() && aesParams is null)
+                    throw new NonRetryableDownloadException(
+                        $"Encrypted RAR file '{x.GetFileName()}' in '{fileInfo.FileName}' requires a password.");
+                return new StoredFileSegment()
                 {
                     NzbFile = fileInfo.NzbFile,
                     PartSize = partSize,
@@ -50,10 +54,15 @@ public class RarProcessor(
                         x.GetDataStartPosition(),
                         x.GetAdditionalDataSize()
                     ),
-                    AesParams = x.GetAesParams(password, ct),
+                    AesParams = aesParams,
                     FileUncompressedSize = x.GetUncompressedSize(),
                     ReleaseDate = fileInfo.ReleaseDate,
-                }).ToArray(),
+                };
+            }).ToArray();
+
+        return new Result()
+        {
+            StoredFileSegments = storedSegments,
         };
     }
 
@@ -61,19 +70,35 @@ public class RarProcessor(
     {
         if (fileInfo.First16KB is { Length: > 0 } firstBytes)
         {
-            await using var prefix = new LongSeekablePrefixStream(firstBytes);
-            var firstHeaders = await RarUtil.ReadHeadersUntilFirstFileAsync(prefix, password, ct)
-                .ConfigureAwait(false);
-            var firstFileHeader = firstHeaders.FirstOrDefault(x => x.HeaderType == HeaderType.File);
+            try
+            {
+                await using var prefix = new LongSeekablePrefixStream(firstBytes);
+                var firstHeaders = await RarUtil.ReadHeadersUntilFirstFileAsync(prefix, password, ct)
+                    .ConfigureAwait(false);
+                var firstFileHeader = firstHeaders.FirstOrDefault(x => x.HeaderType == HeaderType.File);
 
-            // A split-after file entry continues in the next RAR volume. By
-            // RAR's volume layout it consumes the remainder of this volume, so
-            // there cannot be another file entry here. Crucially, parse this
-            // from the 16KB prefix retained by the initial prep stage before
-            // opening NzbFileStream: the queue cache otherwise downloads the
-            // entire first article before exposing a single header byte.
-            if (CanStopAfterFirstFileHeader(firstFileHeader?.GetIsSplitAfter() == true))
-                return (firstHeaders, await GetFileSizeAsync().ConfigureAwait(false));
+                if (firstFileHeader is not null && firstFileHeader.GetIsEncrypted() && firstFileHeader.GetIsSolid())
+                    throw new Exception("Password-protected rar archives cannot be solid.");
+
+                // A split-after file entry continues in the next RAR volume. By
+                // RAR's volume layout it consumes the remainder of this volume, so
+                // there cannot be another file entry here. Crucially, parse this
+                // from the 16KB prefix retained by the initial prep stage before
+                // opening NzbFileStream: the queue cache otherwise downloads the
+                // entire first article before exposing a single header byte.
+                if (CanStopAfterFirstFileHeader(firstFileHeader?.GetIsSplitAfter() == true))
+                    return (firstHeaders, await GetFileSizeAsync().ConfigureAwait(false));
+            }
+            catch (UnsupportedRarCompressionMethodException)
+            {
+                throw;
+            }
+            catch (Exception e) when (!e.IsCancellationException()
+                                      && e.Message != "Password-protected rar archives cannot be solid.")
+            {
+                // Prefix parsing is an optimization; oversized or unusual headers
+                // fall back to scanning the authoritative full volume stream below.
+            }
         }
 
         // A non-split entry can end before another file begins in this same
@@ -132,12 +157,12 @@ public class RarProcessor(
         // handle the `.partXXX.rar` format
         var partMatch = Regex.Match(filename, @"\.part(\d+)\.rar$", RegexOptions.IgnoreCase);
         if (partMatch.Success)
-            return int.Parse(partMatch.Groups[1].Value);
+            return int.TryParse(partMatch.Groups[1].Value, out var partNum) ? partNum : null;
 
         // handle the `.rXXX` format
         var rMatch = Regex.Match(filename, @"\.r(\d+)$", RegexOptions.IgnoreCase);
         if (rMatch.Success)
-            return int.Parse(rMatch.Groups[1].Value);
+            return int.TryParse(rMatch.Groups[1].Value, out var rNum) ? rNum : null;
 
         // handle the `.rar` format.
         if (filename.EndsWith(".rar", StringComparison.OrdinalIgnoreCase))

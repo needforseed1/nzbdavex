@@ -106,6 +106,13 @@ public class LazyRarProcessor(
 
         var pathInArchive = fileHeader.GetFileName();
         var aesParams = fileHeader.GetAesParams(password, ct);
+        if (fileHeader.GetIsEncrypted() && aesParams is null)
+        {
+            Log.Information(
+                "LazyRarProcessor: {File} is encrypted without usable AES params, falling back to eager",
+                firstInfo.FileName);
+            return null;
+        }
         var totalFileSize = aesParams?.DecodedSize ?? fileHeader.GetUncompressedSize();
 
         // Inner-file-vs-NZB-size sanity check (replaces the dropped
@@ -248,15 +255,25 @@ public class LazyRarProcessor(
         return Regex.Replace(sansExtension, @"\.part\d+$", "", RegexOptions.IgnoreCase);
     }
 
-    // Returns null if filenames don't all match the same RAR naming
-    // convention (mixed schemes are too unusual to support lazily; eager
-    // path handles them via the existing header-derived part numbers).
+    private enum VolumeScheme { PartRar, LegacyRar }
+
+    private readonly record struct ParsedVolume(string BaseName, VolumeScheme Scheme, int Sequence);
+
+    // Returns null if filenames don't all belong to the same archive basename,
+    // use the same RAR naming scheme, or form a contiguous volume sequence
+    // without gaps (mixed/multi-archive NZBs fall back to eager RarProcessor).
     private static List<GetFileInfosStep.FileInfo>? SortByFilename(
         List<GetFileInfosStep.FileInfo> infos,
         out string? failureReason)
     {
-        var ranks = infos.Select(x => (Info: x, Part: ParsePartNumberFromFilename(x.FileName))).ToList();
-        var unknown = ranks.Where(r => r.Part is null).ToList();
+        if (infos.Count == 0)
+        {
+            failureReason = "no RAR volumes";
+            return null;
+        }
+
+        var parsed = infos.Select(x => (Info: x, Volume: ParseVolumeFromFilename(x.FileName))).ToList();
+        var unknown = parsed.Where(r => r.Volume is null).ToList();
         if (unknown.Count > 0)
         {
             failureReason = $"{unknown.Count} filename(s) do not match a supported RAR volume pattern; " +
@@ -264,8 +281,28 @@ public class LazyRarProcessor(
             return null;
         }
 
-        var duplicates = ranks
-            .GroupBy(r => r.Part!.Value)
+        var baseNames = parsed
+            .Select(r => r.Volume!.Value.BaseName)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (baseNames.Count > 1)
+        {
+            failureReason = $"multiple RAR archive basenames in NZB ({string.Join(", ", baseNames.Take(3))})";
+            return null;
+        }
+
+        var schemes = parsed
+            .Select(r => r.Volume!.Value.Scheme)
+            .Distinct()
+            .ToList();
+        if (schemes.Count > 1)
+        {
+            failureReason = "mixed RAR volume naming schemes (.partNN.rar and .rar/.rNN)";
+            return null;
+        }
+
+        var duplicates = parsed
+            .GroupBy(r => r.Volume!.Value.Sequence)
             .Where(group => group.Count() > 1)
             .Select(group => group.Key)
             .ToList();
@@ -275,23 +312,43 @@ public class LazyRarProcessor(
             return null;
         }
 
+        var ordered = parsed.OrderBy(r => r.Volume!.Value.Sequence).ToList();
+        for (var i = 1; i < ordered.Count; i++)
+        {
+            var prev = ordered[i - 1].Volume!.Value.Sequence;
+            var curr = ordered[i].Volume!.Value.Sequence;
+            if (curr != prev + 1)
+            {
+                failureReason = $"missing RAR volume gap between sequence {prev} and {curr}";
+                return null;
+            }
+        }
+
         failureReason = null;
-        return ranks.OrderBy(r => r.Part!.Value).Select(r => r.Info).ToList();
+        return ordered.Select(r => r.Info).ToList();
     }
 
-    // .partXX.rar -> XX, .rXX -> XX + 100, .rar (legacy) -> 0.
-    // The +100 keeps .r00..rNN strictly after .rar in mixed-scheme groups
-    // (which we reject above, but the offset is harmless for pure-scheme groups).
-    private static int? ParsePartNumberFromFilename(string filename)
+    private static ParsedVolume? ParseVolumeFromFilename(string filename)
     {
-        var partMatch = Regex.Match(filename, @"\.part(\d+)\.rar$", RegexOptions.IgnoreCase);
-        if (partMatch.Success) return int.Parse(partMatch.Groups[1].Value);
+        var partMatch = Regex.Match(filename, @"^(?<base>.+)\.part(?<num>\d+)\.rar$", RegexOptions.IgnoreCase);
+        if (partMatch.Success)
+        {
+            if (!int.TryParse(partMatch.Groups["num"].Value, out var partNum) || partNum < 0)
+                return null;
+            return new ParsedVolume(partMatch.Groups["base"].Value, VolumeScheme.PartRar, partNum);
+        }
 
-        var rMatch = Regex.Match(filename, @"\.r(\d+)$", RegexOptions.IgnoreCase);
-        if (rMatch.Success) return int.Parse(rMatch.Groups[1].Value) + 100;
+        var rMatch = Regex.Match(filename, @"^(?<base>.+)\.r(?<num>\d+)$", RegexOptions.IgnoreCase);
+        if (rMatch.Success)
+        {
+            if (!int.TryParse(rMatch.Groups["num"].Value, out var rNum) || rNum < 0 || rNum == int.MaxValue)
+                return null;
+            // .rar is sequence 0; .r00 is 1, .r01 is 2, ...
+            return new ParsedVolume(rMatch.Groups["base"].Value, VolumeScheme.LegacyRar, rNum + 1);
+        }
 
-        if (filename.EndsWith(".rar", StringComparison.OrdinalIgnoreCase))
-            return 0;
+        if (filename.EndsWith(".rar", StringComparison.OrdinalIgnoreCase) && filename.Length > 4)
+            return new ParsedVolume(filename[..^4], VolumeScheme.LegacyRar, 0);
 
         return null;
     }

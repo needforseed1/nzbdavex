@@ -26,6 +26,8 @@ public class FetchCoalescer<T> where T : class
     // not silently truncate an otherwise valid timeout setting.
     private static readonly TimeSpan HardFetchCap = TimeSpan.FromMinutes(65);
     private static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(1);
+    private const int MaxCacheEntries = 512;
+    private const long MaxCacheBytes = 64L * 1024 * 1024;
 
     private readonly ConcurrentDictionary<string, Lazy<Task<T?>>> _inFlight = new();
     private readonly ConcurrentDictionary<string, Entry> _cache = new();
@@ -39,7 +41,15 @@ public class FetchCoalescer<T> where T : class
         if (TryGetCached(url, out var cached)) return cached;
 
         var lazy = _inFlight.GetOrAdd(url, u => new Lazy<Task<T?>>(() => RunSharedAsync(u, fetch)));
-        return await lazy.Value.WaitAsync(ct).ConfigureAwait(false);
+        var sharedTask = lazy.Value;
+        // Observe any fault on the shared task so cancelling this waiter never
+        // produces an UnobservedTaskException.
+        _ = sharedTask.ContinueWith(
+            static t => { _ = t.Exception; },
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        return await sharedTask.WaitAsync(ct).ConfigureAwait(false);
     }
 
     // Path-specific admission must happen before this caller becomes the owner
@@ -71,8 +81,14 @@ public class FetchCoalescer<T> where T : class
             var bytes = await fetch(cts.Token).ConfigureAwait(false);
             if (bytes is not null)
             {
+                var now = _timeProvider.GetUtcNow();
                 var ttl = TimeSpan.FromSeconds(_configManager.GetPreflightTtlSeconds());
-                _cache[url] = new Entry(bytes, _timeProvider.GetUtcNow() + ttl);
+                var size = EstimateSize(bytes);
+                if (size <= MaxCacheBytes)
+                {
+                    _cache[url] = new Entry(bytes, now + ttl, now, size);
+                    EnforceCapacity(now);
+                }
                 SweepIfDue();
             }
             return bytes;
@@ -104,5 +120,41 @@ public class FetchCoalescer<T> where T : class
             if (now >= kv.Value.ExpiresAt) _cache.TryRemove(kv);
     }
 
-    private readonly record struct Entry(T Value, DateTimeOffset ExpiresAt);
+    private void EnforceCapacity(DateTimeOffset now)
+    {
+        if (_cache.Count <= MaxCacheEntries && TotalCachedBytes() <= MaxCacheBytes)
+            return;
+
+        foreach (var kv in _cache)
+            if (now >= kv.Value.ExpiresAt)
+                _cache.TryRemove(kv);
+
+        if (_cache.Count <= MaxCacheEntries && TotalCachedBytes() <= MaxCacheBytes)
+            return;
+
+        long totalBytes = TotalCachedBytes();
+        foreach (var kv in _cache.OrderBy(x => x.Value.InsertedAt).ToList())
+        {
+            if (_cache.Count <= MaxCacheEntries && totalBytes <= MaxCacheBytes) break;
+            if (_cache.TryRemove(kv))
+                totalBytes -= kv.Value.SizeBytes;
+        }
+    }
+
+    private long TotalCachedBytes()
+    {
+        long sum = 0;
+        foreach (var entry in _cache.Values)
+            sum += entry.SizeBytes;
+        return sum;
+    }
+
+    private static long EstimateSize(T value) => value switch
+    {
+        byte[] arr => arr.LongLength,
+        string str => str.Length * 2L,
+        _ => 1024L,
+    };
+
+    private readonly record struct Entry(T Value, DateTimeOffset ExpiresAt, DateTimeOffset InsertedAt, long SizeBytes);
 }

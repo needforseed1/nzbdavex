@@ -1,5 +1,6 @@
 ﻿using System.Security.Cryptography;
 using NzbWebDAV.Models;
+using NzbWebDAV.Services;
 
 namespace NzbWebDAV.Streams
 {
@@ -12,6 +13,7 @@ namespace NzbWebDAV.Streams
         private int _plainStart;
         private int _plainEnd;
         private readonly byte[] _cipherBuffer; // buffer to read ciphertext blocks in chunks
+        private int _partialCipherCount; // unaligned tail bytes preserved across interrupted reads
 
         private long _mWritten; // number of decoded bytes returned already
         private readonly long _mLimit;
@@ -23,7 +25,7 @@ namespace NzbWebDAV.Streams
         private readonly byte[] _mBaseIv;
 
         private const int BlockSize = 16;
-        private const int DefaultPlainBufferSize = 4 << 10; // 4096
+        private const int DefaultPlainBufferSize = 64 << 10; // 65536 (matches PlaybackTransferPump.CopyBufferSize)
 
         public AesDecoderStream(Stream input, AesParams aesParams)
         {
@@ -137,22 +139,33 @@ namespace NzbWebDAV.Streams
                     return totalCopied;
             }
 
-            // Now read ciphertext and decrypt as many blocks as needed/fit
-            while (toReturnAllowed > 0 && _mWritten < _mLimit)
+            // Now read ciphertext and decrypt blocks without over-reading past
+            // the block-aligned span needed by the caller.
+            while (totalCopied == 0 && toReturnAllowed > 0 && _mWritten < _mLimit)
             {
-                // Read up to cipherBuffer.Length bytes from underlying stream in one ReadAsync
-                int cipherRead = 0;
-                int firstRead = await _mStream.ReadAsync(_cipherBuffer, 0, _cipherBuffer.Length, ct)
-                    .ConfigureAwait(false);
-                if (firstRead == 0)
+                int neededAligned = ((toReturnAllowed + BlockSize - 1) / BlockSize) * BlockSize;
+                int desiredTotal = Math.Min(_cipherBuffer.Length, Math.Max(BlockSize, neededAligned));
+                int cipherRead = _partialCipherCount;
+                if (cipherRead < desiredTotal)
                 {
-                    throw new EndOfStreamException("Ciphertext ended before the declared decoded length.");
+                    int toRead = desiredTotal - cipherRead;
+                    int firstRead = await _mStream.ReadAsync(_cipherBuffer, cipherRead, toRead, ct)
+                        .ConfigureAwait(false);
+                    if (firstRead == 0)
+                    {
+                        if (cipherRead == 0)
+                            throw new EndOfStreamException("Ciphertext ended before the declared decoded length.");
+                        throw new EndOfStreamException(
+                            "Unexpected end of ciphertext stream (not a multiple of block size).");
+                    }
+
+                    cipherRead += firstRead;
+                    _partialCipherCount = cipherRead;
                 }
 
-                cipherRead = firstRead;
-
-                // If we didn't read an integral number of blocks, try to read more until we either have whole blocks
-                // or underlying stream returns 0. Given the constructor check, partial final block is considered error.
+                // If we didn't read an integral number of blocks, finish the partial
+                // block while keeping _partialCipherCount updated so a mid-block
+                // cancellation or error never desyncs CBC block alignment.
                 while ((cipherRead & (BlockSize - 1)) != 0)
                 {
                     int need = BlockSize - (cipherRead & (BlockSize - 1));
@@ -165,7 +178,11 @@ namespace NzbWebDAV.Streams
                     }
 
                     cipherRead += r;
+                    _partialCipherCount = cipherRead;
                 }
+
+                // All bytes in _cipherBuffer[0..cipherRead] now form whole AES blocks.
+                _partialCipherCount = 0;
 
                 // Decrypt as many whole blocks as will fit into the plainBuffer
                 int decryptOffset = 0;
@@ -245,10 +262,14 @@ namespace NzbWebDAV.Streams
             if (target < 0 || target > _mLimit)
                 throw new ArgumentOutOfRangeException(nameof(offset), "Seek position outside stream limits");
 
+            if (!_pendingSeekPosition.HasValue && target == _mWritten)
+                return target;
+
             // Defer heavy work to next ReadAsync (seek is "instant")
             _pendingSeekPosition = target;
-            // clear decrypted buffer so it doesn't leak across seeks
+            // clear decrypted and partial ciphertext buffers so they don't leak across seeks
             _plainStart = _plainEnd = 0;
+            _partialCipherCount = 0;
             return target;
         }
 
@@ -261,11 +282,13 @@ namespace NzbWebDAV.Streams
         {
             if (offset < 0 || offset > _mLimit) throw new ArgumentOutOfRangeException(nameof(offset));
 
+            using var discardZeroFill = new PlaybackZeroFillScope(discard: true);
             long blockIndex = offset / BlockSize;
             int blockOffset = (int)(offset % BlockSize);
 
             long cipherPosForRead = (blockIndex > 0) ? (blockIndex - 1) * BlockSize : 0L;
             _mStream.Seek(cipherPosForRead, SeekOrigin.Begin);
+            _partialCipherCount = 0;
 
             // determine IV: previous ciphertext block (if blockIndex>0) or base IV
             var iv = new byte[BlockSize];

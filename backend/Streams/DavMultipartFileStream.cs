@@ -17,7 +17,10 @@ public class DavMultipartFileStream : Stream
     private readonly long _length;
 
     private long _position;
-    private CombinedStream? _innerStream;
+    private int _currentPartIndex = -1;
+    private Stream? _currentPartStream;
+    private long _currentPartRemaining;
+    private bool _currentPartIsPadding;
     private bool _disposed;
 
     public DavMultipartFileStream(
@@ -37,15 +40,14 @@ public class DavMultipartFileStream : Stream
             && (_mpf.Metadata.PendingParts?.Length ?? 0) > 0)
         {
             // Fire-and-forget: resolve every trailing volume's header in the
-            // BACKGROUND so reads never block on it. The first volume is already
-            // resolved at import, so byte 0 streams immediately while the rest
-            // fill in behind the player at Low priority (CancellationToken.None
-            // carries no High-priority context, so these fetches always yield to
-            // live playback). A seek that outruns this pass is covered on demand
-            // by EnsureCoveringAsync — the resolver coalesces the two by segment
-            // id so a volume is never fetched twice, and persists the result so
-            // the next open of this file resolves nothing at all.
-            _ = PreWarmAsync();
+            // BACKGROUND so reads never block on it. Suppress ExecutionContext
+            // flow so request-scoped AsyncLocals (PlaybackDiagnosticContext,
+            // ProviderUsageTracker, ReadSessionScope) never leak into background
+            // pre-warming.
+            using (ExecutionContext.SuppressFlow())
+            {
+                _ = Task.Run(PreWarmAsync);
+            }
         }
     }
 
@@ -72,7 +74,7 @@ public class DavMultipartFileStream : Stream
 
     public override void Flush()
     {
-        _innerStream?.Flush();
+        _currentPartStream?.Flush();
     }
 
     public override int Read(byte[] buffer, int offset, int count)
@@ -88,11 +90,52 @@ public class DavMultipartFileStream : Stream
         ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
         if (_position >= _length || buffer.IsEmpty) return 0;
-        _innerStream ??= await GetFileStreamAsync(_position, cancellationToken).ConfigureAwait(false);
+
         var bytesToRead = (int)Math.Min(buffer.Length, _length - _position);
-        var read = await _innerStream.ReadAsync(buffer[..bytesToRead], cancellationToken).ConfigureAwait(false);
-        _position += read;
-        return read;
+        var slice = buffer[..bytesToRead];
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_currentPartStream is null)
+            {
+                if (!await OpenNextPartStreamAsync(cancellationToken).ConfigureAwait(false))
+                    return 0;
+            }
+
+            var readLimit = (int)Math.Min(slice.Length, _currentPartRemaining);
+            var read = readLimit > 0
+                ? await _currentPartStream!.ReadAsync(slice[..readLimit], cancellationToken).ConfigureAwait(false)
+                : 0;
+            if (read > 0)
+            {
+                _position += read;
+                _currentPartRemaining -= read;
+                if (_currentPartRemaining == 0)
+                    await CloseCurrentPartAsync(advancePart: true).ConfigureAwait(false);
+                return read;
+            }
+
+            // Underlying part returned EOF before its declared FilePartByteRange
+            // was exhausted (e.g., short zero-filled segment or truncated volume).
+            // Never silently concatenate the next volume at a shifted offset.
+            if (_currentPartRemaining > 0 && !_currentPartIsPadding)
+            {
+                if (_mpf.Metadata.AesParams is not null)
+                    throw new EndOfStreamException(
+                        $"Encrypted archive volume {_currentPartIndex} ended {_currentPartRemaining} bytes short of its declared length.");
+
+                await _currentPartStream!.DisposeAsync().ConfigureAwait(false);
+                _currentPartStream = new ZeroFilledSegmentStream(
+                    _currentPartRemaining,
+                    $"multipart-volume-{_currentPartIndex}",
+                    PlaybackDiagnosticContext.Current);
+                _currentPartIsPadding = true;
+                continue;
+            }
+
+            await CloseCurrentPartAsync(advancePart: true).ConfigureAwait(false);
+        }
     }
 
     public override long Seek(long offset, SeekOrigin origin)
@@ -104,8 +147,11 @@ public class DavMultipartFileStream : Stream
         ArgumentOutOfRangeException.ThrowIfNegative(absoluteOffset);
         if (_position == absoluteOffset) return _position;
         _position = absoluteOffset;
-        _innerStream?.Dispose();
-        _innerStream = null;
+        _currentPartStream?.Dispose();
+        _currentPartStream = null;
+        _currentPartIndex = -1;
+        _currentPartRemaining = 0;
+        _currentPartIsPadding = false;
         return _position;
     }
 
@@ -163,22 +209,58 @@ public class DavMultipartFileStream : Stream
         throw new SeekPositionNotFoundException($"Corrupt file. Cannot seek to byte position {byteOffset}.");
     }
 
-    private async Task<CombinedStream> GetFileStreamAsync(long rangeStart, CancellationToken ct)
+    private async Task<bool> OpenNextPartStreamAsync(CancellationToken ct)
     {
-        // Resolve only enough trailing volumes to cover the requested offset —
-        // no waiting on the background pre-warm. For byte 0 that's nothing (the
-        // first volume is resolved at import), so playback starts immediately.
-        // A seek into a not-yet-resolved volume resolves the gap up to it here,
-        // sharing in-flight work with the pre-warm via the resolver, so the
-        // player only ever waits for volumes up to where it actually jumped —
-        // never the whole archive.
-        var meta = await EnsureCoveringAsync(rangeStart, ct).ConfigureAwait(false);
+        long extraOffset = 0;
+        if (_currentPartIndex < 0)
+        {
+            var meta = await EnsureCoveringAsync(_position, ct).ConfigureAwait(false);
+            if (_position == 0)
+            {
+                _currentPartIndex = 0;
+                extraOffset = 0;
+            }
+            else
+            {
+                var (partIdx, partOffset) = SeekFilePart(meta, _position);
+                _currentPartIndex = partIdx;
+                extraOffset = _position - partOffset;
+            }
+        }
 
-        if (rangeStart == 0)
-            return new CombinedStream(EnumerateFromPart(0, 0, ct));
+        var currentMeta = _mpf.Metadata;
+        var fileParts = currentMeta.FileParts ?? [];
+        if (_currentPartIndex >= fileParts.Length)
+        {
+            if (_resolver != null && currentMeta.IsLazy && (currentMeta.PendingParts?.Length ?? 0) > 0)
+            {
+                currentMeta = await _resolver.ResolveNextAsync(_mpf, ct).ConfigureAwait(false);
+                fileParts = currentMeta.FileParts ?? [];
+            }
 
-        var (filePartIndex, filePartOffset) = SeekFilePart(meta, rangeStart);
-        return new CombinedStream(EnumerateFromPart(filePartIndex, rangeStart - filePartOffset, ct));
+            if (_currentPartIndex >= fileParts.Length)
+                return false;
+        }
+
+        var part = fileParts[_currentPartIndex];
+        var remaining = part.FilePartByteRange.Count - extraOffset;
+        var stream = await OpenPartAsync(part, extraOffset, ct).ConfigureAwait(false);
+        _currentPartStream = stream;
+        _currentPartRemaining = remaining;
+        _currentPartIsPadding = false;
+        return true;
+    }
+
+    private async Task CloseCurrentPartAsync(bool advancePart)
+    {
+        if (_currentPartStream is not null)
+        {
+            await _currentPartStream.DisposeAsync().ConfigureAwait(false);
+            _currentPartStream = null;
+        }
+        _currentPartRemaining = 0;
+        _currentPartIsPadding = false;
+        if (advancePart) _currentPartIndex++;
     }
 
     // Resolve trailing volumes up to (and including) the one that contains
@@ -188,38 +270,6 @@ public class DavMultipartFileStream : Stream
     {
         if (_resolver is null || !_mpf.Metadata.IsLazy) return _mpf.Metadata;
         return await _resolver.EnsureResolvedThroughAsync(_mpf, byteOffset, ct).ConfigureAwait(false);
-    }
-
-    // Lazy iterator over the file's volume sequence. Each yielded Task opens
-    // one volume's segment range. When we run out of resolved FileParts but
-    // PendingParts remain, the next yield triggers lazy resolution before
-    // opening — so the player keeps streaming across volume boundaries
-    // without having paid for them at mount time.
-    private IEnumerable<Task<Stream>> EnumerateFromPart(int firstFilePartIndex, long firstOffset, CancellationToken ct)
-    {
-        var i = firstFilePartIndex;
-        while (true)
-        {
-            var meta = _mpf.Metadata;
-            var fileParts = meta.FileParts ?? [];
-            if (i < fileParts.Length)
-            {
-                var part = fileParts[i];
-                var extraOffset = (i == firstFilePartIndex) ? firstOffset : 0;
-                yield return OpenPartAsync(part, extraOffset, ct);
-                i++;
-                continue;
-            }
-
-            if (_resolver != null && meta.IsLazy && (meta.PendingParts?.Length ?? 0) > 0)
-            {
-                yield return ResolveAndOpenAsync(i, ct);
-                i++;
-                continue;
-            }
-
-            yield break;
-        }
     }
 
     private async Task<Stream> OpenPartAsync(DavMultipartFile.FilePart part, long extraOffset, CancellationToken ct)
@@ -232,31 +282,22 @@ public class DavMultipartFileStream : Stream
         return stream.LimitLength(part.FilePartByteRange.Count - extraOffset);
     }
 
-    private async Task<Stream> ResolveAndOpenAsync(int targetIndex, CancellationToken ct)
-    {
-        await _resolver!.ResolveNextAsync(_mpf, ct).ConfigureAwait(false);
-        var meta = _mpf.Metadata;
-        if (targetIndex >= meta.FileParts.Length)
-        {
-            // Resolver should always grow FileParts when there were pending
-            // parts. If we land here, treat as EOF — CombinedStream advances
-            // to the next yield (which will hit yield break).
-            return new MemoryStream(Array.Empty<byte>(), writable: false);
-        }
-        return await OpenPartAsync(meta.FileParts[targetIndex], 0, ct).ConfigureAwait(false);
-    }
-
     protected override void Dispose(bool disposing)
     {
         if (_disposed) return;
-        _innerStream?.Dispose();
+        _currentPartStream?.Dispose();
+        _currentPartStream = null;
         _disposed = true;
     }
 
     public override async ValueTask DisposeAsync()
     {
         if (_disposed) return;
-        if (_innerStream != null) await _innerStream.DisposeAsync().ConfigureAwait(false);
+        if (_currentPartStream != null)
+        {
+            await _currentPartStream.DisposeAsync().ConfigureAwait(false);
+            _currentPartStream = null;
+        }
         _disposed = true;
         GC.SuppressFinalize(this);
     }

@@ -40,10 +40,16 @@ internal sealed class LazyRarResolutionCache : IDisposable
         var task = shared.Value;
 
         // Every caller may register this cheap removal continuation. The
-        // key/value remove keeps an older completion from deleting newer work.
+        // key/value remove keeps an older completion from deleting newer work,
+        // and observing t.Exception prevents UnobservedTaskException when all
+        // callers cancel before a shared fault settles.
         _ = task.ContinueWith(
-            _ => _inFlight.TryRemove(
-                new KeyValuePair<CacheKey, Lazy<Task<DavMultipartFile.FilePart>>>(key, shared)),
+            t =>
+            {
+                _ = t.Exception;
+                _inFlight.TryRemove(
+                    new KeyValuePair<CacheKey, Lazy<Task<DavMultipartFile.FilePart>>>(key, shared));
+            },
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);

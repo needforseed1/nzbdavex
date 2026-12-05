@@ -23,42 +23,58 @@ public class ExceptionMiddleware(RequestDelegate next)
                 context.Response.StatusCode = 499; // Non-standard status code for client closed request
                 await context.Response.WriteAsync("Client closed request.").ConfigureAwait(false);
             }
+            else
+            {
+                context.Abort();
+            }
         }
         catch (UsenetArticleNotFoundException e)
         {
+            var filePath = GetRequestFilePath(context);
+            Log.Error($"File `{filePath}` has missing articles: {e.Message}");
+
             if (!context.Response.HasStarted)
             {
                 context.Response.Clear();
                 context.Response.StatusCode = 404;
             }
-
-            var filePath = GetRequestFilePath(context);
-            Log.Error($"File `{filePath}` has missing articles: {e.Message}");
+            else
+            {
+                context.Abort();
+            }
         }
         catch (SeekPositionNotFoundException)
         {
+            var filePath = GetRequestFilePath(context);
+            var seekPosition = HttpByteRange.Parse(context.Request)?.Start?.ToString() ?? "unknown";
+            Log.Error($"File `{filePath}` could not seek to byte position: {seekPosition}");
+
             if (!context.Response.HasStarted)
             {
                 context.Response.Clear();
                 context.Response.StatusCode = 404;
             }
-
-            var filePath = GetRequestFilePath(context);
-            var seekPosition = HttpByteRange.Parse(context.Request)?.Start?.ToString() ?? "unknown";
-            Log.Error($"File `{filePath}` could not seek to byte position: {seekPosition}");
+            else
+            {
+                context.Abort();
+            }
         }
         catch (Exception e) when (IsDavItemRequest(context))
         {
+            var filePath = GetRequestFilePath(context);
+            var seekPosition = HttpByteRange.Parse(context.Request)?.Start?.ToString() ?? "0";
+            Log.Error($"File `{filePath}` could not be read from byte position: {seekPosition} " +
+                      $"due to unhandled {e.GetType()}: {e.Message}");
+
             if (!context.Response.HasStarted)
             {
                 context.Response.Clear();
                 context.Response.StatusCode = 500;
             }
-
-            var filePath = GetRequestFilePath(context);
-            var seekPosition = HttpByteRange.Parse(context.Request)?.Start?.ToString() ?? "0";
-            Log.Error($"File `{filePath}` could not be read from byte position: {seekPosition} " +
-                      $"due to unhandled {e.GetType()}: {e.Message}");
+            else
+            {
+                context.Abort();
+            }
         }
     }
 

@@ -64,6 +64,41 @@ public class BlobStore
         });
     }
 
+    /// <summary>
+    /// Updates an existing blob atomically without resurrecting a blob that has
+    /// been deleted concurrently (e.g., during lazy RAR resolution persistence).
+    /// </summary>
+    public static async Task<bool> WriteBlobIfExists<T>(Guid id, T blob)
+    {
+        var blobPath = GetBlobPath(id);
+        if (!File.Exists(blobPath)) return false;
+
+        var fileStream = OpenTemporaryBlobWrite(blobPath, out var temporaryPath);
+        try
+        {
+            await using (fileStream.ConfigureAwait(false))
+            {
+                await using var compressionStream = new CompressionStream(
+                    fileStream,
+                    CompressionLevel,
+                    leaveOpen: true);
+                await MemoryPackSerializer.SerializeAsync(compressionStream, blob).ConfigureAwait(false);
+                await fileStream.FlushAsync().ConfigureAwait(false);
+            }
+
+            lock (LockObj)
+            {
+                if (!File.Exists(blobPath)) return false;
+                File.Move(temporaryPath, blobPath, overwrite: true);
+                return true;
+            }
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
+        }
+    }
+
     private static async Task WriteBlobFile(string blobPath, Func<Stream, Task> writeAsync)
     {
         var fileStream = OpenTemporaryBlobWrite(blobPath, out var temporaryPath);
@@ -111,14 +146,15 @@ public class BlobStore
     {
         var blobPath = GetBlobPath(id);
 
-        // Delete the file
-        if (File.Exists(blobPath))
-        {
-            File.Delete(blobPath);
-        }
-
         lock (LockObj)
         {
+            // Delete the file under LockObj so WriteBlobIfExists cannot race
+            // between its File.Exists check and File.Move to resurrect it.
+            if (File.Exists(blobPath))
+            {
+                File.Delete(blobPath);
+            }
+
             // Clean up empty directories
             // Structure: CONFIG_PATH/blobs/{firstTwo}/{nextTwo}/{fileName}
             var nextTwoDir = Path.GetDirectoryName(blobPath);

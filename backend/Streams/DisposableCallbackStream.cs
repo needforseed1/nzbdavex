@@ -24,30 +24,51 @@ public class DisposableCallbackStream : Stream
     protected override void Dispose(bool disposing)
     {
         if (_disposed) return;
-
-        if (disposing)
-        {
-            _inner.Dispose();
-            _onDispose?.Invoke();
-        }
-
         _disposed = true;
-        base.Dispose(disposing);
+
+        try
+        {
+            if (disposing)
+            {
+                try
+                {
+                    _inner.Dispose();
+                }
+                finally
+                {
+                    _onDispose?.Invoke();
+                }
+            }
+        }
+        finally
+        {
+            base.Dispose(disposing);
+        }
     }
 
     public override async ValueTask DisposeAsync()
     {
         if (_disposed) return;
-
-        await _inner.DisposeAsync().ConfigureAwait(false);
-
-        if (_onDisposeAsync != null)
-            await _onDisposeAsync().ConfigureAwait(false);
-        else
-            _onDispose?.Invoke();
-
         _disposed = true;
-        await base.DisposeAsync().ConfigureAwait(false);
+
+        try
+        {
+            try
+            {
+                await _inner.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                if (_onDisposeAsync != null)
+                    await _onDisposeAsync().ConfigureAwait(false);
+                else
+                    _onDispose?.Invoke();
+            }
+        }
+        finally
+        {
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     // Core stream overrides

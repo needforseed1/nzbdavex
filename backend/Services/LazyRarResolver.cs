@@ -1,10 +1,13 @@
 using System.Collections.Concurrent;
 using NzbWebDAV.Clients.Usenet;
+using NzbWebDAV.Clients.Usenet.Concurrency;
+using NzbWebDAV.Clients.Usenet.Contexts;
 using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Models;
+using NzbWebDAV.Streams;
 using NzbWebDAV.Utils;
 using Serilog;
 using SharpCompress.Common.Rar;
@@ -21,6 +24,7 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
 {
     private const int MaxConcurrentPasswordedHeaderParses = 1;
     private const int MaxConcurrentPasswordedNetworkHeaderParses = 2;
+    private static readonly TimeSpan SharedResolutionTimeout = TimeSpan.FromSeconds(90);
 
     private readonly LazyRarResolutionCache _resolutionCache = new();
     private readonly SemaphoreSlim _passwordedNetworkHeaderParses =
@@ -31,6 +35,8 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
     private sealed class Persistor
     {
         public readonly SemaphoreSlim Sem = new(1, 1);
+        public int ActiveWriters;
+        public int MaxResolvedPartCount;
         public long LatestStamp;
     }
 
@@ -94,10 +100,12 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
                     configManager.GetMaxDownloadConnections(),
                     meta.ArchivePassword);
                 using var semaphore = new SemaphoreSlim(maxConcurrency);
+                using var batchCts = ContextualCancellationTokenSource.CreateLinkedTokenSource(ct);
+                var batchToken = batchCts.Token;
 
                 var resolveTasks = partsToResolve.Select(async part =>
                 {
-                    await semaphore.WaitAsync(ct).ConfigureAwait(false);
+                    await semaphore.WaitAsync(batchToken).ConfigureAwait(false);
                     try
                     {
                         return await GetOrStartResolutionAsync(
@@ -105,7 +113,14 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
                             part,
                             rar3DerivedKeyCache,
                             rar5DerivedKeyCache,
-                            evidence, metrics, ct).ConfigureAwait(false);
+                            evidence, metrics, batchToken).ConfigureAwait(false);
+                    }
+                    catch (Exception e) when (!e.IsCancellationException())
+                    {
+                        // Fail fast: cancel unstarted sibling volume waits once any
+                        // volume fails with a non-cancellation error.
+                        try { batchCts.Cancel(); } catch (ObjectDisposedException) { }
+                        throw;
                     }
                     finally
                     {
@@ -115,7 +130,22 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
 
                 var beforeResolvedBytes = resolvedBytes;
                 var beforePendingCount = pending.Length;
-                var resolveds = await Task.WhenAll(resolveTasks).ConfigureAwait(false);
+                DavMultipartFile.FilePart[] resolveds;
+                try
+                {
+                    resolveds = await Task.WhenAll(resolveTasks).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Surface the real non-cancellation fault if one triggered batch abort.
+                    var primaryFault = resolveTasks
+                        .Where(t => t.IsFaulted && t.Exception is not null)
+                        .SelectMany(t => t.Exception!.InnerExceptions)
+                        .FirstOrDefault(e => !e.IsCancellationException());
+                    if (primaryFault is not null)
+                        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(primaryFault).Throw();
+                    throw;
+                }
                 meta = CommitResolvedBatch(mpf, resolveds);
 
                 var afterPendingCount = (meta.PendingParts ?? []).Length;
@@ -197,17 +227,26 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
         var firstSeg = pending.SegmentIds.FirstOrDefault()
             ?? throw new InvalidDataException("Lazy RAR pending volume has no segment IDs.");
 
-        // CancellationToken.None for the shared work so one caller bailing
-        // out doesn't kill resolution for others waiting on it.
+        // Decouple shared work from a single caller's cancellation so one
+        // request bailing out doesn't kill resolution for others, while still
+        // preserving High playback priority and enforcing a bounded timeout.
+        var callerPriority = callerCt.GetContext<DownloadPriorityContext>();
         return _resolutionCache.GetOrCreateAsync(
             mpf.Id,
             firstSeg,
-            () => DoResolveAsync(
-                mpf,
-                pending,
-                rar3DerivedKeyCache,
-                rar5DerivedKeyCache,
-                CancellationToken.None, evidence, metrics),
+            async () =>
+            {
+                using var workCts = ContextualCancellationTokenSource.CreateLinkedTokenSource(CancellationToken.None);
+                workCts.CancelAfter(SharedResolutionTimeout);
+                if (callerPriority is not null)
+                    workCts.SetContext(callerPriority);
+                return await DoResolveAsync(
+                    mpf,
+                    pending,
+                    rar3DerivedKeyCache,
+                    rar5DerivedKeyCache,
+                    workCts.Token, evidence, metrics).ConfigureAwait(false);
+            },
             callerCt);
     }
 
@@ -238,7 +277,7 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
             try
             {
                 using var prefixTiming = metrics?.CachedPrefix();
-                await using var prefixStream = new MemoryStream(prefix, writable: false);
+                await using var prefixStream = new LongSeekablePrefixStream(prefix);
                 match = await FindContinuationHeaderAsync(
                     prefixStream,
                     meta.ArchivePassword,
@@ -266,15 +305,42 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
             try
             {
                 using var networkTiming = metrics?.NetworkHeader();
-                await using var stream = usenetClient.GetFileStream(
-                    pending.SegmentIds, pending.SegmentIdByteRange.Count, readAheadBytes: 0);
-                match = await FindContinuationHeaderAsync(
-                    stream,
-                    meta.ArchivePassword,
-                    pathInArchive,
-                    rar3DerivedKeyCache,
-                    rar5DerivedKeyCache,
-                    ct).ConfigureAwait(false);
+                using var discardZeroFill = new PlaybackZeroFillScope(discard: true);
+                var initialSize = pending.SegmentIdByteRange.Count;
+                if (initialSize > 0)
+                {
+                    await using var stream = usenetClient.GetFileStream(
+                        pending.SegmentIds, initialSize, readAheadBytes: 0);
+                    match = await FindContinuationHeaderAsync(
+                        stream,
+                        meta.ArchivePassword,
+                        pathInArchive,
+                        rar3DerivedKeyCache,
+                        rar5DerivedKeyCache,
+                        ct).ConfigureAwait(false);
+                }
+
+                // If the stored SegmentIdByteRange was underestimated and caused
+                // premature EOF before the continuation header, probe the true
+                // volume size from Usenet and retry once.
+                if (match is null)
+                {
+                    var probedSize = await RarVolumeBounds.EnsureContainsPayloadAsync(
+                        pending.SegmentIds, initialSize, Math.Max(initialSize + 1, 1),
+                        usenetClient, ct).ConfigureAwait(false);
+                    if (probedSize > initialSize)
+                    {
+                        await using var retryStream = usenetClient.GetFileStream(
+                            pending.SegmentIds, probedSize, readAheadBytes: 0);
+                        match = await FindContinuationHeaderAsync(
+                            retryStream,
+                            meta.ArchivePassword,
+                            pathInArchive,
+                            rar3DerivedKeyCache,
+                            rar5DerivedKeyCache,
+                            ct).ConfigureAwait(false);
+                    }
+                }
             }
             finally
             {
@@ -286,8 +352,20 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
             throw new InvalidDataException(
                 $"Lazy RAR resolution: continuation header for '{pathInArchive}' not found in trailing volume.");
 
+        if (match.GetIsSolid())
+            throw new InvalidDataException(
+                $"Lazy RAR resolution: trailing volume for '{pathInArchive}' is solid and unsupported.");
+
+        var isSplitBefore = (bool)match.GetReflectionProperty("IsSplitBefore")!;
+        if (!isSplitBefore)
+            throw new InvalidDataException(
+                $"Lazy RAR resolution: volume header for '{pathInArchive}' is not a split continuation.");
+
         var dataStart = match.GetDataStartPosition();
         var dataSize = match.GetAdditionalDataSize();
+        if (dataStart < 0 || dataSize <= 0)
+            throw new InvalidDataException(
+                $"Lazy RAR resolution: invalid payload bounds ({dataStart}, {dataSize}) for '{pathInArchive}'.");
         var payloadEnd = checked(dataStart + dataSize);
         long volumeSize;
         using (pending.SegmentIdByteRange.Count < payloadEnd ? metrics?.BoundsRepair() : null)
@@ -383,7 +461,8 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
             };
 
             mpf.Metadata = newMeta;
-            _ = SchedulePersistAsync(mpf);
+            var snapshot = new DavMultipartFile { Id = mpf.Id, Metadata = newMeta };
+            _ = SchedulePersistAsync(snapshot, newParts.Length);
             return newMeta;
         }
     }
@@ -420,26 +499,67 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
         return sum;
     }
 
-    private async Task SchedulePersistAsync(DavMultipartFile mpf)
+    private async Task SchedulePersistAsync(DavMultipartFile snapshot, int resolvedPartCount)
     {
-        var p = _persistors.GetOrAdd(mpf.Id, _ => new Persistor());
-        var myStamp = Interlocked.Increment(ref p.LatestStamp);
+        Persistor p;
+        while (true)
+        {
+            p = _persistors.GetOrAdd(snapshot.Id, _ => new Persistor());
+            var cur = Volatile.Read(ref p.ActiveWriters);
+            if (cur < 0)
+            {
+                _persistors.TryRemove(new KeyValuePair<Guid, Persistor>(snapshot.Id, p));
+                continue;
+            }
+            if (Interlocked.CompareExchange(ref p.ActiveWriters, cur + 1, cur) == cur)
+                break;
+        }
 
-        await p.Sem.WaitAsync().ConfigureAwait(false);
+        var myStamp = Interlocked.Increment(ref p.LatestStamp);
+        var semaphoreAcquired = false;
         try
         {
-            if (Volatile.Read(ref p.LatestStamp) != myStamp) return;
-            await BlobStore.WriteBlob(mpf.Id, mpf).ConfigureAwait(false);
+            await p.Sem.WaitAsync().ConfigureAwait(false);
+            semaphoreAcquired = true;
+            if (resolvedPartCount < Volatile.Read(ref p.MaxResolvedPartCount))
+                return;
+            if (Volatile.Read(ref p.LatestStamp) != myStamp
+                && resolvedPartCount <= Volatile.Read(ref p.MaxResolvedPartCount))
+                return;
+
+            // Check on-disk progress once per persistor lifetime so an older
+            // request instance can never regress a more-resolved blob even
+            // after an idle persistor eviction.
+            if (p.MaxResolvedPartCount == 0)
+            {
+                var existing = await BlobStore.ReadBlob<DavMultipartFile>(snapshot.Id).ConfigureAwait(false);
+                if (existing is null) return;
+                var existingCount = existing.Metadata.FileParts?.Length ?? 0;
+                p.MaxResolvedPartCount = existingCount;
+                if (resolvedPartCount <= existingCount)
+                    return;
+            }
+
+            var persisted = await BlobStore.WriteBlobIfExists(snapshot.Id, snapshot).ConfigureAwait(false);
+            if (persisted && resolvedPartCount > p.MaxResolvedPartCount)
+                p.MaxResolvedPartCount = resolvedPartCount;
         }
         catch (Exception e)
         {
             Log.Warning(e,
                 "Failed to persist lazy-resolved RAR multipart {Id}; will re-resolve on next restart",
-                mpf.Id);
+                snapshot.Id);
         }
         finally
         {
-            p.Sem.Release();
+            if (semaphoreAcquired)
+                p.Sem.Release();
+            if (Interlocked.Decrement(ref p.ActiveWriters) == 0
+                && Interlocked.CompareExchange(ref p.ActiveWriters, int.MinValue, 0) == 0)
+            {
+                _persistors.TryRemove(new KeyValuePair<Guid, Persistor>(snapshot.Id, p));
+                p.Sem.Dispose();
+            }
         }
     }
 
@@ -447,5 +567,13 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
     {
         _resolutionCache.Dispose();
         _passwordedNetworkHeaderParses.Dispose();
+        foreach (var kv in _persistors)
+        {
+            if (Interlocked.CompareExchange(ref kv.Value.ActiveWriters, int.MinValue, 0) == 0
+                && _persistors.TryRemove(kv))
+            {
+                kv.Value.Sem.Dispose();
+            }
+        }
     }
 }

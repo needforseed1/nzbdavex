@@ -8,7 +8,10 @@ using Serilog;
 
 namespace NzbWebDAV.Services;
 
-public class VariantResolver(ConfigManager configManager)
+public class VariantResolver(
+    ConfigManager configManager,
+    CandidateNegativeCache? negativeCache = null,
+    ActiveReadRegistry? activeReadRegistry = null)
 {
     public static string? BuildContentGroupKey(string? type, string? id)
     {
@@ -101,7 +104,7 @@ public class VariantResolver(ConfigManager configManager)
         var strategy = configManager.GetVariantsEvictionStrategy();
         if (strategy == "never") return Array.Empty<Guid>();
 
-        var variants = await LoadVariantsAsync(dbClient.Ctx, contentGroupKey, ct).ConfigureAwait(false);
+        var variants = await LoadVariantsAsync(dbClient.Ctx, contentGroupKey, ct, excludeBroken: false).ConfigureAwait(false);
         if (variants.Count <= cap) return Array.Empty<Guid>();
 
         var grace = TimeSpan.FromSeconds(configManager.GetVariantsEvictionActiveGraceSeconds());
@@ -111,12 +114,15 @@ public class VariantResolver(ConfigManager configManager)
         // LastPlayedAt until the fire-and-forget MarkPlayedAsync lands — without the
         // CreatedAt guard, LRU would rank it oldest and evict the copy we just fetched.
         var createdCutoff = DateTime.Now - grace;
+        var activeReadIds = activeReadRegistry?.GetRecentlyReadIds(grace);
 
         bool IsProtected(VariantRow v) =>
-            (v.LastPlayedAt is { } t && t >= graceCutoff) || v.CreatedAt >= createdCutoff;
+            (activeReadIds?.Contains(v.HistoryItemId) ?? false)
+            || (v.LastPlayedAt is { } t && t >= graceCutoff)
+            || v.CreatedAt >= createdCutoff;
 
         DateTimeOffset LastUse(VariantRow v) => v.LastPlayedAt
-            ?? new DateTimeOffset(DateTime.SpecifyKind(v.CreatedAt, DateTimeKind.Local));
+            ?? LocalToDateTimeOffset(v.CreatedAt);
 
         var ranked = strategy switch
         {
@@ -224,14 +230,28 @@ public class VariantResolver(ConfigManager configManager)
         return best is null ? null : new VariantMatch(best, bestDelta);
     }
 
-    private static async Task<List<VariantRow>> LoadVariantsAsync(
+    private static DateTimeOffset LocalToDateTimeOffset(DateTime value)
+    {
+        var local = DateTime.SpecifyKind(value, DateTimeKind.Local);
+        if (TimeZoneInfo.Local.IsInvalidTime(local))
+            local = local.AddHours(1);
+        return new DateTimeOffset(local, TimeZoneInfo.Local.GetUtcOffset(local));
+    }
+
+    private async Task<List<VariantRow>> LoadVariantsAsync(
         DavDatabaseContext ctx,
         string contentGroupKey,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool excludeBroken = true)
     {
-        var rows = await ctx.HistoryItems.AsNoTracking()
+        var brokenIds = excludeBroken ? negativeCache?.SnapshotBrokenHistoryItems() : null;
+        var query = ctx.HistoryItems.AsNoTracking()
             .Where(h => h.ContentGroupKey == contentGroupKey
-                        && h.DownloadStatus == HistoryItem.DownloadStatusOption.Completed)
+                        && h.DownloadStatus == HistoryItem.DownloadStatusOption.Completed);
+        if (brokenIds is { Count: > 0 })
+            query = query.Where(h => !brokenIds.Contains(h.Id));
+
+        var rows = await query
             .Select(h => new
             {
                 HistoryItemId = h.Id,
@@ -244,6 +264,7 @@ public class VariantResolver(ConfigManager configManager)
             .ToListAsync(ct).ConfigureAwait(false);
 
         return rows
+            .Where(r => !excludeBroken || r.LargestFileSize.HasValue)
             .Select(r => new VariantRow(r.HistoryItemId, r.LargestFileSize, r.LastPlayedAt, r.CreatedAt))
             .ToList();
     }

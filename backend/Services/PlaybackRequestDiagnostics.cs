@@ -88,10 +88,10 @@ internal sealed class PlaybackRequestDiagnostics
             BufferSnapshot());
 
         if (upstreamReadMs >= _stallThreshold.TotalMilliseconds)
-            RecordWait("upstream-read", upstreamReadMs, upstreamReportedMs, position - bytes, upstreamOnset);
+            RecordWait("upstream-read", upstreamReadMs, upstreamReportedMs, position - bytes, upstreamOnset, completed: true);
         if (downstreamWriteMs >= _stallThreshold.TotalMilliseconds)
             RecordWait("downstream-write", downstreamWriteMs, downstreamReportedMs, position - bytes,
-                downstreamOnset);
+                downstreamOnset, completed: true);
     }
 
     /// <summary>
@@ -110,7 +110,9 @@ internal sealed class PlaybackRequestDiagnostics
         if (elapsedMs < _stallThreshold.TotalMilliseconds) return reportedMs;
         if (reportedMs <= 0)
             _sessionStats?.BeginWait(SessionId, isUpstream, elapsedMs);
-        RecordWait(isUpstream ? "upstream-read" : "downstream-write", elapsedMs, reportedMs, offset, onset);
+        RecordWait(
+            isUpstream ? "upstream-read" : "downstream-write",
+            elapsedMs, reportedMs, offset, onset, completed: false);
         return elapsedMs;
     }
 
@@ -130,7 +132,7 @@ internal sealed class PlaybackRequestDiagnostics
         if (elapsedMs < _stallThreshold.TotalMilliseconds) return;
         RecordWait(
             isUpstream ? "upstream-read" : "downstream-write",
-            elapsedMs, reportedMs, offset, onset, outcome);
+            elapsedMs, reportedMs, offset, onset, outcome, completed: true);
     }
 
     public void EndWait(bool isUpstream, long reportedMs)
@@ -430,7 +432,8 @@ internal sealed class PlaybackRequestDiagnostics
         long reportedMs,
         long offset,
         (int BufferedSegments, int InFlightSegments)? onset = null,
-        string outcome = "served")
+        string outcome = "served",
+        bool completed = true)
     {
         var isUpstream = kind == "upstream-read";
         var isNewWait = reportedMs <= 0;
@@ -452,6 +455,8 @@ internal sealed class PlaybackRequestDiagnostics
         // Reported immediately, not at request end: a sequential stream is one
         // long request, and a live view must not read zero while it is stuck.
         _sessionStats?.RecordWait(SessionId, isUpstream, delta, elapsedMs, isNewWait, headOfLine);
+        if (completed && isUpstream && isNewWait)
+            _sessionStats?.RecordCompletedUpstreamWait(SessionId, elapsedMs);
         _logger.Stall(
             isUpstream,
             headOfLine,

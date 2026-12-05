@@ -20,13 +20,17 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
     private readonly Memory<string> _segmentIds;
     private readonly INntpClient _usenetClient;
     private readonly long _expectedSegmentSize;
+    private readonly int _bufferedArticleCapacity;
     private readonly long _readAheadTargetBytes;
     private readonly bool _failFastOnFirstSegment;
     private readonly bool _urgentFirstSegment;
     private readonly int _pipeliningDepth;
     private readonly Channel<Task<Stream>> _streamTasks;
+    private readonly SemaphoreSlim _slotFreed = new(0);
     private readonly ContextualCancellationTokenSource _cts;
     private readonly PlaybackRequestDiagnostics? _playbackDiagnostics;
+    private long _observedSegmentSize;
+    private Task<Stream>? _pendingStreamTask;
     private Stream? _stream;
     private bool _disposed;
 
@@ -43,7 +47,8 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
     )
     {
         if (bufferedArticleCapacity == 0)
-            return new UnbufferedMultiSegmentStream(segmentIds, usenetClient, expectedSegmentSize);
+            return new UnbufferedMultiSegmentStream(
+                segmentIds, usenetClient, expectedSegmentSize, failFastOnFirstSegment);
 
         return new MultiSegmentStream(segmentIds, usenetClient, bufferedArticleCapacity, usenetClient.PipeliningDepth,
             readAheadTargetBytes, expectedSegmentSize, failFastOnFirstSegment, urgentFirstSegment, cancellationToken);
@@ -64,12 +69,13 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
     {
         _segmentIds = segmentIds;
         _usenetClient = usenetClient;
+        _bufferedArticleCapacity = Math.Max(1, bufferedArticleCapacity);
         _pipeliningDepth = pipeliningDepth;
         _readAheadTargetBytes = Math.Max(1, readAheadTargetBytes);
         _expectedSegmentSize = expectedSegmentSize;
         _failFastOnFirstSegment = failFastOnFirstSegment;
         _urgentFirstSegment = urgentFirstSegment;
-        _streamTasks = Channel.CreateBounded<Task<Stream>>(bufferedArticleCapacity);
+        _streamTasks = Channel.CreateBounded<Task<Stream>>(_bufferedArticleCapacity);
         _cts = ContextualCancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _playbackDiagnostics = PlaybackDiagnosticContext.Current;
         _playbackDiagnostics?.ReadAheadProducerStarted(_readAheadTargetBytes);
@@ -94,7 +100,8 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
                 using var urgency = UrgentRead.Scope(i == 0 && _urgentFirstSegment);
                 var connection = await _usenetClient.AcquireExclusiveConnectionAsync(segmentId, cancellationToken);
                 var streamTask = DownloadSegmentTracked(
-                    segmentId, connection, isFirstSegment: i == 0, cancellationToken);
+                    segmentId, connection, isFirstSegment: i == 0, isLastSegment: i == _segmentIds.Length - 1,
+                    cancellationToken);
                 if (_streamTasks.Writer.TryWrite(streamTask)) continue;
 
                 // if we never get a chance to write the stream to the writer
@@ -120,13 +127,14 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
         string segmentId,
         UsenetExclusiveConnection exclusiveConnection,
         bool isFirstSegment,
+        bool isLastSegment,
         CancellationToken cancellationToken)
     {
         _playbackDiagnostics?.UpstreamOperationStarted();
         try
         {
             var stream = await DownloadSegment(
-                    segmentId, exclusiveConnection, isFirstSegment, cancellationToken)
+                    segmentId, exclusiveConnection, isFirstSegment, isLastSegment, cancellationToken)
                 .ConfigureAwait(false);
             _playbackDiagnostics?.SegmentBuffered(GetBufferedLength(stream));
             return stream;
@@ -142,6 +150,7 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
         string segmentId,
         UsenetExclusiveConnection exclusiveConnection,
         bool isFirstSegment,
+        bool isLastSegment,
         CancellationToken cancellationToken
     )
     {
@@ -158,10 +167,23 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
                         .DecodedBodyAsync(segmentId, cancellationToken)
                         .ConfigureAwait(false);
 
-                return await DrainSegmentAsync(bodyResponse.Stream, cancellationToken).ConfigureAwait(false);
+                if (bodyResponse.Stream is null)
+                {
+                    if (shortest is not null)
+                        return PadShortSegment(segmentId, shortest, new UsenetArticleNotFoundException(segmentId));
+                    if (_failFastOnFirstSegment && isFirstSegment)
+                        throw new UsenetArticleNotFoundException(segmentId);
+                    return ZeroFillSegment(segmentId);
+                }
+
+                return await DrainSegmentAsync(bodyResponse.Stream, isLastSegment, cancellationToken)
+                    .ConfigureAwait(false);
             }
             catch (UsenetArticleNotFoundException e)
             {
+                if (shortest is not null)
+                    return PadShortSegment(segmentId, shortest, e);
+
                 if (_failFastOnFirstSegment && isFirstSegment)
                 {
                     Log.Warning(e, "First article {SegmentId} missing on all providers at playback start. " +
@@ -203,35 +225,80 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
         // One pipeline carries every segment, so none of it can be urgent.
         using var urgency = UrgentRead.Scope(false);
         Exception? failure = null;
-        _playbackDiagnostics?.UpstreamOperationStarted();
         try
         {
-            var segmentIds = _segmentIds.ToArray();
+            var allSegmentIds = _segmentIds.ToArray();
             var index = 0;
-            await foreach (var result in _usenetClient.DecodedBodiesPipelinedAsync(segmentIds, depth, cancellationToken)
-                               .WithCancellation(cancellationToken).ConfigureAwait(false))
+            var fullBatchSize = Math.Max(2, depth);
+
+            while (index < allSegmentIds.Length)
             {
-                var transferred = false;
+                // Wait for channel space BEFORE opening a pipelined batch so a
+                // paused viewer or fast download does not pin an exclusive NNTP
+                // connection and streaming permit across read-ahead backpressure.
+                // When the buffer can hold at least a full pipeline depth, wait
+                // until a full batch fits (while keeping the buffer >=50% full)
+                // so steady-state refills still run at full pipeline depth
+                // instead of shrinking to tiny 2-segment batches.
+                if (!await _streamTasks.Writer.WaitToWriteAsync(cancellationToken).ConfigureAwait(false))
+                    break;
+
+                var remaining = allSegmentIds.Length - index;
+                var fullBatch = Math.Min(remaining, fullBatchSize);
+                // Keep at least half the read-ahead buffer full while avoiding
+                // mid-batch backpressure stalls: wait until enough slots are free
+                // for a clean batch (capped at half the buffer so small buffers
+                // never drain to zero before refilling).
+                var targetBatch = Math.Min(fullBatch, Math.Max(2, _bufferedArticleCapacity / 2));
+                if (_bufferedArticleCapacity >= 4 && _streamTasks.Reader.CanCount)
+                {
+                    var minFreeSlots = Math.Min(targetBatch, _bufferedArticleCapacity / 2);
+                    while (_bufferedArticleCapacity - _streamTasks.Reader.Count < minFreeSlots)
+                        await _slotFreed.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                var batchCount = _bufferedArticleCapacity >= 4
+                    ? Math.Min(remaining, Math.Min(fullBatchSize, Math.Max(targetBatch, _bufferedArticleCapacity - _streamTasks.Reader.Count)))
+                    : Math.Min(remaining, fullBatchSize);
+                var batch = index == 0 && batchCount == allSegmentIds.Length
+                    ? allSegmentIds
+                    : allSegmentIds.AsSpan(index, batchCount).ToArray();
+
+                _playbackDiagnostics?.UpstreamOperationStarted();
                 try
                 {
-                    if (!await _streamTasks.Writer.WaitToWriteAsync(cancellationToken).ConfigureAwait(false))
-                        break;
-                    var isFirstSegment = index == 0;
-                    index++;
-                    var streamTask = MaterializeSegmentTracked(result, isFirstSegment, cancellationToken);
-                    transferred = true;
-                    if (_streamTasks.Writer.TryWrite(streamTask)) continue;
+                    await foreach (var result in _usenetClient.DecodedBodiesPipelinedAsync(batch, depth, cancellationToken)
+                                       .WithCancellation(cancellationToken).ConfigureAwait(false))
+                    {
+                        var transferred = false;
+                        try
+                        {
+                            if (!await _streamTasks.Writer.WaitToWriteAsync(cancellationToken).ConfigureAwait(false))
+                                return;
+                            var isFirstSegment = index == 0;
+                            var isLastSegment = index == allSegmentIds.Length - 1;
+                            index++;
+                            var streamTask = MaterializeSegmentTracked(
+                                result, isFirstSegment, isLastSegment, cancellationToken);
+                            transferred = true;
+                            if (_streamTasks.Writer.TryWrite(streamTask)) continue;
 
-                    _ = DisposeBufferedTaskAsync(streamTask);
-                    break;
+                            _ = DisposeBufferedTaskAsync(streamTask);
+                            return;
+                        }
+                        finally
+                        {
+                            // A cached pipeline result already owns an open file. If
+                            // backpressure ends through cancellation or channel closure,
+                            // no materializer has taken responsibility for closing it.
+                            if (!transferred && result.Stream is not null)
+                                await result.Stream.DisposeAsync().ConfigureAwait(false);
+                        }
+                    }
                 }
                 finally
                 {
-                    // A cached pipeline result already owns an open file. If
-                    // backpressure ends through cancellation or channel closure,
-                    // no materializer has taken responsibility for closing it.
-                    if (!transferred && result.Stream is not null)
-                        await result.Stream.DisposeAsync().ConfigureAwait(false);
+                    _playbackDiagnostics?.UpstreamOperationCompleted();
                 }
             }
         }
@@ -242,7 +309,6 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
         finally
         {
             _streamTasks.Writer.TryComplete(failure);
-            _playbackDiagnostics?.UpstreamOperationCompleted();
             _playbackDiagnostics?.ReadAheadProducerCompleted(_readAheadTargetBytes);
         }
     }
@@ -250,22 +316,23 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
     private async Task<Stream> MaterializeSegmentTracked(
         PipelinedBodyResult result,
         bool isFirstSegment,
+        bool isLastSegment,
         CancellationToken cancellationToken)
     {
-        var stream = await MaterializeSegment(result, isFirstSegment, cancellationToken)
+        var stream = await MaterializeSegment(result, isFirstSegment, isLastSegment, cancellationToken)
             .ConfigureAwait(false);
         _playbackDiagnostics?.SegmentBuffered(GetBufferedLength(stream));
         return stream;
     }
 
     private async Task<Stream> MaterializeSegment(PipelinedBodyResult result, bool isFirstSegment,
-        CancellationToken cancellationToken)
+        bool isLastSegment, CancellationToken cancellationToken)
     {
         if (result is { Found: true, Stream: not null })
         {
             try
             {
-                return await DrainSegmentAsync(result.Stream, cancellationToken).ConfigureAwait(false);
+                return await DrainSegmentAsync(result.Stream, isLastSegment, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception e) when (!cancellationToken.IsCancellationRequested)
             {
@@ -274,9 +341,18 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
                 // first failure corrupts the file for a fault the sequential path
                 // routinely recovers from on the next attempt.
                 return await RefetchSegmentAsync(result.SegmentId, e,
-                        failFast: _failFastOnFirstSegment && isFirstSegment, cancellationToken)
+                        failFast: _failFastOnFirstSegment && isFirstSegment,
+                        isLastSegment: isLastSegment, cancellationToken)
                     .ConfigureAwait(false);
             }
+        }
+
+        if (result.Failure is not null)
+        {
+            return await RefetchSegmentAsync(result.SegmentId, result.Failure,
+                    failFast: _failFastOnFirstSegment && isFirstSegment,
+                    isLastSegment: isLastSegment, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         if (_failFastOnFirstSegment && isFirstSegment)
@@ -296,6 +372,7 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
         string segmentId,
         Exception cause,
         bool failFast,
+        bool isLastSegment,
         CancellationToken cancellationToken)
     {
         ShortSegment? shortest = null;
@@ -312,13 +389,18 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
                     .ConfigureAwait(false);
                 if (response.Stream is null)
                 {
+                    if (shortest is not null)
+                        return PadShortSegment(segmentId, shortest, new UsenetArticleNotFoundException(segmentId));
                     if (failFast) throw new UsenetArticleNotFoundException(segmentId);
                     return ZeroFillSegment(segmentId);
                 }
-                return await DrainSegmentAsync(response.Stream, cancellationToken).ConfigureAwait(false);
+                return await DrainSegmentAsync(response.Stream, isLastSegment, cancellationToken)
+                    .ConfigureAwait(false);
             }
             catch (UsenetArticleNotFoundException e)
             {
+                if (shortest is not null)
+                    return PadShortSegment(segmentId, shortest, e);
                 if (failFast) throw;
                 return ZeroFillSegment(segmentId, e);
             }
@@ -366,17 +448,22 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
 
     private Stream ZeroFillSegment(string segmentId, Exception? exception = null)
     {
-        var fill = _expectedSegmentSize > 0 ? _expectedSegmentSize : 1;
+        var observed = Volatile.Read(ref _observedSegmentSize);
+        var fill = observed > 0 ? observed : (_expectedSegmentSize > 0 ? _expectedSegmentSize : 1);
         return new ZeroFilledSegmentStream(fill, segmentId, _playbackDiagnostics, exception);
     }
 
-    private async Task<Stream> DrainSegmentAsync(Stream source, CancellationToken cancellationToken)
+    private async Task<Stream> DrainSegmentAsync(Stream source, bool isLastSegment, CancellationToken cancellationToken)
     {
-        var capacity = _expectedSegmentSize is > 0 and <= int.MaxValue ? (int)_expectedSegmentSize : 0;
+        var observed = Volatile.Read(ref _observedSegmentSize);
+        var hint = observed > 0 ? observed : _expectedSegmentSize;
+        var capacity = hint is > 0 and <= int.MaxValue ? (int)hint : 0;
         var buffer = new MemoryStream(capacity);
         try
         {
             await source.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (!isLastSegment && buffer.Length > 0)
+                Volatile.Write(ref _observedSegmentSize, buffer.Length);
             buffer.Position = 0;
             return buffer;
         }
@@ -441,9 +528,18 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
             // if the stream is null, get the next stream.
             if (_stream == null)
             {
-                if (!await _streamTasks.Reader.WaitToReadAsync(cancellationToken)) return 0;
-                if (!_streamTasks.Reader.TryRead(out var streamTask)) return 0;
-                _stream = await streamTask;
+                if (_pendingStreamTask == null)
+                {
+                    if (!await _streamTasks.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+                        return 0;
+                    if (!_streamTasks.Reader.TryRead(out _pendingStreamTask))
+                        return 0;
+                    try { _slotFreed.Release(); } catch (ObjectDisposedException) { }
+                }
+
+                var resolved = await _pendingStreamTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                _pendingStreamTask = null;
+                _stream = resolved;
                 _playbackDiagnostics?.SegmentDequeued(GetBufferedLength(_stream));
             }
 
@@ -470,6 +566,11 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
         _cts.Cancel();
         _cts.Dispose();
         _stream?.Dispose();
+        if (_pendingStreamTask is { } pendingTask)
+        {
+            _pendingStreamTask = null;
+            _ = DisposeBufferedTaskAsync(pendingTask);
+        }
         _streamTasks.Writer.TryComplete();
 
         // ensure that streams that were never read from the channel get disposed

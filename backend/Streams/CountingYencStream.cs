@@ -19,6 +19,7 @@ public sealed class CountingYencStream : YencStream
     private readonly Action<int>? _onBytesRead;
     private long _bytes;
     private long _activeReadTicks;
+    private int _disposed;
 
     public CountingYencStream(
         YencStream inner,
@@ -56,7 +57,7 @@ public sealed class CountingYencStream : YencStream
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             if (_bytes > 0 && _activeReadTicks > 0)
             {

@@ -28,45 +28,30 @@ public class GetWebdavItemController(
     PlaybackSessionStats playbackSessionStats
 ) : ControllerBase
 {
-    private async Task<Stream> GetWebdavItem(GetWebdavItemRequest request)
+    private async Task<Stream> GetWebdavItem(GetWebdavItemRequest request, IStoreItem item, string displayName)
     {
-        var item = await store.GetItemAsync(request.Item, HttpContext.RequestAborted).ConfigureAwait(false);
-        if (item is null) throw new BadHttpRequestException("The file does not exist.");
-        if (item is IStoreCollection) throw new BadHttpRequestException("The file does not exist.");
-
         // disable compression to keep Content-Length intact for clients that need seeking
         Response.Headers["Content-Encoding"] = "identity";
 
-        // handle par2 preview
-        if (Path.GetExtension(item.Name).ToLower() == ".par2" && configManager.IsPreviewPar2FilesEnabled())
-            return await GetPar2PreviewStream(item).ConfigureAwait(false);
+        if (TryApplyHeadMetadata(item, displayName, request, HttpContext)) return Stream.Null;
 
-        if (TryApplyHeadMetadata(item, request, HttpContext)) return Stream.Null;
+        // handle par2 preview
+        if (Path.GetExtension(displayName).ToLowerInvariant() == ".par2" && configManager.IsPreviewPar2FilesEnabled())
+            return await GetPar2PreviewStream(item).ConfigureAwait(false);
 
         // get the file stream and set the file-size in header
         var stream = await item.GetReadableStreamAsync(HttpContext.RequestAborted).ConfigureAwait(false);
         try
         {
             var fileSize = stream.Length;
+            HttpContext.Items["playbackFileSize"] = fileSize;
 
-            var idFile = item as DatabaseStoreIdFile;
-
-            if (idFile?.HistoryItemId is { } hid)
-                HttpContext.Items["historyItemId"] = hid;
-
-            // Now that the real filename + size are known, update the active-read
-            // entry so the UI shows the human-readable name instead of the .ids GUID.
-            var displayName = idFile?.FriendlyName ?? item.Name;
-            HttpContext.Items["playbackFileName"] = displayName;
             if (HttpContext.Items["readSessionId"] is Guid sid)
-            {
                 activeReadRegistry.UpdateInfo(sid, displayName, fileSize);
-                activeReadRegistry.UpdateContentIds(sid, idFile?.DavItemId, idFile?.HistoryItemId);
-            }
 
             // set the content-type and content-disposition headers
-            Response.Headers["Content-Type"] = GetContentType(item.Name);
-            Response.Headers["Content-Disposition"] = GetContentDisposition(item.Name, request.ShouldDownload);
+            Response.Headers["Content-Type"] = GetContentType(displayName);
+            Response.Headers["Content-Disposition"] = GetContentDisposition(displayName, request.ShouldDownload);
 
             // disable compression to keep Content-Length intact for clients that need seeking
             Response.Headers["Content-Encoding"] = "identity";
@@ -82,14 +67,16 @@ public class GetWebdavItemController(
     }
 
     private static bool TryApplyHeadMetadata(
-        IStoreItem item, GetWebdavItemRequest request, HttpContext context)
+        IStoreItem item, string displayName, GetWebdavItemRequest request, HttpContext context)
     {
         if (!HttpMethods.IsHead(context.Request.Method) || item is not BaseStoreItem file)
             return false;
+        if (TryGetKnownFileSize(file) is not { } fileSize)
+            return false;
 
-        context.Response.ContentLength = file.FileSize;
-        context.Response.Headers.ContentType = GetContentType(item.Name);
-        context.Response.Headers.ContentDisposition = GetContentDisposition(item.Name, request.ShouldDownload);
+        context.Response.ContentLength = fileSize;
+        context.Response.Headers.ContentType = GetContentType(displayName);
+        context.Response.Headers.ContentDisposition = GetContentDisposition(displayName, request.ShouldDownload);
         context.Response.Headers.AcceptRanges = "bytes";
         return true;
     }
@@ -137,9 +124,26 @@ public class GetWebdavItemController(
         {
             HttpContext.Items["configManager"] = configManager;
             var request = new GetWebdavItemRequest(HttpContext);
-            var sessionId = TrackReadSession(request.Item);
+            var item = await store.GetItemAsync(request.Item, HttpContext.RequestAborted).ConfigureAwait(false);
+            if (item is null || item is IStoreCollection)
+            {
+                Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
+
+            var (davItemId, historyItemId, friendlyName) = StoreItemContentIdentity.Resolve(item);
+            var displayName = friendlyName ?? item.Name;
+            var knownFileSize = TryGetKnownFileSize(item);
+
+            var sessionId = TrackReadSession(request.Item, displayName, knownFileSize);
             HttpContext.Items["readSessionId"] = sessionId;
-            await HandlePlaybackRequestAsync(request, sessionId).ConfigureAwait(false);
+            if (historyItemId is { } hid)
+                HttpContext.Items["historyItemId"] = hid;
+            HttpContext.Items["playbackFileName"] = displayName;
+            activeReadRegistry.UpdateInfo(sessionId, displayName, knownFileSize);
+            activeReadRegistry.UpdateContentIds(sessionId, davItemId, historyItemId);
+
+            await HandlePlaybackRequestAsync(request, item, sessionId, displayName).ConfigureAwait(false);
         }
         catch (UnauthorizedAccessException)
         {
@@ -149,13 +153,15 @@ public class GetWebdavItemController(
 
     private async Task HandlePlaybackRequestAsync(
         GetWebdavItemRequest request,
-        Guid sessionId)
+        IStoreItem item,
+        Guid sessionId,
+        string displayName)
     {
         var requestedRange = Request.Headers.Range.FirstOrDefault();
         var diagnostics = new PlaybackRequestDiagnostics(
             sessionId,
             request.Item,
-            Path.GetFileName(request.Item),
+            displayName,
             requestedRange,
             sessionStats: playbackSessionStats);
         activeReadRegistry.MarkRequestStarted(
@@ -171,13 +177,16 @@ public class GetWebdavItemController(
         var reason = "completed";
         var endReason = ReadSession.EndReasonCode.Completed;
         Exception? terminalException = null;
+        var streamOpened = false;
         try
         {
-            await using var response = await GetWebdavItem(request).ConfigureAwait(false);
+            await using var response = await GetWebdavItem(request, item, displayName).ConfigureAwait(false);
+            streamOpened = true;
             var effectiveStart = (long)(HttpContext.Items["effectiveRangeStart"] ?? 0L);
+            var actualFileSize = HttpContext.Items["playbackFileSize"] as long? ?? TryGetLength(response);
             diagnostics.MarkStreamOpened(
-                (string?)HttpContext.Items["playbackFileName"] ?? Path.GetFileName(request.Item),
-                TryGetLength(response),
+                (string?)HttpContext.Items["playbackFileName"] ?? displayName,
+                actualFileSize,
                 effectiveStart);
             await PlaybackTransferPump.CopyAsync(
                     response,
@@ -189,7 +198,8 @@ public class GetWebdavItemController(
                     onBytesServed: (bytes, position) =>
                         activeReadRegistry.Touch(sessionId, bytes, position),
                     onSourceError: OnSourceError,
-                    cancellationToken: HttpContext.RequestAborted)
+                    cancellationToken: HttpContext.RequestAborted,
+                    expectedLength: Response.ContentLength)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
@@ -207,11 +217,14 @@ public class GetWebdavItemController(
             Serilog.Log.Warning(
                 "playback-session session={SessionId} stage=client-gone offset={Offset} " +
                 "stalledMs={StalledMs} file={File}",
-                sessionId, e.Offset, e.StalledMs, Path.GetFileName(request.Item));
+                sessionId, e.Offset, e.StalledMs, displayName);
+            HttpContext.Abort();
         }
         catch (Exception exception)
         {
             terminalException = exception;
+            if (!streamOpened && exception is not OperationCanceledException)
+                OnSourceError(exception, 0);
             if (ContainsTimeout(exception))
             {
                 reason = "timeout";
@@ -234,7 +247,7 @@ public class GetWebdavItemController(
 
         void OnSourceError(Exception exception, long position)
         {
-            if (HttpContext.Items["historyItemId"] is not Guid historyItemId) return;
+            if (negativeCache is null || HttpContext.Items["historyItemId"] is not Guid historyItemId) return;
             negativeCache.MarkHistoryItemBroken(historyItemId);
             Serilog.Log.Warning(
                 "Mid-read failed at offset {Offset} for HistoryItem {HistoryItemId}: {Message}",
@@ -311,14 +324,24 @@ public class GetWebdavItemController(
         });
     }
 
-    private Guid TrackReadSession(string itemPath)
+    private static long? TryGetKnownFileSize(IStoreItem item)
     {
-        // Provisional name from the URL path. GetWebdavItem replaces it with
-        // item.Name (the real human-readable filename) once the store lookup runs.
-        var fileName = Path.GetFileName(itemPath);
+        if (item is not BaseStoreItem file) return null;
+        try
+        {
+            return file.FileSize;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private Guid TrackReadSession(string itemPath, string fileName, long? fileSize)
+    {
         // See GetAndHeadHandlerPatch: the socket peer is the proxy, not the viewer.
         var clientKey = $"{ClientAddressUtil.Resolve(HttpContext)}|{Request.Headers.UserAgent}";
-        return activeReadRegistry.GetOrCreate(itemPath, clientKey, fileName, fileSize: null);
+        return activeReadRegistry.GetOrCreate(itemPath, clientKey, fileName, fileSize);
     }
 
     [HttpHead]
@@ -328,7 +351,16 @@ public class GetWebdavItemController(
         {
             HttpContext.Items["configManager"] = configManager;
             var request = new GetWebdavItemRequest(HttpContext);
-            await using var response = await GetWebdavItem(request).ConfigureAwait(false);
+            var item = await store.GetItemAsync(request.Item, HttpContext.RequestAborted).ConfigureAwait(false);
+            if (item is null || item is IStoreCollection)
+            {
+                Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
+
+            var (_, _, friendlyName) = StoreItemContentIdentity.Resolve(item);
+            var displayName = friendlyName ?? item.Name;
+            await using var response = await GetWebdavItem(request, item, displayName).ConfigureAwait(false);
             // HEAD: headers already set, body omitted
         }
         catch (UnauthorizedAccessException)
@@ -373,6 +405,9 @@ public class GetWebdavItemController(
         await using var stream = await item.GetReadableStreamAsync(HttpContext.RequestAborted).ConfigureAwait(false);
         var fileDescriptors = await Par2.ReadFileDescriptions(stream, HttpContext.RequestAborted).GetAllAsync()
             .ConfigureAwait(false);
-        return new MemoryStream(Encoding.UTF8.GetBytes(fileDescriptors.ToIndentedJson()));
+        var bytes = Encoding.UTF8.GetBytes(fileDescriptors.ToIndentedJson());
+        Response.ContentLength = bytes.Length;
+        HttpContext.Items["playbackFileSize"] = (long)bytes.Length;
+        return new MemoryStream(bytes);
     }
 }

@@ -42,7 +42,7 @@ internal sealed class RarPrefixFixture
 
     internal AesParams Aes(long total) => new() { Key = Key.ToArray(), Iv = Iv.ToArray(), DecodedSize = total };
 
-    internal byte[] Volume(int packedSize, long total, bool first, bool last,
+    internal byte[] Volume(long packedSize, long total, bool first, bool last,
         bool encryptedPayload = false, bool encryptedHeaders = false, string name = "movie.mkv")
     {
         var filename = Encoding.UTF8.GetBytes(name);

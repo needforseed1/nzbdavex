@@ -78,6 +78,11 @@ public static class RarUtil
                                .WithCancellation(ct)
                                .ConfigureAwait(false))
             {
+                if (header.HeaderType == HeaderType.Service)
+                {
+                    await SkipServiceCommentAsync(cancellableStream, header, ct).ConfigureAwait(false);
+                    continue;
+                }
                 if (header.HeaderType != HeaderType.File || header.IsDirectory()) continue;
                 if (header.GetCompressionMethod() != 0)
                     throw new UnsupportedRarCompressionMethodException(
@@ -121,6 +126,11 @@ public static class RarUtil
                                .WithCancellation(ct)
                                .ConfigureAwait(false))
             {
+                if (header.HeaderType == HeaderType.Service)
+                {
+                    await SkipServiceCommentAsync(cancellableStream, header, ct).ConfigureAwait(false);
+                    continue;
+                }
                 headers.Add(header);
                 if (header.HeaderType != HeaderType.File || header.IsDirectory()) continue;
                 if (header.GetCompressionMethod() != 0)
@@ -159,12 +169,7 @@ public static class RarUtil
                 // skip comments
                 if (header.HeaderType == HeaderType.Service)
                 {
-                    if (header.GetFileName() == "CMT")
-                    {
-                        var buffer = new byte[header.GetCompressedSize()];
-                        _ = stream.Read(buffer, 0, buffer.Length);
-                    }
-
+                    SkipServiceComment(stream, header);
                     continue;
                 }
 
@@ -194,6 +199,39 @@ public static class RarUtil
         catch (InvalidFormatException e)
         {
             throw AddStreamPosition(e, stream);
+        }
+    }
+
+    private static async Task SkipServiceCommentAsync(Stream stream, IRarHeader header, CancellationToken ct)
+    {
+        if (header.GetFileName() != "CMT") return;
+        var size = header.GetCompressedSize();
+        if (size <= 0) return;
+        if (stream.CanSeek)
+            stream.Position = checked(stream.Position + size);
+        else
+            await stream.DiscardBytesAsync(size, ct).ConfigureAwait(false);
+    }
+
+    private static void SkipServiceComment(Stream stream, IRarHeader header)
+    {
+        if (header.GetFileName() != "CMT") return;
+        var size = header.GetCompressedSize();
+        if (size <= 0) return;
+        if (stream.CanSeek)
+        {
+            stream.Position = checked(stream.Position + size);
+            return;
+        }
+
+        var scratch = new byte[(int)Math.Min(size, 4096)];
+        var remaining = size;
+        while (remaining > 0)
+        {
+            var toRead = (int)Math.Min(remaining, scratch.Length);
+            var read = stream.Read(scratch, 0, toRead);
+            if (read == 0) break;
+            remaining -= read;
         }
     }
 
