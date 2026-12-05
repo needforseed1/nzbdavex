@@ -58,13 +58,19 @@ public partial class UsenetClient
                 isReadBodyToPipeAsyncStarted = true;
                 _ = ReadBodyToPipeAsync(pipe.Writer, operationToken, (articleBodyResult, failure) =>
                 {
-                    // Complete with the failure so the reader sees a fault instead of
-                    // an ordinary EOF. A silent EOF would hand the caller a truncated
-                    // body that looks successful, shifting every later byte of the file.
-                    pipe.Writer.Complete(failure);
-                    _commandLock.Release();
-                    onConnectionReadyAgain?.Invoke(articleBodyResult);
-                    operationCts.Dispose();
+                    try
+                    {
+                        // Complete with the failure so the reader sees a fault instead of
+                        // an ordinary EOF. A silent EOF would hand the caller a truncated
+                        // body that looks successful, shifting every later byte of the file.
+                        pipe.Writer.Complete(failure);
+                        ReleaseCommandLockSafe();
+                    }
+                    finally
+                    {
+                        try { onConnectionReadyAgain?.Invoke(articleBodyResult); }
+                        finally { operationCts.Dispose(); }
+                    }
                 });
 
                 // Return immediately with the stream and headers
@@ -89,9 +95,15 @@ public partial class UsenetClient
         {
             if (!isReadBodyToPipeAsyncStarted)
             {
-                operationCts.Dispose();
-                _commandLock.Release();
-                onConnectionReadyAgain?.Invoke(ArticleBodyResult.NotRetrieved);
+                try
+                {
+                    operationCts.Dispose();
+                    ReleaseCommandLockSafe();
+                }
+                finally
+                {
+                    onConnectionReadyAgain?.Invoke(ArticleBodyResult.NotRetrieved);
+                }
             }
         }
     }
@@ -153,8 +165,10 @@ public partial class UsenetClient
                 span[written++] = (byte)'\n';
                 writer.Advance(written);
 
-                // Flush periodically to make data available for reading
-                var result = await RunWithTimeoutAsync(writer.FlushAsync, cancellationToken);
+                // Flush periodically to make data available for reading. Local
+                // pipe backpressure (e.g., paused player or slow cache write)
+                // should wait on cancellation rather than tripping a 10s network timeout.
+                var result = await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
                 if (result.IsCompleted || result.IsCanceled)
                 {
                     shouldWrite = false;

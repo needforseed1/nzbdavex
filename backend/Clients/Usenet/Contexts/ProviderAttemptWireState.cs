@@ -22,4 +22,8 @@ internal sealed class ProviderAttemptWireState
     /// <summary>True when nothing was sent yet, so the attempt can stop now.</summary>
     public bool TryAbandonBeforeDispatch() =>
         Interlocked.CompareExchange(ref _state, Abandoned, Pending) != OnWire;
+
+    /// <summary>Resets OnWire back to Pending before retrying on a fresh socket; returns false if already abandoned.</summary>
+    public bool TryResetToPending() =>
+        Interlocked.CompareExchange(ref _state, Pending, OnWire) != Abandoned;
 }

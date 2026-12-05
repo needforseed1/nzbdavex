@@ -5,8 +5,9 @@ namespace UsenetSharp.Clients;
 
 public partial class UsenetClient
 {
-    private void CleanupConnection()
+    private void CleanupConnection(bool reinitialize = true)
     {
+        try { _cts?.Cancel(); } catch (ObjectDisposedException) { }
         _reader?.Dispose();
         _writer?.Dispose();
         _stream?.Dispose();
@@ -18,11 +19,26 @@ public partial class UsenetClient
         _writer = null;
         _stream = null;
         _tcpClient = null;
-        _commandLock = new AsyncSemaphore(1);
-        _cts = new CancellationTokenSource();
+        if (reinitialize)
+        {
+            _commandLock = new AsyncSemaphore(1);
+            _cts = new CancellationTokenSource();
+        }
         lock (this)
         {
             _backgroundException = null;
+        }
+    }
+
+    private void ReleaseCommandLockSafe()
+    {
+        try
+        {
+            _commandLock?.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Connection was disposed while an in-flight background body pump finished.
         }
     }
 

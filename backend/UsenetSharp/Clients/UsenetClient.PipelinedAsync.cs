@@ -242,8 +242,11 @@ public partial class UsenetClient
                 Stream? body = null;
                 if (code == (int)UsenetResponseType.ArticleRetrievedHeadAndBodyFollow)
                 {
-                    headers = await ParseArticleHeadersAsync(ct);
-                    body = await ReadBodyToBufferAsync(ct, bodyReadInactivityTimeout: null);
+                    var (parsedHeaders, terminatedByDot) = await ParseArticleHeadersAsync(ct, stopAtBlankLine: true);
+                    headers = parsedHeaders;
+                    body = terminatedByDot
+                        ? new MemoryStream(Array.Empty<byte>(), writable: false)
+                        : await ReadBodyToBufferAsync(ct, bodyReadInactivityTimeout: null);
                 }
 
                 return new UsenetArticleResponse
@@ -274,35 +277,51 @@ public partial class UsenetClient
         await _commandLock.WaitAsync(cancellationToken);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _cts.Token);
         var operationToken = linkedCts.Token;
+        var sent = 0;
+        var received = 0;
         try
         {
-            ThrowIfUnhealthy();
-            ThrowIfNotConnected();
-
-            var sent = 0;
-            var received = 0;
-
-            while (sent < segmentIds.Count && sent - received < depth)
+            try
             {
-                operationToken.ThrowIfCancellationRequested();
-                await WriteLineAsync($"{command} <{segmentIds[sent]}>".AsMemory(), operationToken);
-                sent++;
-            }
+                ThrowIfUnhealthy();
+                ThrowIfNotConnected();
 
-            while (received < segmentIds.Count)
-            {
-                operationToken.ThrowIfCancellationRequested();
-                var segmentId = segmentIds[received];
-                var status = await ReadLineAsync(operationToken);
-                var code = ParseResponseCode(status);
-                var result = await readResponse(code, status!, segmentId, operationToken);
-                received++;
-
-                if (sent < segmentIds.Count)
+                while (sent < segmentIds.Count && sent - received < depth)
                 {
                     operationToken.ThrowIfCancellationRequested();
                     await WriteLineAsync($"{command} <{segmentIds[sent]}>".AsMemory(), operationToken);
                     sent++;
+                }
+            }
+            catch (Exception e)
+            {
+                MarkUnhealthy(e);
+                throw;
+            }
+
+            while (received < segmentIds.Count)
+            {
+                T result;
+                try
+                {
+                    operationToken.ThrowIfCancellationRequested();
+                    var segmentId = segmentIds[received];
+                    var status = await ReadLineAsync(operationToken);
+                    var code = ParseResponseCode(status);
+                    result = await readResponse(code, status!, segmentId, operationToken);
+                    received++;
+
+                    if (sent < segmentIds.Count)
+                    {
+                        operationToken.ThrowIfCancellationRequested();
+                        await WriteLineAsync($"{command} <{segmentIds[sent]}>".AsMemory(), operationToken);
+                        sent++;
+                    }
+                }
+                catch (Exception e)
+                {
+                    MarkUnhealthy(e);
+                    throw;
                 }
 
                 yield return result;
@@ -310,7 +329,12 @@ public partial class UsenetClient
         }
         finally
         {
-            _commandLock.Release();
+            if (received < sent)
+            {
+                MarkUnhealthy(new OperationCanceledException(
+                    "Pipelined NNTP command sequence ended before all in-flight responses were read."));
+            }
+            ReleaseCommandLockSafe();
         }
     }
 
@@ -328,7 +352,9 @@ public partial class UsenetClient
                     ? await ReadLineAsync(cancellationToken)
                     : await ReadLineWithInactivityDeadlineAsync(
                         bodyReadInactivityTimeout.Value, buffer.Length, cancellationToken);
-                if (line == null) break;
+                if (line == null)
+                    throw new UsenetProtocolException(
+                        "The connection ended before the article body was complete.");
                 if (line == ".") break;
 
                 var lineSpan = line.AsSpan();
@@ -348,6 +374,11 @@ public partial class UsenetClient
                 buffer.Write(scratch, 0, written);
             }
         }
+        catch
+        {
+            buffer.Dispose();
+            throw;
+        }
         finally
         {
             ArrayPool<byte>.Shared.Return(scratch);
@@ -366,7 +397,7 @@ public partial class UsenetClient
         deadline.CancelAfter(inactivityTimeout);
         try
         {
-            return await ReadLineAsync(deadline.Token);
+            return await _reader!.ReadLineAsync(deadline.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException e) when (
             deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)

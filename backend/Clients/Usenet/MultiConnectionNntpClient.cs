@@ -404,6 +404,12 @@ public class MultiConnectionNntpClient(
                     LogException(() => connectionLock?.Dispose());
                     if (retryCount > 0)
                     {
+                        if (ct.GetContext<ProviderAttemptWireState>() is { } retryWire
+                            && !retryWire.TryResetToPending())
+                        {
+                            LogException(() => onConnectionReadyAgain?.Invoke(ArticleBodyResult.NotRetrieved));
+                            throw new OperationCanceledException(ct);
+                        }
                         Log.Debug(e, $"Error executing nntp {name} command. Retrying with a new connection.");
                         retryCount--;
                         continue;
@@ -520,42 +526,67 @@ public class MultiConnectionNntpClient(
         var attempt = cancellationToken.GetContext<ProviderAttemptContext>();
         try
         {
-            var connectionLock = await AcquireProviderConnectionAsync(
-                priority, attempt, cancellationToken).ConfigureAwait(false);
+            ConnectionLock<INntpClient> connectionLock;
+            try
+            {
+                connectionLock = await AcquireProviderConnectionAsync(
+                    priority, attempt, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e.IsCancellationException())
+            {
+                if (CouldNotConnectBeforeDeadline(cancellationToken))
+                    circuitBreaker.RecordFailure(halfOpenProbe);
+                throw;
+            }
+            catch (Exception e)
+            {
+                if (e is not ConnectionAcquisitionTimeoutException &&
+                    !e.TryGetCausingException(out UsenetConnectionLimitException _))
+                    circuitBreaker.RecordFailure(halfOpenProbe);
+                throw;
+            }
+
             var completed = false;
             var received = 0;
             var firstResponseMs = -1L;
             var connectionId = RuntimeHelpers.GetHashCode(connectionLock.Connection);
             var commandStopwatch = Stopwatch.StartNew();
-            // The command timer starts only after a usable connection has been
-            // acquired, so a socket that finished its handshake late still gets a
-            // full command window instead of the tail of an exhausted deadline.
-            using var commandCts = attempt is null
-                ? null
-                : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            var commandWindow = attempt is null
-                ? TimeSpan.Zero
-                : attempt.CommandTimeout + (attempt.CommandTimeoutPerResponse ?? TimeSpan.Zero) * expectedCount;
-            commandCts?.CancelAfter(commandWindow);
-            using var inactivityCts = attempt?.ResponseInactivityTimeout is null
-                ? null
-                : CancellationTokenSource.CreateLinkedTokenSource(
-                    commandCts?.Token ?? cancellationToken);
-            var commandToken = inactivityCts?.Token ?? commandCts?.Token ?? cancellationToken;
-            // CancellationTokenSource linking preserves cancellation but not
-            // our out-of-band token context. Forward the playback BODY silence
-            // policy to the transport token that batchFactory actually sees.
-            var bodyReadContext =
-                cancellationToken.GetContext<BodyReadInactivityContext>();
-            using var forwardedBodyReadContext =
-                bodyReadContext is null || commandToken == cancellationToken
-                ? null
-                : CancellationTokenContext.SetContext(commandToken, bodyReadContext);
-            inactivityCts?.CancelAfter(attempt!.ResponseInactivityTimeout!.Value);
-            await using var enumerator = batchFactory(connectionLock.Connection, commandToken)
-                .GetAsyncEnumerator(commandToken);
             try
             {
+                // The command timer starts only after a usable connection has been
+                // acquired, so a socket that finished its handshake late still gets a
+                // full command window instead of the tail of an exhausted deadline.
+                // Pipelined BODY transfers pass Timeout.InfiniteTimeSpan for CommandTimeout
+                // so healthy multi-segment chunks are governed by BodyReadInactivityContext
+                // rather than an arbitrary total chunk wall-clock cap.
+                var hasCommandWindow = attempt is not null
+                    && attempt.CommandTimeout != Timeout.InfiniteTimeSpan
+                    && attempt.CommandTimeout > TimeSpan.Zero;
+                using var commandCts = hasCommandWindow
+                    ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+                    : null;
+                var commandWindow = hasCommandWindow
+                    ? attempt!.CommandTimeout + (attempt.CommandTimeoutPerResponse ?? TimeSpan.Zero) * expectedCount
+                    : TimeSpan.Zero;
+                commandCts?.CancelAfter(commandWindow);
+                using var inactivityCts = attempt?.ResponseInactivityTimeout is null
+                    ? null
+                    : CancellationTokenSource.CreateLinkedTokenSource(
+                        commandCts?.Token ?? cancellationToken);
+                var commandToken = inactivityCts?.Token ?? commandCts?.Token ?? cancellationToken;
+                // CancellationTokenSource linking preserves cancellation but not
+                // our out-of-band token context. Forward the playback BODY silence
+                // policy to the transport token that batchFactory actually sees.
+                var bodyReadContext =
+                    cancellationToken.GetContext<BodyReadInactivityContext>();
+                using var forwardedBodyReadContext =
+                    bodyReadContext is null || commandToken == cancellationToken
+                    ? null
+                    : CancellationTokenContext.SetContext(commandToken, bodyReadContext);
+                inactivityCts?.CancelAfter(attempt!.ResponseInactivityTimeout!.Value);
+
+                await using var enumerator = batchFactory(connectionLock.Connection, commandToken)
+                    .GetAsyncEnumerator(commandToken);
                 while (true)
                 {
                     T current;

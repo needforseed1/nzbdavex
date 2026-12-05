@@ -176,7 +176,8 @@ internal sealed class DrainingNntpClient : NntpClient, IQueueConnectionWarmer
             return new UsenetExclusiveConnection(
                 lifetime.ConnectionReady,
                 lease.Client,
-                lifetime.CallCompleted);
+                lifetime.CallCompleted,
+                inner.OnPermitRelease);
         }
         catch
         {

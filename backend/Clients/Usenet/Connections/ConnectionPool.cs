@@ -818,9 +818,11 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 // A factory can complete just after cancellation or ignore its
-                // token briefly. Keep its reservation until an observer disposes
-                // any late socket, without making the cancelled caller wait.
+                // token briefly. Cancel creationGovernor explicitly here because
+                // CancellationToken callbacks run LIFO (idleCts may have won the
+                // race and disposed callerRegistration before its callback ran).
                 callerRegistration.Dispose();
+                creationGovernor.Cancel();
                 governorTransferred = true;
                 BeginChildOperation();
                 _ = CompleteCancelledCreationAsync(creationTask, creationGovernor, lifecycleContext);

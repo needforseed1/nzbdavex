@@ -50,7 +50,18 @@ public partial class UsenetClient
             if (responseCode == (int)UsenetResponseType.ArticleRetrievedHeadAndBodyFollow)
             {
                 // Parse headers
-                var headers = await ParseArticleHeadersAsync(operationToken);
+                var (headers, terminatedByDot) = await ParseArticleHeadersAsync(operationToken, stopAtBlankLine: true);
+                if (terminatedByDot)
+                {
+                    return new UsenetArticleResponse
+                    {
+                        SegmentId = segmentId,
+                        ResponseCode = responseCode,
+                        ResponseMessage = response!,
+                        ArticleHeaders = headers,
+                        Stream = new MemoryStream(Array.Empty<byte>(), writable: false),
+                    };
+                }
 
                 // Create a pipe for streaming the body data
                 var pipe = new Pipe(new PipeOptions(
@@ -63,10 +74,16 @@ public partial class UsenetClient
                 isReadBodyToPipeAsyncStarted = true;
                 _ = ReadBodyToPipeAsync(pipe.Writer, operationToken, (articleBodyResult, failure) =>
                 {
-                    pipe.Writer.Complete(failure);
-                    _commandLock.Release();
-                    onConnectionReadyAgain?.Invoke(articleBodyResult);
-                    operationCts.Dispose();
+                    try
+                    {
+                        pipe.Writer.Complete(failure);
+                        ReleaseCommandLockSafe();
+                    }
+                    finally
+                    {
+                        try { onConnectionReadyAgain?.Invoke(articleBodyResult); }
+                        finally { operationCts.Dispose(); }
+                    }
                 });
 
                 // Return immediately with the stream and headers
@@ -93,21 +110,31 @@ public partial class UsenetClient
         {
             if (!isReadBodyToPipeAsyncStarted)
             {
-                operationCts.Dispose();
-                _commandLock.Release();
-                onConnectionReadyAgain?.Invoke(ArticleBodyResult.NotRetrieved);
+                try
+                {
+                    operationCts.Dispose();
+                    ReleaseCommandLockSafe();
+                }
+                finally
+                {
+                    onConnectionReadyAgain?.Invoke(ArticleBodyResult.NotRetrieved);
+                }
             }
         }
     }
 
-    private async Task<UsenetArticleHeader> ParseArticleHeadersAsync(CancellationToken cancellationToken)
+    private async Task<(UsenetArticleHeader Headers, bool TerminatedByDot)> ParseArticleHeadersAsync(
+        CancellationToken cancellationToken,
+        bool stopAtBlankLine)
     {
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         string? currentHeaderName = null;
         var currentHeaderValue = new StringBuilder();
+        var terminatedByDot = false;
 
-        while (!cancellationToken.IsCancellationRequested)
+        while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var line = await ReadLineAsync(cancellationToken);
 
             if (line == null)
@@ -115,16 +142,33 @@ public partial class UsenetClient
                 throw new UsenetProtocolException("Invalid NNTP response: missing article headers.");
             }
 
-            // Empty line signals end of headers
-            if (string.IsNullOrEmpty(line) || line == ".")
+            if (line == ".")
             {
-                // Save the last header if any
                 if (currentHeaderName != null)
                 {
                     headers[currentHeaderName] = currentHeaderValue.ToString().Trim();
                 }
 
+                terminatedByDot = true;
                 break;
+            }
+
+            if (string.IsNullOrEmpty(line))
+            {
+                if (stopAtBlankLine)
+                {
+                    // Empty line signals end of headers before ARTICLE body
+                    if (currentHeaderName != null)
+                    {
+                        headers[currentHeaderName] = currentHeaderValue.ToString().Trim();
+                    }
+
+                    break;
+                }
+
+                // In HEAD responses, continue until the NNTP "." terminator so no
+                // unread lines remain on the socket.
+                continue;
             }
 
             // Check if this is a continuation line (starts with whitespace)
@@ -161,9 +205,9 @@ public partial class UsenetClient
             }
         }
 
-        return new UsenetArticleHeader
+        return (new UsenetArticleHeader
         {
             Headers = headers
-        };
+        }, terminatedByDot);
     }
 }

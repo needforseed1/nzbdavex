@@ -25,7 +25,7 @@ public partial class UsenetClient : IUsenetClient, IDisposable
 
         if (disposing)
         {
-            CleanupConnection();
+            CleanupConnection(reinitialize: false);
         }
 
         _disposed = true;

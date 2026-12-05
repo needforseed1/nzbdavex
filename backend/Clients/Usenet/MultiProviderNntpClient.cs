@@ -3584,10 +3584,21 @@ public class MultiProviderNntpClient(
 
             using var pipelineCts =
                 ContextualCancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            if (playback is not null)
+            var isHighPriority =
+                cancellationToken.GetContext<DownloadPriorityContext>()?.Priority == SemaphorePriority.High;
+            if (cancellationToken.GetContext<BodyReadInactivityContext>() is { } callerBodyInactivity)
+                pipelineCts.SetContext(callerBodyInactivity);
+            else if (playback is not null || isHighPriority)
                 pipelineCts.SetContext(
                     new BodyReadInactivityContext(BodyProgressInactivityTimeout));
-            if (cancellationToken.GetContext<DownloadPriorityContext>()?.Priority == SemaphorePriority.High)
+            if (cancellationToken.GetContext<ProviderAttemptContext>() is { } callerAttempt)
+                pipelineCts.SetContext(callerAttempt);
+            else
+                pipelineCts.SetContext(new ProviderAttemptContext(
+                    ProviderAttemptTimeout,
+                    Timeout.InfiniteTimeSpan,
+                    ArmCommandTimeout: null));
+            if (isHighPriority)
                 SetPlaybackAcquisitionContext(pipelineCts, primary,
                     orderedProviders.Where(provider => !failedProviders.Contains(provider)));
             var pipelineToken = pipelineCts.Token;
@@ -3917,6 +3928,15 @@ public class MultiProviderNntpClient(
         catch (UsenetArticleNotFoundException)
         {
             return fallback;
+        }
+        catch (Exception e) when (!cancellationToken.IsCancellationRequested && !e.IsCancellationException())
+        {
+            return new PipelinedBodyResult
+            {
+                SegmentId = segmentId,
+                Found = false,
+                Failure = e,
+            };
         }
     }
 

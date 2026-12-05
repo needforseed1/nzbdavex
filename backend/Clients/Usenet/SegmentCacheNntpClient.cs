@@ -204,14 +204,20 @@ public sealed class SegmentCacheNntpClient : WrappingNntpClient
         {
             header = await stream.GetYencHeadersAsync(ct).ConfigureAwait(false);
         }
-        catch when (!ct.IsCancellationRequested)
+        catch (Exception e) when (!ct.IsCancellationRequested &&
+                                  e is not UsenetSharp.Exceptions.ReadInactivityTimeoutException
+                                      and not NzbWebDAV.Exceptions.BodyProgressStalledException
+                                      and not UsenetSharp.Exceptions.UsenetException
+                                      and not UsenetSharp.Exceptions.YencPartTooShortException
+                                      and not IOException
+                                      and not TimeoutException)
         {
             header = null;
         }
 
         ct.ThrowIfCancellationRequested();
         if (header == null) return stream;
-        return new WriteThroughStream(stream, header, BlobPath(Hash(id)), _dir, OnFinalized);
+        return new WriteThroughStream(stream, header, BlobPath(Hash(id)), _dir, PublishCacheEntry);
     }
 
     private bool TryServeFromCache(string id, out UsenetDecodedBodyResponse? response)
@@ -231,7 +237,7 @@ public sealed class SegmentCacheNntpClient : WrappingNntpClient
                 File.ReadAllText(blobPath + ".h"), HeaderJsonOptions);
             if (header == null || header.PartSize != entry.Size || new FileInfo(blobPath).Length != entry.Size)
             {
-                Drop(hash);
+                Drop(hash, entry);
                 return false;
             }
 
@@ -249,15 +255,19 @@ public sealed class SegmentCacheNntpClient : WrappingNntpClient
         }
         catch
         {
-            Drop(hash);
+            Drop(hash, entry);
             return false;
         }
     }
 
-    private void OnFinalized(string hash, long size)
+    private void PublishCacheEntry(string hash, string tempPath, string blobPath, long size)
     {
         lock (_evictLock)
         {
+            RequireRegularDirectory(Path.GetDirectoryName(Path.GetDirectoryName(blobPath))!);
+            RequireRegularDirectory(Path.GetDirectoryName(blobPath)!);
+            File.Move(tempPath, blobPath, overwrite: true);
+            File.Move(tempPath + ".h.tmp", blobPath + ".h", overwrite: true);
             if (_index.TryGetValue(hash, out var existing)) _currentBytes -= existing.Size;
             _index[hash] = new CacheEntry { Size = size, LastAccessTicks = DateTime.UtcNow.Ticks };
             _currentBytes += size;
@@ -266,11 +276,11 @@ public sealed class SegmentCacheNntpClient : WrappingNntpClient
         EvictIfNeeded();
     }
 
-    private void Drop(string hash)
+    private void Drop(string hash, CacheEntry expectedEntry)
     {
         lock (_evictLock)
         {
-            if (!_index.TryGetValue(hash, out var entry)) return;
+            if (!_index.TryGetValue(hash, out var entry) || !ReferenceEquals(entry, expectedEntry)) return;
             entry.Invalid = true;
             DeleteEntry(hash, entry);
         }
@@ -506,7 +516,7 @@ public sealed class SegmentCacheNntpClient : WrappingNntpClient
         private readonly UsenetYencHeader _header;
         private readonly string _blobPath;
         private readonly string _tempPath;
-        private readonly Action<string, long> _onFinalized;
+        private readonly Action<string, string, string, long> _publishEntry;
         private readonly IDisposable _writerLease;
         private FileStream? _temp;
         private long _written;
@@ -515,13 +525,13 @@ public sealed class SegmentCacheNntpClient : WrappingNntpClient
         private int _disposed;
 
         public WriteThroughStream(YencStream source, UsenetYencHeader header, string blobPath, string directory,
-            Action<string, long> onFinalized) : base(Null)
+            Action<string, string, string, long> publishEntry) : base(Null)
         {
             _source = source;
             _header = header;
             _blobPath = blobPath;
             _tempPath = blobPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            _onFinalized = onFinalized;
+            _publishEntry = publishEntry;
             _writerLease = SegmentCacheDirectoryLease.BeginWriter(directory, _tempPath);
         }
 
@@ -618,9 +628,7 @@ public sealed class SegmentCacheNntpClient : WrappingNntpClient
                     // Publish a complete sidecar atomically instead of
                     // exposing truncated JSON while a second writer saves it.
                     File.WriteAllText(_tempPath + ".h.tmp", JsonSerializer.Serialize(_header, HeaderJsonOptions));
-                    File.Move(_tempPath, _blobPath, overwrite: true);
-                    File.Move(_tempPath + ".h.tmp", _blobPath + ".h", overwrite: true);
-                    _onFinalized(Path.GetFileName(_blobPath), _written);
+                    _publishEntry(Path.GetFileName(_blobPath), _tempPath, _blobPath, _written);
                 }
                 else
                 {

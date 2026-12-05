@@ -16,6 +16,7 @@ public class YencStream : FastReadOnlyNonSeekableStream
 
     // Header state
     private bool _headersRead;
+    private string? _parsedYbeginLine;
     private UsenetYencHeader? _yencHeaders;
 
     // Read buffer for chunked reading from stream (8KB chunks)
@@ -37,6 +38,7 @@ public class YencStream : FastReadOnlyNonSeekableStream
 
     private bool _endReached;
     private YencPartTooShortException? _shortfall;
+    private uint _crc32;
 
     // Completeness tracking. A body that decodes to fewer bytes than its part
     // declares is truncated, and accepting it would silently shift every later
@@ -127,20 +129,27 @@ public class YencStream : FastReadOnlyNonSeekableStream
                 // Need to decode next line
                 var lineMemory = await ReadNextLineAsync(cancellationToken);
 
-                if (lineMemory.Length == 0)
+                if (lineMemory is null)
                 {
                     _endReached = true;
                     RecordShortfall(trailerReceived: false);
                     break;
                 }
 
-                var lineSpan = lineMemory.Span;
+                if (lineMemory.Value.IsEmpty)
+                {
+                    // Skip blank lines inside the article body instead of treating them as EOF.
+                    continue;
+                }
+
+                var lineSpan = lineMemory.Value.Span;
 
                 // Check for =yend marker
                 if (StartsWithYEnd(lineSpan))
                 {
                     _endReached = true;
                     RecordShortfall(trailerReceived: true);
+                    ValidateTrailerCrc(lineSpan);
                     break;
                 }
 
@@ -151,8 +160,10 @@ public class YencStream : FastReadOnlyNonSeekableStream
                 if (remainingBufferSpace >= lineSpan.Length)
                 {
                     // Decode directly to caller's buffer - ZERO COPY!
+                    var destSlice = buffer.Span.Slice(totalRead);
                     int decodedLength = YencDecoder.DecodeEx(
-                        lineSpan, buffer.Span.Slice(totalRead), ref _decoderState, isRaw: false);
+                        lineSpan, destSlice, ref _decoderState, isRaw: false);
+                    UpdateCrc32(destSlice.Slice(0, decodedLength));
                     totalRead += decodedLength;
                     _decodedBytes += decodedLength;
                 }
@@ -161,6 +172,7 @@ public class YencStream : FastReadOnlyNonSeekableStream
                     // Not enough space - decode to intermediate buffer and copy what fits
                     EnsureDecodeBufferCapacity(lineSpan.Length);
                     int decodedLength = YencDecoder.DecodeEx(lineSpan, _decodeBuffer, ref _decoderState, isRaw: false);
+                    UpdateCrc32(_decodeBuffer.AsSpan(0, decodedLength));
                     _decodeBufferPosition = 0;
                     _decodeBufferLength = decodedLength;
                     _decodedBytes += decodedLength;
@@ -177,9 +189,10 @@ public class YencStream : FastReadOnlyNonSeekableStream
 
     /// <summary>
     /// Reads the next line from the stream using buffered chunked reading.
+    /// Returns null on EOF and ReadOnlyMemory&lt;byte&gt;.Empty on blank lines.
     /// Handles lines spanning multiple read chunks efficiently.
     /// </summary>
-    private async ValueTask<ReadOnlyMemory<byte>> ReadNextLineAsync(CancellationToken cancellationToken)
+    private async ValueTask<ReadOnlyMemory<byte>?> ReadNextLineAsync(CancellationToken cancellationToken)
     {
         while (true)
         {
@@ -189,13 +202,16 @@ public class YencStream : FastReadOnlyNonSeekableStream
                 bool hasMoreData = await FillReadBufferAsync(cancellationToken);
                 if (!hasMoreData && _lineAssemblyLength == 0)
                 {
-                    return ReadOnlyMemory<byte>.Empty; // EOF
+                    return null; // EOF
                 }
 
                 if (!hasMoreData)
                 {
                     // Return partial line at EOF
-                    var result = new ReadOnlyMemory<byte>(_lineAssemblyBuffer, 0, _lineAssemblyLength);
+                    int length = _lineAssemblyLength;
+                    if (length > 0 && _lineAssemblyBuffer![length - 1] == (byte)'\r')
+                        length--;
+                    var result = new ReadOnlyMemory<byte>(_lineAssemblyBuffer, 0, length);
                     _lineAssemblyLength = 0;
                     return result;
                 }
@@ -223,6 +239,11 @@ public class YencStream : FastReadOnlyNonSeekableStream
                 // If we have a partial line in assembly buffer, combine them
                 if (_lineAssemblyLength > 0)
                 {
+                    // Handle CR/LF split across the chunk boundary: CR was the last
+                    // byte copied into _lineAssemblyBuffer and LF is byte 0 of this chunk.
+                    if (lfIndex == 0 && _lineAssemblyBuffer![_lineAssemblyLength - 1] == (byte)'\r')
+                        _lineAssemblyLength--;
+
                     EnsureLineAssemblyCapacity(_lineAssemblyLength + lineLength);
                     searchSpan.Slice(0, lineLength).CopyTo(_lineAssemblyBuffer.AsSpan(_lineAssemblyLength));
                     int totalLength = _lineAssemblyLength + lineLength;
@@ -282,40 +303,54 @@ public class YencStream : FastReadOnlyNonSeekableStream
 
     private async Task ParseHeadersAsync(CancellationToken cancellationToken)
     {
-        string? ybeginLine = null;
+        string? ybeginLine = _parsedYbeginLine;
         string? ypartLine = null;
 
-        // Read lines until we find =ybegin (skip empty lines that may appear before it)
-        while (true)
+        // Read lines until we find =ybegin (skip empty lines that may appear before it).
+        // Persist _parsedYbeginLine so an interrupted read on the following line never
+        // re-enters this loop and discards body bytes looking for a second =ybegin.
+        while (ybeginLine is null)
         {
             var lineMemory = await ReadNextLineAsync(cancellationToken);
 
-            if (lineMemory.Length == 0)
+            if (lineMemory is null)
             {
-                // Distinguish between empty line and EOF
-                // If buffer is exhausted (length is 0), we've hit EOF
-                if (_readBufferLength == 0)
-                {
-                    throw new InvalidDataException("Reached end of stream without finding =ybegin header");
-                }
+                throw new InvalidDataException("Reached end of stream without finding =ybegin header");
+            }
 
+            if (lineMemory.Value.IsEmpty)
+            {
                 // Empty line - skip it
                 continue;
             }
 
-            var lineSpan = lineMemory.Span;
+            var lineSpan = lineMemory.Value.Span;
             if (StartsWithYBegin(lineSpan))
             {
                 ybeginLine = Encoding.Latin1.GetString(lineSpan);
+                _parsedYbeginLine = ybeginLine;
                 break;
             }
         }
 
-        // Check if next line is =ypart or encoded data
-        var nextLineMemory = await ReadNextLineAsync(cancellationToken);
-        if (nextLineMemory.Length > 0)
+        // Check if next non-empty line is =ypart, =yend, or encoded data
+        ReadOnlyMemory<byte>? nextLineMemory;
+        while (true)
         {
-            var nextLineSpan = nextLineMemory.Span;
+            nextLineMemory = await ReadNextLineAsync(cancellationToken);
+            if (nextLineMemory is null || !nextLineMemory.Value.IsEmpty)
+                break;
+        }
+
+        var immediateYEnd = false;
+        ReadOnlyMemory<byte> immediateYEndLine = default;
+        if (nextLineMemory is null)
+        {
+            _endReached = true;
+        }
+        else
+        {
+            var nextLineSpan = nextLineMemory.Value.Span;
 
             if (StartsWithYPart(nextLineSpan))
             {
@@ -326,12 +361,15 @@ public class YencStream : FastReadOnlyNonSeekableStream
             {
                 // An article whose trailer follows its header carries no data.
                 _endReached = true;
+                immediateYEnd = true;
+                immediateYEndLine = nextLineMemory.Value;
             }
             else
             {
                 // This is the first encoded data line - decode it now
                 EnsureDecodeBufferCapacity(nextLineSpan.Length);
                 int decodedLength = YencDecoder.DecodeEx(nextLineSpan, _decodeBuffer!, ref _decoderState, isRaw: false);
+                UpdateCrc32(_decodeBuffer.AsSpan(0, decodedLength));
                 _decodeBufferPosition = 0;
                 _decodeBufferLength = decodedLength;
                 _decodedBytes += decodedLength;
@@ -339,6 +377,12 @@ public class YencStream : FastReadOnlyNonSeekableStream
         }
 
         _yencHeaders = ParseYencHeaders(ybeginLine, ypartLine);
+        if (_endReached)
+        {
+            RecordShortfall(trailerReceived: immediateYEnd);
+            if (immediateYEnd)
+                ValidateTrailerCrc(immediateYEndLine.Span);
+        }
     }
 
     /// <summary>
@@ -392,18 +436,63 @@ public class YencStream : FastReadOnlyNonSeekableStream
     private static bool StartsWithYEnd(ReadOnlySpan<byte> line) =>
         line.Length >= 5 && line.Slice(0, 5).SequenceEqual("=yend"u8);
 
+    private void UpdateCrc32(ReadOnlySpan<byte> data)
+    {
+        if (!data.IsEmpty)
+            _crc32 = RapidYencSharp.Crc32.Compute(data, _crc32);
+    }
+
+    private void ValidateTrailerCrc(ReadOnlySpan<byte> yendLineSpan)
+    {
+        if (_shortfall is not null) return;
+        var yendLine = Encoding.Latin1.GetString(yendLineSpan);
+        var parts = yendLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        uint? expected = null;
+        var isMultipart = (_yencHeaders?.PartNumber ?? 0) > 0;
+        foreach (var part in parts.Skip(1))
+        {
+            var kv = part.Split('=', 2);
+            if (kv.Length != 2) continue;
+            if (isMultipart && kv[0].Equals("pcrc32", StringComparison.OrdinalIgnoreCase)
+                && uint.TryParse(kv[1], System.Globalization.NumberStyles.HexNumber, null, out var pcrc))
+            {
+                expected = pcrc;
+                break;
+            }
+            if (!isMultipart && kv[0].Equals("crc32", StringComparison.OrdinalIgnoreCase)
+                && uint.TryParse(kv[1], System.Globalization.NumberStyles.HexNumber, null, out var crc))
+            {
+                expected = crc;
+                break;
+            }
+        }
+
+        if (expected is null) return;
+        if (_crc32 != expected.Value)
+            throw new InvalidDataException(
+                $"yEnc CRC32 mismatch (expected {expected.Value:X8}, decoded {_crc32:X8}).");
+    }
+
     private static UsenetYencHeader ParseYencHeaders(string ybeginLine, string? ypartLine)
     {
         // Parse =ybegin line
-        // Format: =ybegin part=123 total=123 line=123 size=123 name=filename.bin
-        var ybeginParts = ybeginLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-
+        // Format: =ybegin part=123 total=123 line=123 size=123 name=filename with spaces.bin
+        // Per the yEnc spec, name= is always the final field and may contain spaces.
         int lineLength = 128; // default
         long fileSize = 0;
         string fileName = string.Empty;
         int partNumber = 0;
         int totalParts = 0;
 
+        string headerBeforeName = ybeginLine;
+        var nameMarkerIndex = ybeginLine.IndexOf(" name=", StringComparison.Ordinal);
+        if (nameMarkerIndex >= 0)
+        {
+            fileName = ybeginLine.Substring(nameMarkerIndex + " name=".Length).TrimEnd('\r', '\n');
+            headerBeforeName = ybeginLine.Substring(0, nameMarkerIndex);
+        }
+
+        var ybeginParts = headerBeforeName.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         foreach (var part in ybeginParts.Skip(1)) // Skip "=ybegin"
         {
             var keyValue = part.Split('=', 2);
@@ -463,6 +552,9 @@ public class YencStream : FastReadOnlyNonSeekableStream
                     }
                 }
             }
+
+            if (partBegin < 1 || partEnd < partBegin)
+                throw new InvalidDataException($"Invalid =ypart header bounds: {ypartLine}");
 
             partOffset = partBegin - 1; // yEnc uses 1-based indexing
             partSize = partEnd - partBegin + 1;

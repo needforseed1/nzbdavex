@@ -24,7 +24,7 @@ public partial class UsenetClient
             if (responseCode == (int)UsenetResponseType.ArticleRetrievedHeadFollows)
             {
                 // Parse headers
-                var headers = await ParseArticleHeadersAsync(operationToken);
+                var (headers, _) = await ParseArticleHeadersAsync(operationToken, stopAtBlankLine: false);
 
                 return new UsenetHeadResponse
                 {

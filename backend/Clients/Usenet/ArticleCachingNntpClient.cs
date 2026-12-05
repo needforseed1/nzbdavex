@@ -203,26 +203,136 @@ public class ArticleCachingNntpClient(
         }
     }
 
-    public override Task<UsenetDecodedBodyResponse> DecodedBodyAsync
+    public override async Task<UsenetDecodedBodyResponse> DecodedBodyAsync
     (
         SegmentId segmentId,
         UsenetExclusiveConnection exclusiveConnection,
         CancellationToken cancellationToken
     )
     {
-        var onConnectionReadyAgain = exclusiveConnection.OnConnectionReadyAgain;
-        return DecodedBodyAsync(segmentId, onConnectionReadyAgain, cancellationToken);
+        var semaphore = _pendingRequests.GetOrAdd(segmentId, _ => new SemaphoreSlim(1, 1));
+        var delegatedToBase = false;
+        try
+        {
+            try
+            {
+                await semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                exclusiveConnection.OnConnectionReadyAgain?.Invoke(ArticleBodyResult.NotRetrieved);
+                throw;
+            }
+
+            try
+            {
+                if (_cachedSegments.TryGetValue(segmentId, out var existingEntry))
+                {
+                    exclusiveConnection.OnConnectionReadyAgain?.Invoke(ArticleBodyResult.Retrieved);
+                    return ReadCachedBodyAsync(segmentId, existingEntry.YencHeaders);
+                }
+
+                delegatedToBase = true;
+                var response = await base.DecodedBodyAsync(segmentId, exclusiveConnection, cancellationToken)
+                    .ConfigureAwait(false);
+                await using var stream = response.Stream;
+                var yencHeaders = await stream.GetYencHeadersAsync(cancellationToken).ConfigureAwait(false);
+                if (yencHeaders == null)
+                    throw new InvalidOperationException($"Failed to read yenc headers for segment {segmentId}");
+
+                await CacheDecodedStreamAsync(segmentId, stream, cancellationToken).ConfigureAwait(false);
+                _cachedSegments.TryAdd(segmentId, new CacheEntry(
+                    YencHeaders: yencHeaders,
+                    HasArticleHeaders: false,
+                    ArticleHeaders: null));
+                return ReadCachedBodyAsync(segmentId, yencHeaders);
+            }
+            finally
+            {
+                semaphore.Release();
+            }
+        }
+        finally
+        {
+            if (!delegatedToBase)
+                exclusiveConnection.OnCallCompleted?.Invoke();
+        }
     }
 
-    public override Task<UsenetDecodedArticleResponse> DecodedArticleAsync
+    public override async Task<UsenetDecodedArticleResponse> DecodedArticleAsync
     (
         SegmentId segmentId,
         UsenetExclusiveConnection exclusiveConnection,
         CancellationToken cancellationToken
     )
     {
-        var onConnectionReadyAgain = exclusiveConnection.OnConnectionReadyAgain;
-        return DecodedArticleAsync(segmentId, onConnectionReadyAgain, cancellationToken);
+        var semaphore = _pendingRequests.GetOrAdd(segmentId, _ => new SemaphoreSlim(1, 1));
+        var delegatedToBase = false;
+        try
+        {
+            try
+            {
+                await semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                exclusiveConnection.OnConnectionReadyAgain?.Invoke(ArticleBodyResult.NotRetrieved);
+                throw;
+            }
+
+            try
+            {
+                if (_cachedSegments.TryGetValue(segmentId, out var cacheEntry))
+                {
+                    if (cacheEntry.HasArticleHeaders)
+                    {
+                        exclusiveConnection.OnConnectionReadyAgain?.Invoke(ArticleBodyResult.Retrieved);
+                        return ReadCachedArticleAsync(segmentId, cacheEntry.YencHeaders, cacheEntry.ArticleHeaders!);
+                    }
+
+                    UsenetHeadResponse? headResponse = null;
+                    try
+                    {
+                        headResponse = await base.HeadAsync(segmentId, cancellationToken).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        exclusiveConnection.OnConnectionReadyAgain?.Invoke(ArticleBodyResult.Retrieved);
+                    }
+
+                    var updatedEntry = new CacheEntry(
+                        YencHeaders: cacheEntry.YencHeaders,
+                        HasArticleHeaders: true,
+                        ArticleHeaders: headResponse.ArticleHeaders);
+                    _cachedSegments.TryUpdate(segmentId, updatedEntry, cacheEntry);
+                    return ReadCachedArticleAsync(segmentId, cacheEntry.YencHeaders, headResponse.ArticleHeaders!);
+                }
+
+                delegatedToBase = true;
+                var response = await base.DecodedArticleAsync(segmentId, exclusiveConnection, cancellationToken)
+                    .ConfigureAwait(false);
+                await using var stream = response.Stream;
+                var yencHeaders = await stream.GetYencHeadersAsync(cancellationToken).ConfigureAwait(false);
+                if (yencHeaders == null)
+                    throw new InvalidOperationException($"Failed to read yenc headers for segment {segmentId}");
+
+                await CacheDecodedStreamAsync(segmentId, stream, cancellationToken).ConfigureAwait(false);
+                _cachedSegments.TryAdd(segmentId, new CacheEntry(
+                    YencHeaders: yencHeaders,
+                    HasArticleHeaders: true,
+                    ArticleHeaders: response.ArticleHeaders));
+                return ReadCachedArticleAsync(segmentId, yencHeaders, response.ArticleHeaders);
+            }
+            finally
+            {
+                semaphore.Release();
+            }
+        }
+        finally
+        {
+            if (!delegatedToBase)
+                exclusiveConnection.OnCallCompleted?.Invoke();
+        }
     }
 
     public override Task<UsenetYencHeader> GetYencHeadersAsync(string segmentId, CancellationToken ct)

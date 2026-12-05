@@ -133,16 +133,45 @@ public class DownloadingNntpClient : WrappingNntpClient
     )
     {
         var semaphore = await AcquireExclusiveConnectionAsync(cancellationToken).ConfigureAwait(false);
-        return new UsenetExclusiveConnection(_ => semaphore.Release());
+        var released = 0;
+        void ReleasePermitOnce()
+        {
+            if (Interlocked.Exchange(ref released, 1) == 0)
+                semaphore.Release();
+        }
+        return new UsenetExclusiveConnection(
+            _ => ReleasePermitOnce(),
+            owner: null,
+            onCallCompleted: null,
+            onPermitRelease: ReleasePermitOnce);
     }
 
     public override Task<UsenetDecodedBodyResponse> DecodedBodyAsync(SegmentId segmentId,
         UsenetExclusiveConnection exclusiveConnection, CancellationToken cancellationToken)
     {
-        var onConnectionReadyAgain = exclusiveConnection.OnConnectionReadyAgain is { } release
+        if (exclusiveConnection.OnPermitRelease is { } releasePermit)
+        {
+            // Release only our semaphore permit when the caller leaves. Keep
+            // OnConnectionReadyAgain tied to the actual wire callback so outer
+            // generation leases (DrainingNntpClient) wait for the body drain grace.
+            var registration = cancellationToken.CanBeCanceled
+                ? cancellationToken.Register(releasePermit)
+                : default;
+            Action<ArticleBodyResult>? onConnectionReadyAgain = exclusiveConnection.OnConnectionReadyAgain is { } wireReady
+                ? result =>
+                {
+                    registration.Unregister();
+                    releasePermit();
+                    wireReady(result);
+                }
+                : null;
+            return base.DecodedBodyAsync(segmentId, onConnectionReadyAgain, cancellationToken);
+        }
+
+        var fallbackReady = exclusiveConnection.OnConnectionReadyAgain is { } release
             ? ReleaseOnceOrWhenCallerLeaves(release, cancellationToken)
             : null;
-        return base.DecodedBodyAsync(segmentId, onConnectionReadyAgain, cancellationToken);
+        return base.DecodedBodyAsync(segmentId, fallbackReady, cancellationToken);
     }
 
     public override Task<UsenetDecodedArticleResponse> DecodedArticleAsync(SegmentId segmentId,

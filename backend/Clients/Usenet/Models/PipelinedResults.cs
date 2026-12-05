@@ -8,6 +8,7 @@ public sealed record PipelinedBodyResult
     public required string SegmentId { get; init; }
     public required bool Found { get; init; }
     public YencStream? Stream { get; init; }
+    public Exception? Failure { get; init; }
 }
 
 public sealed record PipelinedArticleResult
