@@ -1,29 +1,40 @@
 # Changelog
 
-## [1.7.0](https://github.com/needforseed1/nzbdavex/compare/v1.6.2...v1.7.0) (2026-09-29)
+## [1.7.0](https://github.com/needforseed1/nzbdavex/compare/v1.6.2...v1.7.0) (2026-12-06)
 
 ### Improvements
 
-* Settings shows a save bar that lists unsaved sections, jumps to the field blocking a save, and warns before you leave with unsaved changes; the open tab stays in the address.
-* Health, Logs, Files, Queue history and Playback link to each other, so you can open the same item on another page already filtered.
-* Pages stay on screen with a progress bar while the next page loads, instead of going blank.
-* Overview shows articles a provider does not have separately from real provider errors, and counts the articles each provider rescued.
-* Seeking starts buffering what follows right away, and reads the player is waiting on are served before background read-ahead.
-* The orphaned-file report shows prominently how many files will be removed, warns when a library folder has no links or a link into nzbdavex cannot be matched, and stays on screen after a reload.
+* Overview adds **Library health** and **Queue & imports** status cards, live Usenet and client throughput tiles, a **Timeline / Heatmap** activity view, an **Imports / API quota** indexer panel (with an 80% warning badge and rolling 24-hour expiry), and provider live connections and data-cap gauges. Missing articles appear separately from real provider errors, and lifetime totals move into **Retained highlights**.
+* Health checks now cover streamed downloads in History, skip unlinked library files when the library scan can be trusted, and queue early checks after playback damage or a failed sibling file. Checks stop once 50 missing articles are confirmed, prefer providers that carry the file, and share missing results across accounts on the same server.
+* Healthy releases under 7 days old now recheck every 2 days (or your configured interval if shorter) with a small per-file spread so large imports do not come due together, while repeatedly failing files back off from 1 day to 3 days to 30 days.
+* The Health page replaces the searchable queue table with a collapsible **Queued for check** view of waiting and next-24-hour checks, uses labeled action buttons with **Dismiss** inline, shows only the active filename, and switches to stacked cards on narrow screens.
+* Playback defaults to the **Playback** filter so real plays appear right away without mount probes, keeps an in-memory cache of recent segments for faster startup and seeks even with disk caching off, and prioritizes urgent first-byte and seek reads ahead of read-ahead while bounding read-ahead on range requests.
+* Settings adds a save bar that lists unsaved sections, jumps to blocking fields, and warns before leaving with the open tab kept in the address; **Settings → Advanced → Maintenance** shows unlinked-file tools inline and asks for confirmation before converting STRM files to symlinks.
+* Related pages (Health, Logs, Files, Queue history, Playback, and Overview) link directly to each other, and pages stay visible with a progress bar while the next page loads instead of going blank.
+* Password-protected RAR3 and RAR5 imports resolve with much less delay, dead NZBs fail earlier before warming extra connections, and the optional AIOStreams overlay now tracks `v2.36.0`.
 
 ### Fixes
 
-* A provider's "too many connections" reply no longer marks it as down; fewer connections are used and added back as the provider allows.
-* Playback keeps its connections when the player cancels a request, and no longer waits each time on a provider that cannot connect.
-* A seek no longer plays from a guessed position when an article lookup fails, and seeking near an article missing on every provider no longer asks each provider again.
-* Articles that are slightly short on every provider now keep their real data, with only the missing end filled.
-* Adding the same NZB twice at once returns the existing job instead of an error, and a retried add by URL reuses the download already in progress.
-* Health checks no longer give up on providers that answer slowly for missing articles.
-* Repair actions show why they are disabled and bring their errors into view, a retry uses the file's latest check, and repairs for files that no longer exist are removed.
+* A provider's connection-limit or protocol error no longer marks it down or counts as a missing article; connections step down and return as allowed, and stalled or closing idle connections are replaced cleanly.
+* Corrupted article payloads are now rejected when their checksum fails, and paused or slow players no longer trip false pipelined timeouts or pin connections indefinitely.
+* Playback keeps connections when a player cancels a request, skips unreachable providers, aborts cleanly when a client disconnects mid-stream, and clears completed single-byte probes from live reads right away.
+* Seeking no longer guesses offsets or re-asks providers for known misses, recovers cleanly on obfuscated multipart releases with mismatched headers, and keeps real data on slightly short articles instead of zero-filling the whole segment.
+* Direct `/content` paths now record full playback identity and damage attribution, `.ids` links send the real filename in response headers, profile `/play` supports `HEAD` requests and stays alive while any waiting player remains connected, and the AIOStreams overlay closes upstream streams on early player disconnects.
+* Plex attribution now matches the selected version on multi-version titles, stays accurate when multiple sessions read the same file, and keeps prebuffering reads visible under **Playback**.
+* Overview heatmaps no longer drop edge hours outside UTC, provider error links filter by hostname, failover percentages count only Usenet fetch sessions, and Playback counts and live updates stay accurate across filter switches.
+* Health checks no longer give up on slow missing-article replies, drop confirmed misses when stopping early, count health checks as failover rescues, or immediately re-sweep lazy RAR imports that passed import verification; unanswered batches retry cleanly and incomplete checks back off from 1 hour to 6 hours to 24 hours.
+* Unmounted or empty library folders are no longer treated as unlinked files or allowed to trigger unlinked-file cleanup, and cleanup skips actively played files, recent reads within 10 minutes, active repairs, and History folders.
+* Automatic repairs now target video files only, refuse whole-season replacement while monitored episodes are still unaired, retry pre-deletion Arr errors with backoff, report the exact unmatched Arr library path, and flag ignored replacements immediately; NZB backups stay protected while a repair is active.
+* Arr queue monitoring now handles queue errors as well as warnings, avoids false matches on single-word rules and duplicate deletes on season packs, and keeps stalled repair downloads searching for a replacement.
+* Adding the same NZB concurrently or retrying by URL now reuses the existing job, deleting a failed duplicate from History can no longer remove the original download's files, and paused queue items no longer miss their retry window.
+* Archive preparation and playback handle RAR comments, solid encrypted RARs, and 7z encrypted or multi-file stored layouts more reliably; SABnzbd `fullstatus` reports the STRM directory in STRM mode; Newznab pagination and TV/Movie categories work properly; and Watchdog retries keep the original NZB filename.
 
 ### Upgrade notes
 
-* The daily orphaned-file schedule now only scans and no longer removes files, because one missing library mount could delete a whole library. Review its report under Settings > Advanced > Maintenance and remove the files yourself.
+* The daily unlinked-file schedule now only scans and no longer deletes files automatically, because one missing library mount could wipe a library. Review its report under **Settings → Advanced → Maintenance** and remove files manually.
+* Scheduled health checks now include streamed downloads, while automatic removal of damaged streamed downloads defaults to off. Enable **Remove damaged streamed downloads** under **Settings → Advanced → Library health** if you want them cleared automatically after a 10-minute playback grace window.
+* Existing healthy check schedules recalculate on startup to apply the 2-day fresh-release interval and batch spread. No manual action is required.
+* If you use the optional AIOStreams integration overlay, rebuild its image to pick up the `v2.36.0` base and early-disconnect cleanup fix.
 
 ## [1.6.2](https://github.com/needforseed1/nzbdavex/compare/v1.6.1...v1.6.2) (2026-09-22)
 
