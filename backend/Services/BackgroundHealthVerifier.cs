@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace NzbWebDAV.Services;
 
 /// <summary>
@@ -7,12 +9,17 @@ namespace NzbWebDAV.Services;
 /// </summary>
 /// <remarks>
 /// A batch failing with a <paramref name="deferrable"/> error (providers did
-/// not answer) is set aside and its lane stops, easing provider pressure; the
-/// last lane keeps going. Set-aside batches are retried one at a time once the
-/// lanes finish, and only a second failure ends the check.
+/// not answer) is set aside and concurrency steps down, easing provider
+/// pressure; the last lane keeps going. Set-aside batches are retried after a
+/// short backoff once healthy progress resumes (unblocking checkpoints on large
+/// files) or one at a time once the lanes finish, and only a second failure
+/// ends the check. Concurrency ramps back up after sustained clean batches.
 /// </remarks>
 internal static class BackgroundHealthVerifier
 {
+    private const int HealthyBatchesPerLaneRecovery = 16;
+    private static readonly TimeSpan DefaultDeferredRetryDelay = TimeSpan.FromSeconds(10);
+
     internal static async Task CheckAsync(
         IReadOnlyList<string> segments,
         int start,
@@ -23,7 +30,8 @@ internal static class BackgroundHealthVerifier
         CancellationToken ct,
         TimeSpan? checkpointInterval = null,
         Func<Exception, bool>? deferrable = null,
-        int maxConsecutiveLastLaneDeferrals = 3)
+        int maxConsecutiveLastLaneDeferrals = 3,
+        TimeSpan? deferredRetryDelay = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(start);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(start, segments.Count);
@@ -35,21 +43,44 @@ internal static class BackgroundHealthVerifier
         var frontier = start;
         var saved = start;
         var completed = new Dictionary<int, int>();
-        var deferred = new List<(int Offset, string[] Batch)>();
+        var deferred = new List<(int Offset, string[] Batch, long DeferredAtTicks)>();
         var consecutiveLastLaneDeferrals = 0;
+        var consecutiveHealthyBatches = 0;
+        var retryDelay = deferredRetryDelay ?? DefaultDeferredRetryDelay;
+        var lanes = Math.Min(concurrency, (segments.Count - start + batchSize - 1) / batchSize);
+        var activeLaneTarget = lanes;
+        var runningLanes = 0;
+        var laneStateChanged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        void SignalLaneStateChangedUnsafe()
+        {
+            var previous = laneStateChanged;
+            laneStateChanged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            previous.TrySetResult();
+        }
+
+        bool HasDueDeferredUnsafe() =>
+            deferred.Count > 0 &&
+            consecutiveHealthyBatches > 0 &&
+            Stopwatch.GetElapsedTime(deferred[0].DeferredAtTicks) >= retryDelay;
 
         void Complete(int offset, int length)
         {
             lock (sync)
             {
+                runningLanes--;
                 consecutiveLastLaneDeferrals = 0;
+                consecutiveHealthyBatches++;
+                if (activeLaneTarget < lanes && consecutiveHealthyBatches >= HealthyBatchesPerLaneRecovery)
+                {
+                    activeLaneTarget++;
+                    consecutiveHealthyBatches = 0;
+                }
                 completed[offset] = offset + length;
                 while (completed.Remove(frontier, out var end)) frontier = end;
+                SignalLaneStateChangedUnsafe();
             }
         }
-
-        var lanes = Math.Min(concurrency, (segments.Count - start + batchSize - 1) / batchSize);
-        var activeLanes = lanes;
 
         async Task Lane()
         {
@@ -60,35 +91,76 @@ internal static class BackgroundHealthVerifier
                     work.Token.ThrowIfCancellationRequested();
                     int offset;
                     string[] batch;
-                    lock (sync)
+                    var isRetry = false;
+                    while (true)
                     {
-                        if (next == segments.Count) return;
-                        offset = next;
-                        var count = Math.Min(batchSize, segments.Count - next);
-                        batch = new string[count];
-                        for (var i = 0; i < count; i++) batch[i] = segments[next + i];
-                        next += count;
+                        Task waitSignal;
+                        lock (sync)
+                        {
+                            var hasDueDeferred = HasDueDeferredUnsafe();
+                            var hasWork = hasDueDeferred || next < segments.Count;
+                            if (!hasWork) return;
+                            if (runningLanes < activeLaneTarget)
+                            {
+                                if (hasDueDeferred)
+                                {
+                                    (offset, batch, _) = deferred[0];
+                                    deferred.RemoveAt(0);
+                                    isRetry = true;
+                                }
+                                else
+                                {
+                                    offset = next;
+                                    var count = Math.Min(batchSize, segments.Count - next);
+                                    batch = new string[count];
+                                    for (var i = 0; i < count; i++) batch[i] = segments[next + i];
+                                    next += count;
+                                    isRetry = false;
+                                    if (next == segments.Count) SignalLaneStateChangedUnsafe();
+                                }
+                                runningLanes++;
+                                break;
+                            }
+                            waitSignal = laneStateChanged.Task;
+                        }
+                        await waitSignal.WaitAsync(work.Token).ConfigureAwait(false);
                     }
+
                     try { await checkBatch(batch, work.Token).ConfigureAwait(false); }
-                    catch (Exception e) when (deferrable?.Invoke(e) == true && !work.IsCancellationRequested)
+                    catch (Exception e) when (!isRetry && deferrable?.Invoke(e) == true && !work.IsCancellationRequested)
                     {
                         var shouldFail = false;
                         lock (sync)
                         {
-                            if (activeLanes > 1)
+                            runningLanes--;
+                            consecutiveHealthyBatches = 0;
+                            if (activeLaneTarget > 1)
                             {
-                                deferred.Add((offset, batch));
-                                activeLanes--;
-                                return;
+                                InsertDeferredUnsafe(offset, batch);
+                                activeLaneTarget--;
+                                SignalLaneStateChangedUnsafe();
                             }
-                            consecutiveLastLaneDeferrals++;
-                            if (consecutiveLastLaneDeferrals <= maxConsecutiveLastLaneDeferrals)
-                                deferred.Add((offset, batch));
                             else
-                                shouldFail = true;
+                            {
+                                consecutiveLastLaneDeferrals++;
+                                if (consecutiveLastLaneDeferrals <= maxConsecutiveLastLaneDeferrals)
+                                    InsertDeferredUnsafe(offset, batch);
+                                else
+                                    shouldFail = true;
+                                SignalLaneStateChangedUnsafe();
+                            }
                         }
                         if (shouldFail) throw;
                         continue;
+                    }
+                    catch
+                    {
+                        lock (sync)
+                        {
+                            runningLanes--;
+                            SignalLaneStateChangedUnsafe();
+                        }
+                        throw;
                     }
                     Complete(offset, batch.Length);
                 }
@@ -100,14 +172,26 @@ internal static class BackgroundHealthVerifier
             }
         }
 
+        void InsertDeferredUnsafe(int offset, string[] batch)
+        {
+            var entry = (offset, batch, Stopwatch.GetTimestamp());
+            var index = deferred.FindIndex(existing => existing.Offset > offset);
+            if (index < 0) deferred.Add(entry);
+            else deferred.Insert(index, entry);
+        }
+
         async Task Lanes()
         {
             await Task.WhenAll(Enumerable.Range(0, lanes).Select(_ => Lane())).ConfigureAwait(false);
-            foreach (var (offset, batch) in deferred.OrderBy(x => x.Offset))
+            foreach (var (offset, batch, _) in deferred.OrderBy(x => x.Offset).ToArray())
             {
                 work.Token.ThrowIfCancellationRequested();
                 await checkBatch(batch, work.Token).ConfigureAwait(false);
-                Complete(offset, batch.Length);
+                lock (sync)
+                {
+                    completed[offset] = offset + batch.Length;
+                    while (completed.Remove(frontier, out var end)) frontier = end;
+                }
             }
         }
 

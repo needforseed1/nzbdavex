@@ -30,11 +30,12 @@ export function checkSummary(result: number, message: string | null, details: Ch
         return `${finding}${details?.scanComplete === false ? " before the check stopped" : ""}; file left in place.`;
     }
     if (result === 2) {
-        const generated = message?.match(/^Availability could not be verified:\s*(.*?)\s*File retained\.\s*Retry due in one hour\.$/i)?.[1]?.trim();
-        if (generated) {
-            const cause = generated.replace(/[.!?]+$/, "");
+        const match = message?.match(/^Availability could not be verified:\s*(.*?)\s*File retained\.\s*Retry due in ([^.]+)\.$/i);
+        if (match) {
+            const cause = match[1].trim().replace(/[.!?]+$/, "");
+            const retryIn = match[2].trim();
             const reason = /timed out/i.test(cause) ? "Check timed out" : `Check incomplete: ${cause}`;
-            return `${reason}; retry scheduled in one hour.`;
+            return `${reason}; retry scheduled in ${retryIn}.`;
         }
         return message ? sentence(message) : "Check incomplete; availability could not be verified.";
     }

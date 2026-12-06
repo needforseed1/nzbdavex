@@ -23,8 +23,10 @@ public class PrioritizedSemaphore : IDisposable
     private SemaphorePriorityOdds _priorityOdds;
     private int _maxAllowed;
     private readonly int _highPriorityReserve;
+    private int _urgentReserve;
     private int _enteredCount;
     private int _highPriorityEnteredCount;
+    private int _urgentEnteredCount;
     private bool _disposed = false;
     private readonly Lock _lock = new();
     private int _accumulatedOdds;
@@ -33,15 +35,18 @@ public class PrioritizedSemaphore : IDisposable
         int initialAllowed,
         int maxAllowed,
         SemaphorePriorityOdds? priorityOdds = null,
-        int highPriorityReserve = 0)
+        int highPriorityReserve = 0,
+        int urgentReserve = 0)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(initialAllowed);
         ArgumentOutOfRangeException.ThrowIfNegative(maxAllowed);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(initialAllowed, maxAllowed);
         ArgumentOutOfRangeException.ThrowIfNegative(highPriorityReserve);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(highPriorityReserve, maxAllowed);
+        ArgumentOutOfRangeException.ThrowIfNegative(urgentReserve);
         _priorityOdds = priorityOdds ?? new SemaphorePriorityOdds { HighPriorityOdds = 100 };
         _highPriorityReserve = highPriorityReserve;
+        _urgentReserve = urgentReserve;
         _enteredCount = maxAllowed - initialAllowed;
         _maxAllowed = maxAllowed;
     }
@@ -49,22 +54,24 @@ public class PrioritizedSemaphore : IDisposable
     public Task WaitAsync(
         SemaphorePriority priority, CancellationToken cancellationToken = default, bool urgent = false)
     {
+        var isUrgent = urgent && priority == SemaphorePriority.High;
         lock (_lock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             cancellationToken.ThrowIfCancellationRequested();
 
             if (HighWaiterCount == 0 && _lowPriorityWaiters.Count == 0
-                && GetAvailableCount(priority) > 0)
+                && CanAdmitUnsafe(priority, isUrgent))
             {
                 _enteredCount++;
                 if (priority == SemaphorePriority.High) _highPriorityEnteredCount++;
+                if (isUrgent) _urgentEnteredCount++;
                 return Task.CompletedTask;
             }
 
             var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var queue = priority == SemaphorePriority.Low ? _lowPriorityWaiters
-                : urgent ? _urgentWaiters
+                : isUrgent ? _urgentWaiters
                 : _highPriorityWaiters;
             var node = queue.AddLast(tcs);
             DrainWaiters();
@@ -92,8 +99,11 @@ public class PrioritizedSemaphore : IDisposable
 
     private int HighWaiterCount => _urgentWaiters.Count + _highPriorityWaiters.Count;
 
-    public void Release(SemaphorePriority priority)
+    public void Release(SemaphorePriority priority) => Release(priority, urgent: false);
+
+    public void Release(SemaphorePriority priority, bool urgent)
     {
+        var isUrgent = urgent && priority == SemaphorePriority.High;
         lock (_lock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -104,6 +114,7 @@ public class PrioritizedSemaphore : IDisposable
                 throw new InvalidOperationException("The semaphore cannot be further released.");
             _enteredCount--;
             if (priority == SemaphorePriority.High) _highPriorityEnteredCount--;
+            if (isUrgent && _urgentEnteredCount > 0) _urgentEnteredCount--;
             DrainWaiters();
         }
     }
@@ -114,7 +125,10 @@ public class PrioritizedSemaphore : IDisposable
     {
         while (!_disposed && _enteredCount < _maxAllowed)
         {
-            var highAllowed = HighWaiterCount > 0;
+            var urgentAllowed = _urgentWaiters.Count > 0;
+            var regularHighAllowed = _highPriorityWaiters.Count > 0
+                && CanAdmitNonUrgentHighUnsafe();
+            var highAllowed = urgentAllowed || regularHighAllowed;
             var lowAllowed = _lowPriorityWaiters.Count > 0
                 && GetAvailableCount(SemaphorePriority.Low) > 0;
             if (!highAllowed && !lowAllowed) return;
@@ -130,15 +144,33 @@ public class PrioritizedSemaphore : IDisposable
                 }
             }
 
+            var admitUrgent = priority == SemaphorePriority.High && urgentAllowed;
             var queue = priority == SemaphorePriority.Low ? _lowPriorityWaiters
-                : _urgentWaiters.Count > 0 ? _urgentWaiters
+                : admitUrgent ? _urgentWaiters
                 : _highPriorityWaiters;
             var waiter = queue.First!.Value;
             queue.RemoveFirst();
             _enteredCount++;
             if (priority == SemaphorePriority.High) _highPriorityEnteredCount++;
+            if (admitUrgent) _urgentEnteredCount++;
             waiter.TrySetResult(true);
         }
+    }
+
+    private bool CanAdmitUnsafe(SemaphorePriority priority, bool isUrgent)
+    {
+        if (_enteredCount >= _maxAllowed) return false;
+        if (priority == SemaphorePriority.Low) return GetAvailableCount(SemaphorePriority.Low) > 0;
+        return isUrgent || CanAdmitNonUrgentHighUnsafe();
+    }
+
+    private bool CanAdmitNonUrgentHighUnsafe()
+    {
+        if (_urgentReserve <= 0) return true;
+        var effectiveReserve = Math.Min(_urgentReserve, Math.Max(0, _maxAllowed - 1));
+        var nonUrgentHighLimit = _maxAllowed - effectiveReserve;
+        var nonUrgentHighEntered = _highPriorityEnteredCount - _urgentEnteredCount;
+        return nonUrgentHighEntered < nonUrgentHighLimit;
     }
 
     public int GetAvailableCount(SemaphorePriority priority)
@@ -174,12 +206,14 @@ public class PrioritizedSemaphore : IDisposable
         return _maxAllowed - effectiveReserve;
     }
 
-    public void UpdateMaxAllowed(int newMaxAllowed)
+    public void UpdateMaxAllowed(int newMaxAllowed, int? newUrgentReserve = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(newMaxAllowed);
+        if (newUrgentReserve.HasValue) ArgumentOutOfRangeException.ThrowIfNegative(newUrgentReserve.Value);
         lock (_lock)
         {
             _maxAllowed = newMaxAllowed;
+            if (newUrgentReserve.HasValue) _urgentReserve = newUrgentReserve.Value;
             DrainWaiters();
         }
     }

@@ -15,6 +15,17 @@
     position: relative;
 }
 
+.tileLink {
+    text-decoration: none;
+    color: inherit;
+    transition: border-color 120ms ease;
+}
+
+.tileLink:hover,
+.tileLink:focus-visible {
+    border-color: var(--text-muted);
+}
+
 /* Soft state indicators: a small dot in the corner + a colored value, rather
    than recoloring the whole border which dominates the layout. */
 .tileLive::before,

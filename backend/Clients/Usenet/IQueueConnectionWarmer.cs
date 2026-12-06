@@ -25,7 +25,8 @@ public interface IQueueConnectionWarmer
         IReadOnlyList<string> segmentIds,
         int depth,
         int fallbackConcurrency,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        Action? onCanaryPassed = null);
     Task CheckAllSegmentsPipelinedAfterQualificationAsync(
         QueueHealthQualification qualification,
         IReadOnlyList<string> segmentIds,

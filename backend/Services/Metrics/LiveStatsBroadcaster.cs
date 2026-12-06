@@ -22,6 +22,7 @@ namespace NzbWebDAV.Services.Metrics;
 /// </summary>
 public class LiveStatsBroadcaster(
     ActiveReadRegistry registry,
+    ProviderBytesTracker bytesTracker,
     WebsocketManager websocketManager
 ) : BackgroundService
 {
@@ -30,11 +31,16 @@ public class LiveStatsBroadcaster(
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
     private readonly Queue<(long TsMs, long Total)> _byteSamples = new();
+    private readonly Queue<(long TsMs, long Total)> _fetchedByteSamples = new();
     private long _bytesServedLastMinute;
+    private long _bytesFetchedLastMinute;
     private string? _lastPayload;
 
     /// <summary>Bytes served downstream in the last 60 s (rolling window).</summary>
     public long BytesServedLastMinute => Interlocked.Read(ref _bytesServedLastMinute);
+
+    /// <summary>Bytes fetched upstream from Usenet providers in the last 60 s (rolling window).</summary>
+    public long BytesFetchedLastMinute => Interlocked.Read(ref _bytesFetchedLastMinute);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -62,28 +68,34 @@ public class LiveStatsBroadcaster(
         var sinceMs = nowMs - WindowMs;
 
         await using var db = new MetricsDbContext();
-        var articles = await db.SegmentFetches
+        var counts = await db.SegmentFetches
             .Where(x => x.At >= sinceMs)
-            .CountAsync().ConfigureAwait(false);
-        var errors = await db.SegmentFetches
-            .Where(x => x.At >= sinceMs && x.Status != SegmentFetch.FetchStatus.Ok)
-            .CountAsync().ConfigureAwait(false);
+            .GroupBy(x => x.Status)
+            .Select(g => new { Status = g.Key, Count = g.Count() })
+            .ToListAsync().ConfigureAwait(false);
 
-        // Roll the bytes-served window forward. First sample after startup
+        var articles = counts.Sum(x => x.Count);
+        var missing = counts.Where(x => x.Status == SegmentFetch.FetchStatus.Missing).Sum(x => x.Count);
+        var errors = counts
+            .Where(x => x.Status != SegmentFetch.FetchStatus.Ok && x.Status != SegmentFetch.FetchStatus.Missing)
+            .Sum(x => x.Count);
+
+        // Roll the bytes-served and bytes-fetched windows forward. First sample after startup
         // yields a delta of 0 (nothing to compare to), which is correct.
-        var totalBytes = registry.TotalBytesServed;
-        _byteSamples.Enqueue((nowMs, totalBytes));
-        while (_byteSamples.Count > 0 && _byteSamples.Peek().TsMs < sinceMs)
-            _byteSamples.Dequeue();
-        var bytesPerMinute = _byteSamples.Count > 0 ? totalBytes - _byteSamples.Peek().Total : 0;
+        var bytesPerMinute = RollCounter(_byteSamples, nowMs, sinceMs, registry.TotalBytesServed);
         Interlocked.Exchange(ref _bytesServedLastMinute, bytesPerMinute);
+
+        var fetchedPerMinute = RollCounter(_fetchedByteSamples, nowMs, sinceMs, bytesTracker.LifetimeAll);
+        Interlocked.Exchange(ref _bytesFetchedLastMinute, fetchedPerMinute);
 
         var snapshot = new
         {
             activeReads = registry.Count,
             articlesPerMinute = articles,
             errorsPerMinute = errors,
+            missingPerMinute = missing,
             bytesServedPerMinute = bytesPerMinute,
+            bytesFetchedPerMinute = fetchedPerMinute,
             ts = nowMs,
         };
 
@@ -91,6 +103,14 @@ public class LiveStatsBroadcaster(
         if (PayloadBodyEquals(payload, _lastPayload)) return;
         _lastPayload = payload;
         await websocketManager.SendMessage(WebsocketTopic.LiveStats, payload).ConfigureAwait(false);
+    }
+
+    private static long RollCounter(Queue<(long TsMs, long Total)> samples, long nowMs, long sinceMs, long total)
+    {
+        samples.Enqueue((nowMs, total));
+        while (samples.Count > 0 && samples.Peek().TsMs < sinceMs)
+            samples.Dequeue();
+        return samples.Count > 0 ? Math.Max(0, total - samples.Peek().Total) : 0;
     }
 
     private static bool PayloadBodyEquals(string a, string? b)

@@ -183,7 +183,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         CancellationToken cancellationToken = default
     )
     {
-        var permit = BackgroundHealthBudget.Current is { } budget
+        var permit = !BackgroundHealthBudget.IsPermitHeldByCaller && BackgroundHealthBudget.Current is { } budget
             ? await budget.AcquireAsync(cancellationToken).ConfigureAwait(false)
             : null;
         try
@@ -253,6 +253,14 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
                     {
                         replacementIdleTask = GetNextConnectionReturnTask();
                         DiscardConnection(item.Connection, "idle-expired", lifecycleContext);
+                        if (!forceIdleValidation && TryTakeFreshIdle(oldestFirst, out var freshItem))
+                        {
+                            TriggerConnectionPoolChangedEvent();
+                            returnGateOnFailure = false;
+                            return BuildLock(
+                                freshItem.Connection,
+                                preserveIdleAge ? freshItem.LastUsedMillis : null);
+                        }
                         replaceDiscardedConnection = true;
                         break;
                     }
@@ -282,6 +290,14 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
                         {
                             replacementIdleTask = GetNextConnectionReturnTask();
                             DiscardConnection(item.Connection, "validation-failed", lifecycleContext);
+                            if (!forceIdleValidation && TryTakeFreshIdle(oldestFirst, out var freshItem))
+                            {
+                                TriggerConnectionPoolChangedEvent();
+                                returnGateOnFailure = false;
+                                return BuildLock(
+                                    freshItem.Connection,
+                                    preserveIdleAge ? freshItem.LastUsedMillis : null);
+                            }
                             replaceDiscardedConnection = true;
                             break;
                         }
@@ -971,6 +987,63 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
         }
     }
 
+    private bool TryTakeFreshIdle(bool oldestFirst, out Pooled item)
+    {
+        if (_validateAfterIdle <= TimeSpan.Zero)
+        {
+            item = default;
+            return false;
+        }
+
+        var now = Environment.TickCount64;
+        lock (_idleLock)
+        {
+            if (_idleConnections.IsEmpty)
+            {
+                item = default;
+                return false;
+            }
+
+            var popped = new List<Pooled>();
+            var foundIndex = -1;
+            while (_idleConnections.TryPop(out var candidate))
+            {
+                var isFresh = !candidate.IsIdleExpired(IdleTimeout, now) &&
+                              !candidate.IsValidationExpired(_validateAfterIdle, now);
+                if (isFresh)
+                {
+                    if (!oldestFirst)
+                    {
+                        // Restore skipped items in original LIFO order and return immediately.
+                        for (var i = popped.Count - 1; i >= 0; i--)
+                            _idleConnections.Push(popped[i]);
+                        item = candidate;
+                        return true;
+                    }
+                    if (foundIndex < 0 || candidate.LastValidatedMillis <= popped[foundIndex].LastValidatedMillis)
+                        foundIndex = popped.Count;
+                }
+                popped.Add(candidate);
+            }
+
+            if (foundIndex < 0)
+            {
+                for (var i = popped.Count - 1; i >= 0; i--)
+                    _idleConnections.Push(popped[i]);
+                item = default;
+                return false;
+            }
+
+            item = popped[foundIndex];
+            for (var i = popped.Count - 1; i >= 0; i--)
+            {
+                if (i == foundIndex) continue;
+                _idleConnections.Push(popped[i]);
+            }
+            return true;
+        }
+    }
+
     private bool TryTakeIdle(bool oldestFirst, out Pooled item)
     {
         lock (_idleLock)
@@ -1615,10 +1688,11 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
                 if (_warmConnectionRefreshInterval.HasValue &&
                     Volatile.Read(ref _prewarmingActivated) == 1 &&
                     Volatile.Read(ref _pendingAcquisitions) == 0 &&
-                    ActiveConnections == 0)
+                    (ActiveConnections == 0 || IdleConnections > 0))
                 {
                     try
                     {
+                        var poolIdle = ActiveConnections == 0;
                         // A startup or restore prewarm may have yielded to real
                         // work or another provider's handshakes. Retry missing
                         // warm capacity opportunistically while the pool is idle.
@@ -1627,7 +1701,7 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
                         // or slow speculative fill can keep the maintenance gate
                         // busy until every useful connection has gone stale.
                         var warmFloor = GetWarmFloorConnections();
-                        var startedBelowFloor = IdleConnections < warmFloor;
+                        var startedBelowFloor = poolIdle && IdleConnections < warmFloor;
                         if (startedBelowFloor)
                         {
                             // A provider that has lost every socket cannot recover if
@@ -1674,7 +1748,8 @@ public sealed class ConnectionPool<T> : IDisposable, IAsyncDisposable
                             }
                         }
 
-                        if (!startedBelowFloor &&
+                        if (poolIdle &&
+                            !startedBelowFloor &&
                             warmFloorReady &&
                             IdleConnections < _minimumIdleConnections)
                         {

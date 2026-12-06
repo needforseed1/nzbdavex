@@ -62,10 +62,15 @@ public static class GetFileInfosStep
             FileName = filename,
             First16KB = file.First16KB,
             ReleaseDate = file.ReleaseDate,
-            // The descriptor has matched the decoded prefix and NZB size.
-            // A plausible first yEnc total alone is not verification: some
-            // posts declare different (and much smaller) totals per article.
-            FileSize = (long?)fileDesc?.FileLength,
+            // Prefer PAR2 descriptor size. For genuine single-part files without
+            // PAR2, reuse the already-decoded first segment's exact yEnc part size
+            // instead of re-fetching the same segment in FileProcessor.
+            FileSize = fileDesc?.FileLength is { } par2Length
+                ? (long)par2Length
+                : file.NzbFile.Segments.Count == 1 &&
+                  file.Header is { PartOffset: 0, PartSize: > 0, TotalParts: <= 1 } singlePartHeader
+                    ? singlePartHeader.PartSize
+                    : null,
             IsRar = isRar,
             RarFormat = rarFormat,
         };

@@ -5,12 +5,10 @@ import { formatNumber } from "../../utils/format";
 
 export type IndexerApiUsageProps = {
     rows: IndexerApiUsageRow[],
+    embedded?: boolean,
 };
 
-export function IndexerApiUsage({ rows }: IndexerApiUsageProps) {
-    // Tick once a minute so the "resets in Xm" label stays roughly fresh without
-    // forcing a backend roundtrip; the actual hit counts only refresh on the
-    // overview's 30s poll, which is plenty for a daily/24h cap.
+export function IndexerApiUsage({ rows, embedded }: IndexerApiUsageProps) {
     const [now, setNow] = useState(() => Date.now());
     useEffect(() => {
         const id = setInterval(() => setNow(Date.now()), 60_000);
@@ -18,11 +16,13 @@ export function IndexerApiUsage({ rows }: IndexerApiUsageProps) {
     }, []);
 
     return (
-        <div className={styles.container}>
-            <div className={styles.header}>
-                <h3 className={styles.title}>Indexer API usage</h3>
-                <div className={styles.sub}>Hits in the current reset window per indexer</div>
-            </div>
+        <div className={embedded ? styles.embedded : styles.container}>
+            {!embedded && (
+                <div className={styles.header}>
+                    <h3 className={styles.title}>Indexer API usage</h3>
+                    <div className={styles.sub}>Hits in the current reset window per indexer</div>
+                </div>
+            )}
 
             {rows.length === 0 ? (
                 <div className={styles.empty}>No enabled indexers configured.</div>
@@ -34,26 +34,29 @@ export function IndexerApiUsage({ rows }: IndexerApiUsageProps) {
                                 <th>Indexer</th>
                                 <th className={styles.barCol}>API hits</th>
                                 <th className={styles.barCol}>Downloads</th>
-                                <th className={styles.resetCol}>Next reset</th>
+                                <th className={styles.resetCol}>Window / reset</th>
                             </tr>
                         </thead>
                         <tbody>
-                            {rows.map(r => (
-                                <tr key={r.name}>
-                                    <td className={styles.nameCell}>
-                                        <span className={styles.nameInner} title={r.name}>{r.name}</span>
-                                    </td>
-                                    <td className={styles.barCol}>
-                                        <UsageBar used={r.apiHits} limit={r.apiHitLimit} />
-                                    </td>
-                                    <td className={styles.barCol}>
-                                        <UsageBar used={r.downloadHits} limit={r.downloadHitLimit} />
-                                    </td>
-                                    <td className={styles.resetCol}>
-                                        {formatReset(r.resetAtMs, r.resetHourUtc, now)}
-                                    </td>
-                                </tr>
-                            ))}
+                            {rows.map(r => {
+                                const reset = formatReset(r.resetAtMs, r.resetHourUtc, r.isRolling, now);
+                                return (
+                                    <tr key={r.id || r.name}>
+                                        <td className={styles.nameCell}>
+                                            <span className={styles.nameInner} title={r.name}>{r.name}</span>
+                                        </td>
+                                        <td className={styles.barCol}>
+                                            <UsageBar used={r.apiHits} limit={r.apiHitLimit} />
+                                        </td>
+                                        <td className={styles.barCol}>
+                                            <UsageBar used={r.downloadHits} limit={r.downloadHitLimit} />
+                                        </td>
+                                        <td className={styles.resetCol} title={reset.title}>
+                                            {reset.label}
+                                        </td>
+                                    </tr>
+                                );
+                            })}
                         </tbody>
                     </table>
                 </div>
@@ -91,23 +94,42 @@ function UsageBar({ used, limit }: { used: number, limit: number | null | undefi
     );
 }
 
-function formatReset(resetAtMs: number, resetHourUtc: number | null | undefined, nowMs: number): string {
-    const remaining = resetAtMs - nowMs;
-    if (remaining <= 0) return "now";
-    const totalMinutes = Math.floor(remaining / 60_000);
+function formatReset(
+    resetAtMs: number | null | undefined,
+    resetHourUtc: number | null | undefined,
+    isRolling: boolean,
+    nowMs: number,
+): { label: string, title?: string } {
+    if (isRolling || typeof resetHourUtc !== "number") {
+        if (typeof resetAtMs === "number" && resetAtMs > nowMs) {
+            const countdown = formatCountdown(resetAtMs - nowMs);
+            return {
+                label: `Rolling 24h`,
+                title: `Hits expire individually 24h after use (oldest expires in ${countdown})`,
+            };
+        }
+        return {
+            label: "Rolling 24h",
+            title: "Hits expire individually 24h after use",
+        };
+    }
+
+    if (typeof resetAtMs !== "number" || resetAtMs <= nowMs) {
+        return { label: `now (${pad2(resetHourUtc)}:00 UTC)` };
+    }
+    return {
+        label: `in ${formatCountdown(resetAtMs - nowMs)} (${pad2(resetHourUtc)}:00 UTC)`,
+    };
+}
+
+function formatCountdown(remainingMs: number): string {
+    const totalMinutes = Math.floor(remainingMs / 60_000);
     const days = Math.floor(totalMinutes / (24 * 60));
     const hours = Math.floor((totalMinutes % (24 * 60)) / 60);
     const mins = totalMinutes % 60;
-
-    let countdown: string;
-    if (days > 0) countdown = `${days}d ${hours}h`;
-    else if (hours > 0) countdown = `${hours}h ${mins}m`;
-    else countdown = `${Math.max(1, mins)}m`;
-
-    const suffix = typeof resetHourUtc === "number"
-        ? ` (${pad2(resetHourUtc)}:00 UTC)`
-        : "";
-    return `in ${countdown}${suffix}`;
+    if (days > 0) return `${days}d ${hours}h`;
+    if (hours > 0) return `${hours}h ${mins}m`;
+    return `${Math.max(1, mins)}m`;
 }
 
 function pad2(n: number): string {

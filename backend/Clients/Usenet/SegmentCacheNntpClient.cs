@@ -525,7 +525,7 @@ public sealed class SegmentCacheNntpClient : WrappingNntpClient
         private int _disposed;
 
         public WriteThroughStream(YencStream source, UsenetYencHeader header, string blobPath, string directory,
-            Action<string, string, string, long> publishEntry) : base(Null)
+            Action<string, string, string, long> publishEntry) : base()
         {
             _source = source;
             _header = header;

@@ -46,12 +46,6 @@ export function isHistoryItemId(value: string | null | undefined): value is stri
     return !!value && GUID.test(value);
 }
 
-/** Health page with "Find NZBs to recheck" opened on a search. */
-export function healthRecheckLink(search: string | null | undefined): string | null {
-    const q = search?.trim();
-    return q ? `/health?q=${encodeURIComponent(q)}` : null;
-}
-
 export function settingsLink(tab: SettingsTab): string {
     return `/settings?tab=${encodeURIComponent(tab)}`;
 }

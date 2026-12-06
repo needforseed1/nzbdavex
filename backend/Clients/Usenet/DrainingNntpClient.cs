@@ -278,6 +278,13 @@ internal sealed class DrainingNntpClient : NntpClient, IQueueConnectionWarmer
         UseAsync(client => client.CheckAllSegmentsPipelinedAsync(
             segmentIds, depth, fallbackConcurrency, progress, cancellationToken, qualifyProviders));
 
+    public override Task<IReadOnlyList<string>> CheckSegmentsCollectMissingPipelinedAsync(
+        IReadOnlyList<string> segmentIds,
+        int depth,
+        CancellationToken cancellationToken) =>
+        UseAsync(client => client.CheckSegmentsCollectMissingPipelinedAsync(
+            segmentIds, depth, cancellationToken));
+
     public Task PrewarmQueueAsync(int targetConnections, CancellationToken cancellationToken) =>
         UseAsync(client => client is IQueueConnectionWarmer warmer
             ? warmer.PrewarmQueueAsync(targetConnections, cancellationToken)
@@ -311,10 +318,11 @@ internal sealed class DrainingNntpClient : NntpClient, IQueueConnectionWarmer
         IReadOnlyList<string> segmentIds,
         int depth,
         int fallbackConcurrency,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken,
+        Action? onCanaryPassed = null) =>
         UseAsync(client => client is IQueueConnectionWarmer warmer
             ? warmer.QualifyHealthCheckAsync(
-                segmentIds, depth, fallbackConcurrency, cancellationToken)
+                segmentIds, depth, fallbackConcurrency, cancellationToken, onCanaryPassed)
             : Task.FromResult(QueueHealthQualification.None));
 
     public Task CheckAllSegmentsPipelinedAfterQualificationAsync(

@@ -12,7 +12,7 @@ namespace UsenetSharp.Streams;
 /// </summary>
 public class YencStream : FastReadOnlyNonSeekableStream
 {
-    private readonly Stream _innerStream;
+    private readonly Stream? _innerStream;
 
     // Header state
     private bool _headersRead;
@@ -46,11 +46,22 @@ public class YencStream : FastReadOnlyNonSeekableStream
     private long _decodedBytes;
 
     private TimeSpan? _readInactivityTimeout;
+    private CancellationTokenSource? _inactivityCts;
+    private CancellationToken _inactivityLinkedToken;
 
     private const int ReadBufferSize = 8192; // 8KB read chunks for efficient I/O
     private const int DecodeBufferSize = 512; // Typical yEnc line decodes to ~128 bytes
     private const int LineAssemblyBufferSize = 1024; // Max line length with overhead
     private const int MaxEncodedLineLength = 1024 * 1024;
+
+    /// <summary>
+    /// Lightweight constructor for delegating wrapper streams that override
+    /// all read/header operations and do not need decoder scratch buffers.
+    /// </summary>
+    protected YencStream()
+    {
+        _innerStream = null;
+    }
 
     public YencStream(Stream innerStream)
     {
@@ -278,7 +289,7 @@ public class YencStream : FastReadOnlyNonSeekableStream
     {
         _readBufferPosition = 0;
         _readBufferLength = _readInactivityTimeout is null
-            ? await _innerStream.ReadAsync(_readBuffer.AsMemory(0, ReadBufferSize), cancellationToken)
+            ? await _innerStream!.ReadAsync(_readBuffer.AsMemory(0, ReadBufferSize), cancellationToken)
             : await FillWithInactivityDeadlineAsync(_readInactivityTimeout.Value, cancellationToken);
         return _readBufferLength > 0;
     }
@@ -287,17 +298,36 @@ public class YencStream : FastReadOnlyNonSeekableStream
         TimeSpan inactivity,
         CancellationToken cancellationToken)
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_inactivityCts is null
+            || _inactivityLinkedToken != cancellationToken
+            || _inactivityCts.IsCancellationRequested)
+        {
+            _inactivityCts?.Dispose();
+            _inactivityCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _inactivityLinkedToken = cancellationToken;
+        }
+
+        var deadline = _inactivityCts;
+        var readTask = _innerStream!.ReadAsync(_readBuffer.AsMemory(0, ReadBufferSize), deadline.Token);
+        if (readTask.IsCompleted)
+            return readTask.GetAwaiter().GetResult();
+
         deadline.CancelAfter(inactivity);
         try
         {
-            return await _innerStream.ReadAsync(_readBuffer.AsMemory(0, ReadBufferSize), deadline.Token);
+            return await readTask.ConfigureAwait(false);
         }
         catch (OperationCanceledException e) when (
             deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
             throw new ReadInactivityTimeoutException(
                 $"The stream delivered no bytes for {inactivity.TotalSeconds:0.###} seconds.", e);
+        }
+        finally
+        {
+            try { deadline.CancelAfter(Timeout.InfiniteTimeSpan); }
+            catch (ObjectDisposedException) { }
         }
     }
 
@@ -594,6 +624,9 @@ public class YencStream : FastReadOnlyNonSeekableStream
                 ArrayPool<byte>.Shared.Return(_lineAssemblyBuffer);
                 _lineAssemblyBuffer = null;
             }
+
+            _inactivityCts?.Dispose();
+            _inactivityCts = null;
 
             // Dispose the inner stream
             _innerStream?.Dispose();

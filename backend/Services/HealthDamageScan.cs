@@ -52,6 +52,63 @@ internal sealed class HealthDamageScan(IEnumerable<string>? missing = null, Acti
         }
     }
 
+    /// <summary>
+    /// Runs the lanes using a multi-verdict batch checker that returns all
+    /// confirmed missing IDs in one pass, avoiding per-miss binary-split rechecks.
+    /// </summary>
+    internal async Task<bool> ScanMissingAsync(IReadOnlyList<string> segments, int start, int concurrency, int batchSize,
+        int threshold, Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlyList<string>>> checkMissing,
+        Func<int, CancellationToken, Task> checkpoint, CancellationToken ct,
+        Func<Exception, bool>? deferrable = null)
+    {
+        if (threshold > 0 && MissingCount >= threshold) return true;
+        using var enough = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        try
+        {
+            await BackgroundHealthVerifier.CheckAsync(segments, start, concurrency, batchSize,
+                async (batch, token) =>
+                {
+                    await CheckBatchMissingAsync(batch, checkMissing, token, threshold).ConfigureAwait(false);
+                    if (threshold > 0 && MissingCount >= threshold) enough.Cancel();
+                }, checkpoint, enough.Token, deferrable: deferrable).ConfigureAwait(false);
+            return threshold > 0 && MissingCount >= threshold;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && threshold > 0 && MissingCount >= threshold)
+        {
+            return true;
+        }
+    }
+
+    internal async Task CheckBatchMissingAsync(IReadOnlyList<string> batch,
+        Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlyList<string>>> checkMissing,
+        CancellationToken ct, int? threshold = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (batch.Count == 0 || (threshold is > 0 && MissingCount >= threshold.Value)) return;
+        var missing = await checkMissing(batch, ct).ConfigureAwait(false);
+        HashSet<string>? missingSet = null;
+        if (missing.Count > 0)
+        {
+            var batchSet = batch.ToHashSet(StringComparer.Ordinal);
+            missingSet = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var id in missing)
+            {
+                if (!batchSet.Contains(id))
+                    throw new InvalidDataException("Article availability returned missing evidence for an unexpected article.");
+                missingSet.Add(id);
+            }
+        }
+
+        foreach (var id in batch)
+        {
+            if (missingSet?.Contains(id) == true)
+                missingArticles.TryAdd(id, 0);
+            else
+                missingArticles.TryRemove(id, out _);
+        }
+        ReportChecked(batch);
+    }
+
     internal string[] MissingArticles => missingArticles.Keys.Order(StringComparer.Ordinal).ToArray();
 
     internal Task CheckBatchAsync(IReadOnlyList<string> batch,

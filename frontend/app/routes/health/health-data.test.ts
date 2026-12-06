@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { loadHealthDetails, loadHealthSnapshot, type HealthSnapshotOptions } from "./health-data";
+import {
+    formatUpcomingBucket,
+    formatUpcomingFiles,
+    formatUpcomingSummary,
+    formatUpcomingWhen,
+    loadHealthDetails,
+    loadHealthSnapshot,
+    type HealthSnapshotOptions,
+} from "./health-data";
 import { loadRecheckProgress, mergePendingRechecks, reconcilePendingRechecks, type RecheckRun } from "./recheck-data";
 
 const options: HealthSnapshotOptions = {
-    offset: 0, issueOffset: 0, repairedOffset: 0, search: "", queueVisible: false, repairedVisible: false,
+    issueOffset: 0, repairedOffset: 0, repairedVisible: false,
 };
 
 function requests() {
@@ -15,7 +23,13 @@ function requests() {
         assert.ok(init?.signal);
         let body: object;
         if (url.pathname === "/api/health-recoveries") body = { items: [{ runId: "repair-a" }] };
-        else if (url.pathname === "/api/get-health-check-queue") body = { totalCount: 1, uncheckedCount: 1, items: [] };
+        else if (url.pathname === "/api/get-health-check-upcoming") body = {
+            automaticEnabled: true,
+            dueNow: { nzbCount: 2, fileCount: 5, totalBytes: 1024 },
+            next24Hours: { nzbCount: 4, fileCount: 10, totalBytes: 2048 },
+            totalCount: 6,
+            items: url.searchParams.get("summaryOnly") === "true" ? [] : [{ groupKey: "nzb-a" }],
+        };
         else body = { totalCount: 1, stats: [], items: url.searchParams.get("countOnly") === "true" ? []
             : [{ id: url.searchParams.get("resultId") ?? "failed-a", davItemId: "file-a" }] };
         return Response.json(body);
@@ -26,26 +40,31 @@ function requests() {
 test("closed sections fetch summaries and replacement count, not library pages or diagnostics", async () => {
     const { urls, fetcher } = requests();
     const result = await loadHealthSnapshot(options, new AbortController().signal, fetcher);
-    assert.equal(result.queue, null);
     assert.deepEqual(result.repaired.items, []);
-    assert.equal(urls.length, 3); // Issues, replacement count, current recovery status.
-    assert.ok(urls.every(url => url.pathname !== "/api/get-health-check-queue"));
+    assert.deepEqual(result.upcoming.items, []);
+    assert.equal(result.upcoming.dueNow.nzbCount, 2);
+    assert.equal(urls.length, 4); // Issues, replacement count, upcoming summary, current recovery status.
     assert.equal(urls[0].searchParams.get("summaryOnly"), "true");
     assert.equal(urls[1].searchParams.get("countOnly"), "true");
     assert.equal(urls[1].searchParams.get("includeStats"), "false");
+    assert.equal(urls[2].pathname, "/api/get-health-check-upcoming");
+    assert.equal(urls[2].searchParams.get("summaryOnly"), "true");
     assert.equal(result.recoveries[0].runId, "repair-a");
 });
 
-test("opening sections fetches their requested pages and preserves search encoding", async () => {
+test("opening sections fetches their requested pages", async () => {
     const { urls, fetcher } = requests();
-    await loadHealthSnapshot({ ...options, queueVisible: true, repairedVisible: true,
-        offset: 30, issueOffset: 50, repairedOffset: 100, search: "show & season" }, new AbortController().signal, fetcher);
-    assert.equal(urls[0].searchParams.get("offset"), "30");
-    assert.equal(urls[0].searchParams.get("search"), "show & season");
-    assert.equal(urls[1].searchParams.get("offset"), "50");
-    assert.equal(urls[2].searchParams.get("offset"), "100");
-    assert.equal(urls[2].searchParams.get("summaryOnly"), "true");
-    assert.equal(urls[2].searchParams.get("countOnly"), "false");
+    await loadHealthSnapshot({ ...options, repairedVisible: true, upcomingVisible: true,
+        upcomingScope: "due", upcomingOffset: 60,
+        issueOffset: 50, repairedOffset: 100 }, new AbortController().signal, fetcher);
+    assert.equal(urls[0].searchParams.get("offset"), "50");
+    assert.equal(urls[1].searchParams.get("offset"), "100");
+    assert.equal(urls[1].searchParams.get("summaryOnly"), "true");
+    assert.equal(urls[1].searchParams.get("countOnly"), "false");
+    assert.equal(urls[2].pathname, "/api/get-health-check-upcoming");
+    assert.equal(urls[2].searchParams.get("scope"), "due");
+    assert.equal(urls[2].searchParams.get("offset"), "60");
+    assert.equal(urls[2].searchParams.has("summaryOnly"), false);
     assert.equal(urls[3].searchParams.get("itemIds"), "file-a"); // Duplicate owners are deduplicated.
 });
 
@@ -74,7 +93,7 @@ test("empty lists skip recovery lookups and cancellation is passed through", asy
         assert.equal(init?.signal, controller.signal);
         return Response.json({ items: [], stats: [], totalCount: 0 });
     });
-    assert.equal(calls, 2);
+    assert.equal(calls, 3);
     controller.abort();
     await assert.rejects(loadHealthDetails("cancelled", false, controller.signal, async (_input, init) => {
         init?.signal?.throwIfAborted();
@@ -133,4 +152,28 @@ test("idle progress polling does not request history, and failed polling cannot 
     });
     await assert.rejects(loadRecheckProgress([{ davItemId: "file", runId: "run", state: "Pending" }],
         new AbortController().signal, async () => new Response(null, { status: 503 })), /Progress unavailable/);
+});
+
+test("upcoming queue formatters summarize buckets, partial-waiting packs, and relative timing", () => {
+    const empty = { nzbCount: 0, fileCount: 0, totalBytes: 0 };
+    const one = { nzbCount: 1, fileCount: 1, totalBytes: 2 * 1024 * 1024 * 1024 };
+    const three = { nzbCount: 3, fileCount: 12, totalBytes: 512 * 1024 * 1024 };
+
+    assert.equal(formatUpcomingBucket(empty), "none");
+    assert.equal(formatUpcomingBucket(one), "1 NZB (1 file · 2 GB)");
+    assert.equal(formatUpcomingBucket(three), "3 NZBs (12 files · 512 MB)");
+    assert.equal(formatUpcomingSummary({ dueNow: empty, next24Hours: empty }), "nothing scheduled in next 24h");
+    assert.equal(formatUpcomingSummary({ dueNow: empty, next24Hours: three }), "3 NZBs (12 files · 512 MB) in next 24h");
+    assert.equal(formatUpcomingSummary({ dueNow: one, next24Hours: empty }), "1 NZB (1 file · 2 GB) waiting");
+    assert.equal(formatUpcomingSummary({ dueNow: one, next24Hours: three }), "1 NZB (1 file · 2 GB) waiting · 3 NZBs (12 files · 512 MB) in next 24h");
+    assert.equal(formatUpcomingFiles({ fileCount: 5, dueFileCount: 2, totalBytes: 10 * 1024 * 1024 * 1024 }), "5 files (2 waiting) · 10 GB");
+    assert.equal(formatUpcomingFiles({ fileCount: 1, dueFileCount: 1, totalBytes: 1024 * 1024 }), "1 file · 1 MB");
+
+    const now = Date.parse("2026-12-05T15:00:00Z");
+    assert.equal(formatUpcomingWhen({ status: "Checking", nextCheckAt: null }, now), "Checking now");
+    assert.equal(formatUpcomingWhen({ status: "Manual", nextCheckAt: null }, now), "Manual recheck");
+    assert.equal(formatUpcomingWhen({ status: "Due", nextCheckAt: "2026-12-05T14:00:00Z" }, now), "Waiting now");
+    assert.equal(formatUpcomingWhen({ status: "Upcoming", nextCheckAt: "2026-12-05T15:00:30Z" }, now), "Soon");
+    assert.equal(formatUpcomingWhen({ status: "Upcoming", nextCheckAt: "2026-12-05T15:35:00Z" }, now), "In 35m");
+    assert.equal(formatUpcomingWhen({ status: "Upcoming", nextCheckAt: "2026-12-05T21:00:00Z" }, now), "In 6h");
 });

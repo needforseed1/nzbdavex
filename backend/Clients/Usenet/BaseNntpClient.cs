@@ -102,7 +102,7 @@ public class BaseNntpClient : NntpClient
         var headResponse = await _client.HeadAsync(segmentId, cancellationToken);
 
         if (headResponse.ResponseType != UsenetResponseType.ArticleRetrievedHeadFollows)
-            throw new UsenetArticleNotFoundException(segmentId);
+            ThrowForUnexpectedArticleResponse("HEAD", segmentId, headResponse);
 
         return new UsenetHeadResponse()
         {
@@ -132,7 +132,7 @@ public class BaseNntpClient : NntpClient
         var bodyResponse = await _client.BodyAsync(segmentId, onConnectionReadyAgain, cancellationToken);
 
         if (bodyResponse.ResponseType != UsenetResponseType.ArticleRetrievedBodyFollows)
-            throw new UsenetArticleNotFoundException(segmentId);
+            ThrowForUnexpectedArticleResponse("BODY", segmentId, bodyResponse);
 
         return new UsenetDecodedBodyResponse()
         {
@@ -162,7 +162,7 @@ public class BaseNntpClient : NntpClient
         var articleResponse = await _client.ArticleAsync(segmentId, onConnectionReadyAgain, cancellationToken);
 
         if (articleResponse.ResponseType != UsenetResponseType.ArticleRetrievedHeadAndBodyFollow)
-            throw new UsenetArticleNotFoundException(segmentId);
+            ThrowForUnexpectedArticleResponse("ARTICLE", segmentId, articleResponse);
 
         return new UsenetDecodedArticleResponse()
         {
@@ -187,8 +187,10 @@ public class BaseNntpClient : NntpClient
     )
     {
         var ids = ToSegmentIds(segmentIds);
+        var inactivityTimeout = cancellationToken
+            .GetContext<ProviderAttemptContext>()?.ResponseInactivityTimeout;
         var index = 0;
-        await foreach (var response in _client.StatPipelinedAsync(ids, depth, cancellationToken)
+        await foreach (var response in _client.StatPipelinedAsync(ids, depth, inactivityTimeout, cancellationToken)
                            .WithCancellation(cancellationToken).ConfigureAwait(false))
         {
             yield return new PipelinedStatResult
@@ -215,6 +217,8 @@ public class BaseNntpClient : NntpClient
         {
             var found = response.ResponseType == UsenetResponseType.ArticleRetrievedBodyFollows
                         && response.Stream != null;
+            if (!found && !IsArticleMissingResponse(response.ResponseType))
+                ThrowForUnexpectedArticleResponse("BODY", response.SegmentId, response);
             yield return new PipelinedBodyResult
             {
                 SegmentId = response.SegmentId,
@@ -237,6 +241,8 @@ public class BaseNntpClient : NntpClient
         {
             var found = response.ResponseType == UsenetResponseType.ArticleRetrievedHeadAndBodyFollow
                         && response.Stream != null;
+            if (!found && !IsArticleMissingResponse(response.ResponseType))
+                ThrowForUnexpectedArticleResponse("ARTICLE", response.SegmentId, response);
             yield return new PipelinedArticleResult
             {
                 SegmentId = response.SegmentId,
@@ -245,6 +251,22 @@ public class BaseNntpClient : NntpClient
                 ArticleHeaders = response.ArticleHeaders,
             };
         }
+    }
+
+    private static bool IsArticleMissingResponse(UsenetResponseType responseType) =>
+        responseType is UsenetResponseType.NoArticleWithThatMessageId
+            or UsenetResponseType.NoArticleWithThatNumber;
+
+    private static void ThrowForUnexpectedArticleResponse(
+        string command, SegmentId segmentId, UsenetResponse response)
+    {
+        if (IsArticleMissingResponse(response.ResponseType))
+            throw new UsenetArticleNotFoundException(segmentId);
+        if (IsConnectionLimitResponse(response.ResponseCode, response.ResponseMessage))
+            throw new UsenetConnectionLimitException(
+                $"NNTP {command} rejected by connection limit ({response.ResponseCode}): {response.ResponseMessage}");
+        throw new UsenetProtocolException(
+            $"Unexpected NNTP response code {response.ResponseCode} to {command}: {response.ResponseMessage}");
     }
 
     private static List<SegmentId> ToSegmentIds(IReadOnlyList<string> segmentIds)

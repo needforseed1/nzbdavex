@@ -8,15 +8,17 @@ namespace NzbWebDAV.Clients.Usenet.Connections;
 /// </summary>
 public sealed class WarmValidationCoordinator(Func<int> concurrencyLimit)
 {
-    private static readonly TimeSpan AdmissionPollInterval = TimeSpan.FromMilliseconds(25);
+    private static readonly TimeSpan DynamicLimitPollInterval = TimeSpan.FromMilliseconds(250);
     private readonly object _lock = new();
     private int _active;
+    private TaskCompletionSource _released = NewSignal();
 
     public async ValueTask<IDisposable> EnterAsync(CancellationToken cancellationToken)
     {
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            Task signal;
             lock (_lock)
             {
                 var limit = Math.Max(1, concurrencyLimit());
@@ -25,21 +27,36 @@ public sealed class WarmValidationCoordinator(Func<int> concurrencyLimit)
                     _active++;
                     return new Lease(this);
                 }
+                signal = _released.Task;
             }
 
-            await Task.Delay(AdmissionPollInterval, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await signal.WaitAsync(DynamicLimitPollInterval, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // Re-check dynamic concurrencyLimit even when no lease released.
+            }
         }
     }
 
     private void Release()
     {
+        TaskCompletionSource signal;
         lock (_lock)
         {
             if (_active <= 0)
                 throw new InvalidOperationException("Warm-validation lease released too many times.");
             _active--;
+            signal = _released;
+            _released = NewSignal();
         }
+        signal.TrySetResult();
     }
+
+    private static TaskCompletionSource NewSignal() =>
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private sealed class Lease(WarmValidationCoordinator owner) : IDisposable
     {

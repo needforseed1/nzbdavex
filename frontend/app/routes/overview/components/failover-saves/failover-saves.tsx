@@ -37,7 +37,7 @@ export function FailoverSaves({ failover, window }: FailoverSavesProps) {
     const hasData = articlesRecovered > 0 && rescuedBy.length > 0;
     const sinceLabel = window === "all" ? "fetch history up to 365 days; sessions up to 90 days" : `last ${window}`;
     const saveRate = totalArticles > 0 ? articlesRecovered / totalArticles : 0;
-    const oneIn = readsSaved > 0 ? Math.max(1, Math.round(readSessions / readsSaved)) : 0;
+    const sessionSaveRate = readSessions > 0 ? readsSaved / readSessions : 0;
     const topHero = rescuedBy[0];
     const topVillain = rescuedFrom[0];
     const hasContrast = Boolean(topHero && topVillain);
@@ -46,8 +46,8 @@ export function FailoverSaves({ failover, window }: FailoverSavesProps) {
     return (
         <div className={styles.container}>
             <div className={styles.header}>
-                <h3 className={styles.title}>Backup rescues</h3>
-                <div className={styles.sub}>Successful fetches after an earlier provider attempt failed ({sinceLabel})</div>
+                <h3 className={styles.title}>Failover rescues</h3>
+                <div className={styles.sub}>Articles recovered by another provider after an earlier provider missed or failed ({sinceLabel})</div>
             </div>
 
             {hasData ? (
@@ -55,12 +55,12 @@ export function FailoverSaves({ failover, window }: FailoverSavesProps) {
                     <div className={styles.hero}>
                         <span className={styles.heroNum}>{formatNumber(articlesRecovered)}</span>
                         <div className={styles.heroText}>
-                            <div className={styles.heroLabel}>segments your backups rescued</div>
+                            <div className={styles.heroLabel}>articles rescued via failover</div>
                             <div className={styles.heroSub}>
                                 {totalArticles > 0 ? (
-                                    <>that&rsquo;s <strong>{formatSmallPercent(saveRate)}</strong> of all fetch attempts</>
+                                    <><strong>{formatSmallPercent(saveRate)}</strong> of all fetch attempts</>
                                 ) : (
-                                    <>your stack self-healed every time it mattered</>
+                                    <>recovered cleanly across providers</>
                                 )}
                             </div>
                         </div>
@@ -75,11 +75,11 @@ export function FailoverSaves({ failover, window }: FailoverSavesProps) {
                         )}
                     </div>
 
-                    {readsSaved > 0 && (
+                    {readsSaved > 0 && readSessions > 0 && (
                         <div className={styles.reads}>
-                            <strong>1 in {oneIn}</strong> sessions needed a backup
+                            <strong>{formatSmallPercent(sessionSaveRate)}</strong> of Usenet read sessions needed failover
                             <span className={styles.readsMuted}>
-                                {" "}· {formatNumber(readsSaved)} of {formatNumber(readSessions)} rescued
+                                {" "}· {formatNumber(readsSaved)} of {formatNumber(readSessions)} sessions
                             </span>
                         </div>
                     )}
@@ -88,20 +88,20 @@ export function FailoverSaves({ failover, window }: FailoverSavesProps) {
                         <div className={styles.cards}>
                             {topHero && (
                                 <div className={styles.card}>
-                                    <div className={styles.cardKicker}>Most saves</div>
-                                    <div className={styles.cardName} title={topHero.provider}>
-                                        {topHero.nickname?.trim() || topHero.provider}
+                                    <div className={styles.cardKicker}>Most rescues</div>
+                                    <div className={styles.cardName} title={topHero.host || topHero.provider}>
+                                        {topHero.nickname?.trim() || topHero.host || topHero.provider}
                                     </div>
                                     <div className={`${styles.cardStat} ${styles.cardStatGood}`}>
-                                        {formatNumber(topHero.saves)} <span>saves</span>
+                                        {formatNumber(topHero.saves)} <span>rescues</span>
                                     </div>
                                 </div>
                             )}
                             {topVillain && (
                                 <div className={styles.card}>
                                     <div className={styles.cardKicker}>Most misses</div>
-                                    <div className={styles.cardName} title={topVillain.provider}>
-                                        {topVillain.nickname?.trim() || topVillain.provider}
+                                    <div className={styles.cardName} title={topVillain.host || topVillain.provider}>
+                                        {topVillain.nickname?.trim() || topVillain.host || topVillain.provider}
                                     </div>
                                     <div className={`${styles.cardStat} ${styles.cardStatBad}`}>
                                         {formatNumber(topVillain.misses)} <span>misses</span>
@@ -113,7 +113,7 @@ export function FailoverSaves({ failover, window }: FailoverSavesProps) {
 
                     {reasons.length > 0 && (
                         <div className={styles.reasons}>
-                            <div className={styles.sectionHead}>Why they missed</div>
+                            <div className={styles.sectionHead}>Why failover triggered</div>
                             <div className={styles.reasonBar}>
                                 {reasons.map(r => {
                                     const meta = reasonMeta(r.status);
@@ -152,9 +152,10 @@ export function FailoverSaves({ failover, window }: FailoverSavesProps) {
                                 {rescuedFrom.map(p => {
                                     const width = (p.misses / maxMisses) * 100;
                                     const share = segmentsCovered > 0 ? (p.misses / segmentsCovered) * 100 : 0;
+                                    const hostLabel = p.host || p.provider;
                                     return (
-                                        <div key={p.provider} className={styles.row} title={p.provider}>
-                                            <span className={styles.name}>{p.nickname?.trim() || p.provider}</span>
+                                        <div key={p.provider} className={styles.row} title={hostLabel}>
+                                            <span className={styles.name}>{p.nickname?.trim() || hostLabel}</span>
                                             <span className={styles.barTrack}>
                                                 <span className={`${styles.barFill} ${styles.barFillBad}`} style={{ width: `${width.toFixed(1)}%` }} />
                                             </span>
@@ -171,15 +172,16 @@ export function FailoverSaves({ failover, window }: FailoverSavesProps) {
                         <>
                             <div className={styles.rankHead}>
                                 <span>Rescued by</span>
-                                <span>saves</span>
+                                <span>rescues</span>
                             </div>
                             <div className={styles.bars}>
                                 {rescuedBy.map(p => {
                                     const width = (p.saves / maxSaves) * 100;
                                     const share = articlesRecovered > 0 ? (p.saves / articlesRecovered) * 100 : 0;
+                                    const hostLabel = p.host || p.provider;
                                     return (
-                                        <div key={p.provider} className={styles.row} title={p.provider}>
-                                            <span className={styles.name}>{p.nickname?.trim() || p.provider}</span>
+                                        <div key={p.provider} className={styles.row} title={hostLabel}>
+                                            <span className={styles.name}>{p.nickname?.trim() || hostLabel}</span>
                                             <span className={styles.barTrack}>
                                                 <span className={styles.barFill} style={{ width: `${width.toFixed(1)}%` }} />
                                             </span>
@@ -192,26 +194,25 @@ export function FailoverSaves({ failover, window }: FailoverSavesProps) {
                         </>
                     ) : (!hasContrast && topHero) ? (
                         <div className={styles.solo}>
-                            Every rescue came through <strong>{topHero.nickname?.trim() || topHero.provider}</strong>
+                            Every rescue came through <strong>{topHero.nickname?.trim() || topHero.host || topHero.provider}</strong>
                         </div>
                     ) : null}
 
-                    {bucketTotals.length >= 3 && (
-                        <SavesTrend bucketTotals={bucketTotals} bucketSizeMs={bucketSizeMs} />
+                    {bucketTotals.length >= 2 && (
+                        <SavesTimeline bucketTotals={bucketTotals} bucketSizeMs={bucketSizeMs} />
                     )}
 
                     {peak && peak.total > 0 && (
                         <div className={styles.footnote}>
-                            <span>Busiest {formatBucket(peak.bucket, bucketSizeMs)} ({formatNumber(peak.total)})</span>
+                            <span>Peak {formatBucket(peak.bucket, bucketSizeMs)} ({formatNumber(peak.total)} rescues)</span>
                         </div>
                     )}
                 </>
             ) : (
                 <div className={styles.empty}>
-                    No backup rescues in this window.
+                    No failover rescues in this window.
                     <div className={styles.emptySub}>
-                        Every segment was served on the first try. When a provider misses, a backup steps in.
-                        You&rsquo;ll see who failed, who covered, and why, right here.
+                        Every article was served on the first provider attempt. When a provider misses or fails and another covers it, you&rsquo;ll see who missed, who covered, and why here.
                     </div>
                 </div>
             )}
@@ -220,85 +221,66 @@ export function FailoverSaves({ failover, window }: FailoverSavesProps) {
 }
 
 const VB_W = 800;
-const VB_H = 120;
+const VB_H = 110;
 const TOP_PAD = 8;
-const BOT_PAD = 4;
+const BOT_PAD = 2;
 
-function SavesTrend({ bucketTotals, bucketSizeMs }: { bucketTotals: { bucket: number, total: number }[], bucketSizeMs: number }) {
+function SavesTimeline({ bucketTotals, bucketSizeMs }: { bucketTotals: { bucket: number, total: number }[], bucketSizeMs: number }) {
     const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
-    const series = useMemo(() => {
-        let run = 0;
-        return bucketTotals.map(b => {
-            run += b.total;
-            return { bucket: b.bucket, delta: b.total, cum: run };
-        });
-    }, [bucketTotals]);
-
-    const total = series.length ? series[series.length - 1].cum : 0;
-
-    const { linePath, areaPath, xPercent, yPercent } = useMemo(() => {
-        const n = series.length;
-        if (n === 0) return { linePath: "", areaPath: "", xPercent: (_: number) => 0, yPercent: (_: number) => 0 };
-        const max = Math.max(1, total);
-        const xStep = n > 1 ? VB_W / (n - 1) : 0;
-        const innerH = VB_H - TOP_PAD - BOT_PAD;
-        const baseline = VB_H - BOT_PAD;
-        const x = (i: number) => i * xStep;
-        const y = (v: number) => baseline - (v / max) * innerH;
-        const line = series.map((p, i) => `${i === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(p.cum).toFixed(1)}`).join(" ");
-        const area = `M0,${baseline.toFixed(1)} ${series.map((p, i) => `L${x(i).toFixed(1)},${y(p.cum).toFixed(1)}`).join(" ")} L${x(n - 1).toFixed(1)},${baseline.toFixed(1)} Z`;
-        return {
-            linePath: line,
-            areaPath: area,
-            xPercent: (i: number) => n > 1 ? (i / (n - 1)) * 100 : 50,
-            yPercent: (v: number) => (y(v) / VB_H) * 100,
-        };
-    }, [series, total]);
+    const maxBucket = useMemo(
+        () => bucketTotals.reduce((m, b) => Math.max(m, b.total), 0),
+        [bucketTotals]
+    );
 
     const xTicks = useMemo(() => {
-        const n = series.length;
+        const n = bucketTotals.length;
         if (n === 0) return [];
         const count = Math.min(4, n);
         return Array.from({ length: count }, (_, i) => {
             const idx = count < 2 ? 0 : Math.round((n - 1) * (i / (count - 1)));
-            return { idx, label: formatBucket(series[idx].bucket, bucketSizeMs) };
+            return { idx, label: formatBucket(bucketTotals[idx].bucket, bucketSizeMs) };
         });
-    }, [series, bucketSizeMs]);
+    }, [bucketTotals, bucketSizeMs]);
 
     const onMove = (clientX: number, target: HTMLElement) => {
-        const n = series.length;
+        const n = bucketTotals.length;
         if (n === 0) return;
         const rect = target.getBoundingClientRect();
         const rel = (clientX - rect.left) / rect.width;
-        const idx = Math.round(rel * (n - 1));
+        const idx = Math.floor(rel * n);
         setHoverIdx(Math.max(0, Math.min(n - 1, idx)));
     };
 
-    if (total === 0) return null;
-    const hover = hoverIdx !== null ? series[hoverIdx] : null;
-    const midY = (TOP_PAD + (VB_H - BOT_PAD)) / 2;
+    if (maxBucket === 0) return null;
+    const hover = hoverIdx !== null ? bucketTotals[hoverIdx] : null;
+    const n = bucketTotals.length;
+    const innerH = VB_H - TOP_PAD - BOT_PAD;
+    const baseline = VB_H - BOT_PAD;
+    const midY = (TOP_PAD + baseline) / 2;
+    const slotW = VB_W / n;
+    const barW = Math.max(2, slotW * 0.72);
+    const xPercent = (idx: number) => ((idx + 0.5) / n) * 100;
 
     return (
         <div className={styles.trend}>
             <div className={styles.trendHead}>
-                <span className={styles.sectionHead}>Saves over time</span>
+                <span className={styles.sectionHead}>Rescues over time</span>
                 <span className={styles.trendReadout}>
                     {hover ? (
                         <>
                             <strong>{formatBucket(hover.bucket, bucketSizeMs)}</strong>
-                            &nbsp;·&nbsp;{formatNumber(hover.cum)} of {formatNumber(total)} saved
-                            {hover.delta > 0 && <> · +{formatNumber(hover.delta)}</>}
+                            &nbsp;·&nbsp;{formatNumber(hover.total)} {hover.total === 1 ? "rescue" : "rescues"}
                         </>
                     ) : (
-                        <>cumulative · hover for detail</>
+                        <>per {bucketUnit(bucketSizeMs)} · hover for detail</>
                     )}
                 </span>
             </div>
             <div className={styles.trendPlot}>
                 <div className={styles.trendYAxis}>
-                    <span>{formatNumber(total)}</span>
-                    <span>{formatNumber(Math.round(total / 2))}</span>
+                    <span>{formatNumber(maxBucket)}</span>
+                    <span>{formatNumber(Math.round(maxBucket / 2))}</span>
                     <span>0</span>
                 </div>
                 <div
@@ -309,17 +291,29 @@ function SavesTrend({ bucketTotals, bucketSizeMs }: { bucketTotals: { bucket: nu
                     onTouchMove={e => { const t = e.touches[0]; if (t) onMove(t.clientX, e.currentTarget); }}
                 >
                     <svg viewBox={`0 0 ${VB_W} ${VB_H}`} preserveAspectRatio="none" className={styles.trendSvg}>
-                        <line x1="0" y1={(VB_H - BOT_PAD).toFixed(1)} x2={VB_W} y2={(VB_H - BOT_PAD).toFixed(1)} className={styles.trendGrid} />
+                        <line x1="0" y1={baseline.toFixed(1)} x2={VB_W} y2={baseline.toFixed(1)} className={styles.trendGrid} />
                         <line x1="0" y1={midY.toFixed(1)} x2={VB_W} y2={midY.toFixed(1)} className={styles.trendGrid} />
                         <line x1="0" y1={TOP_PAD.toFixed(1)} x2={VB_W} y2={TOP_PAD.toFixed(1)} className={styles.trendGrid} />
-                        <path d={areaPath} className={styles.trendFill} />
-                        <path d={linePath} className={styles.trendLine} />
+                        {bucketTotals.map((b, i) => {
+                            if (b.total <= 0) return null;
+                            const h = Math.max(2, (b.total / maxBucket) * innerH);
+                            const x = i * slotW + (slotW - barW) / 2;
+                            const y = baseline - h;
+                            return (
+                                <rect
+                                    key={b.bucket}
+                                    x={x.toFixed(1)}
+                                    y={y.toFixed(1)}
+                                    width={barW.toFixed(1)}
+                                    height={h.toFixed(1)}
+                                    rx="1.5"
+                                    className={hoverIdx === i ? styles.trendBarActive : styles.trendBar}
+                                />
+                            );
+                        })}
                     </svg>
                     {hover && hoverIdx !== null && (
-                        <>
-                            <div className={styles.trendCrosshair} style={{ left: `${xPercent(hoverIdx)}%` }} />
-                            <div className={styles.trendDot} style={{ left: `${xPercent(hoverIdx)}%`, top: `${yPercent(hover.cum)}%` }} />
-                        </>
+                        <div className={styles.trendCrosshair} style={{ left: `${xPercent(hoverIdx)}%` }} />
                     )}
                 </div>
             </div>
@@ -330,6 +324,12 @@ function SavesTrend({ bucketTotals, bucketSizeMs }: { bucketTotals: { bucket: nu
             </div>
         </div>
     );
+}
+
+function bucketUnit(ms: number): string {
+    if (ms <= 3_600_000) return "hour";
+    if (ms >= 7 * 86_400_000) return "week";
+    return "day";
 }
 
 function formatSmallPercent(fraction: number): string {
@@ -355,7 +355,7 @@ function computeMomentum(current: number, previous: number | null): Momentum | n
 
 function reasonMeta(status: string): { label: string, cls: string } {
     switch (status) {
-        case "Missing": return { label: "missing", cls: styles.rMissing };
+        case "Missing": return { label: "not found", cls: styles.rMissing };
         case "Timeout": return { label: "timed out", cls: styles.rTimeout };
         case "Auth": return { label: "auth", cls: styles.rAuth };
         case "Network": return { label: "network", cls: styles.rNetwork };

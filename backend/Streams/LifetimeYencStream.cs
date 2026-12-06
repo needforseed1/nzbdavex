@@ -19,6 +19,7 @@ internal sealed class LifetimeYencStream : YencStream
 {
     private readonly YencStream _inner;
     private readonly IDisposable _lifetime;
+    private readonly IDisposable? _immediateLifetime;
     private readonly Action? _onStall;
     private readonly Action? _onCompleted;
     private readonly Action<Exception, long>? _onFailure;
@@ -27,6 +28,7 @@ internal sealed class LifetimeYencStream : YencStream
     private readonly TimeSpan? _abandonedDrainGrace;
     private int _disposed;
     private int _lifetimeReleased;
+    private int _immediateLifetimeReleased;
     private int _terminalReported;
 
     public LifetimeYencStream(
@@ -38,10 +40,12 @@ internal sealed class LifetimeYencStream : YencStream
         Action<Exception, long>? onFailure = null,
         string? providerId = null,
         string? providerHost = null,
-        TimeSpan? abandonedDrainGrace = null) : base(Stream.Null)
+        TimeSpan? abandonedDrainGrace = null,
+        IDisposable? immediateLifetime = null) : base()
     {
         _inner = inner;
         _lifetime = lifetime;
+        _immediateLifetime = immediateLifetime;
         _onStall = onStall;
         _onCompleted = onCompleted;
         _onFailure = onFailure;
@@ -141,6 +145,7 @@ internal sealed class LifetimeYencStream : YencStream
         {
             if (Interlocked.Exchange(ref _terminalReported, 1) == 0)
                 _onCompleted?.Invoke();
+            ReleaseImmediateLifetime();
             ReleaseLifetime();
         }
         return read;
@@ -156,6 +161,7 @@ internal sealed class LifetimeYencStream : YencStream
             }
             finally
             {
+                ReleaseImmediateLifetime();
                 // Closed before its end without a failure: the transport is
                 // finishing the article on the wire to keep its socket. Give it
                 // the grace, then cancel the attempt as for a stall.
@@ -180,6 +186,12 @@ internal sealed class LifetimeYencStream : YencStream
         {
             ReleaseLifetime();
         }
+    }
+
+    private void ReleaseImmediateLifetime()
+    {
+        if (Interlocked.Exchange(ref _immediateLifetimeReleased, 1) == 0)
+            _immediateLifetime?.Dispose();
     }
 
     private void ReleaseLifetime()

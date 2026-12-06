@@ -55,6 +55,56 @@ public class PlexClientTests
         Assert.All(handler.RequestUris, uri => Assert.DoesNotContain("secret-token", uri));
     }
 
+    [Fact]
+    public async Task ActiveSessionsPreferSelectedMediaAndPartAcrossMultipleVersions()
+    {
+        var handler = new MultiVersionHandler();
+        using var client = new PlexClient(handler);
+
+        var sessions = await client.GetSessionsAsync(
+            "http://plex:32400", "secret-token", CancellationToken.None);
+
+        Assert.Equal(2, sessions.Count);
+        Assert.Equal("/media/Movies/Example.2160p.mkv", sessions[0].MediaPartPath);
+        Assert.Equal("/media/Movies/Example.Part2.mkv", sessions[1].MediaPartPath);
+    }
+
+    private sealed class MultiVersionHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            const string json = """
+              {"MediaContainer":{"Metadata":[
+                {
+                  "sessionKey":"session-1","ratingKey":"42","title":"Example",
+                  "Player":{"state":"playing","machineIdentifier":"p1"},
+                  "Media":[
+                    {"selected":false,"Part":[{"file":"/media/Movies/Example.1080p.mkv"}]},
+                    {"selected":true,"Part":[
+                      {"selected":false,"file":"/media/Movies/Example.2160p.unused.mkv"},
+                      {"selected":true,"file":"/media/Movies/Example.2160p.mkv"}
+                    ]}
+                  ]
+                },
+                {
+                  "sessionKey":"session-2","ratingKey":"43","title":"PartSelected",
+                  "Player":{"state":"playing","machineIdentifier":"p2"},
+                  "Media":[
+                    {"Part":[{"file":"/media/Movies/Example.Part1.mkv"}]},
+                    {"Part":[{"selected":true,"file":"/media/Movies/Example.Part2.mkv"}]}
+                  ]
+                }
+              ]}}
+              """;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json"),
+            });
+        }
+    }
+
     private sealed class StubHandler : HttpMessageHandler
     {
         public List<string?> RequestTokens { get; } = [];

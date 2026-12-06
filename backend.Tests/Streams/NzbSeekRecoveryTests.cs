@@ -129,7 +129,7 @@ public class NzbSeekRecoveryTests
         var payload = encrypted ? aes.EncryptCbc(plain, aes.IV, PaddingMode.None) : plain;
         var volume = new byte[208000];
         payload.CopyTo(volume, payloadStart);
-        var client = new VolumeClient(volume.Length, 7168) { Data = volume, VaryTotals = true };
+        var client = new VolumeClient(volume.Length, 7168) { Data = volume, VaryTotals = true, FakeTotalParts = 908 };
         var firstLength = encrypted ? payloadLength - 64 : payloadLength;
         var secondStart = encrypted ? payloadStart + firstLength : payloadStart;
         var file = new DavMultipartFile { Metadata = new() { FileParts = [
@@ -184,6 +184,80 @@ public class NzbSeekRecoveryTests
         Assert.Equal(0, stream.Position);
     }
 
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(14336, true)]
+    public async Task DisagreeingYencFileSizeHeadersWithMissingTrailerStillRecoverSeek(long readAhead, bool encrypted)
+    {
+        // Stored SegmentIdByteRange covers payloadEnd (so RarVolumeBounds leaves
+        // it unchanged) but omits the RAR end trailer, while yEnc FileSize headers
+        // disagree with PartOffset + PartSize across valid contiguous segments.
+        const int payloadStart = 288;
+        const int payloadLength = 200000;
+        var plain = Expected(0, payloadLength);
+        using var aes = Aes.Create();
+        aes.Key = new byte[32];
+        aes.IV = new byte[16];
+        var payload = encrypted ? aes.EncryptCbc(plain, aes.IV, PaddingMode.None) : plain;
+        var volume = new byte[208000];
+        payload.CopyTo(volume, payloadStart);
+        var client = new VolumeClient(volume.Length, 7168) { Data = volume, VaryTotals = true, FakeTotalParts = 908 };
+        var storedSize = payloadStart + payloadLength;
+        var file = new DavMultipartFile { Metadata = new() { FileParts = [
+            new() { SegmentIds = client.Ids, SegmentIdByteRange = new(0, storedSize),
+                FilePartByteRange = new(payloadStart, storedSize) },
+        ] } };
+        await using var multipart = new DavMultipartFileStream(file, client, readAhead, null);
+        await using Stream stream = encrypted
+            ? new AesDecoderStream(multipart, new AesParams { Key = aes.Key, Iv = aes.IV, DecodedSize = payloadLength })
+            : multipart;
+
+        var offset = payloadLength - 97;
+        stream.Position = offset;
+        var result = new byte[97];
+        await stream.ReadExactlyAsync(result);
+        Assert.Equal(plain[offset..], result);
+        Assert.Contains(client.Ids.Length - 1, client.HeaderProbes);
+    }
+
+    [Fact]
+    public async Task RecoveredVolumeSizeHintAvoidsRepeatFinalSegmentProbeOnSubsequentStreams()
+    {
+        const int payloadStart = 288;
+        const int payloadLength = 200000;
+        var plain = Expected(0, payloadLength);
+        var volume = new byte[208000];
+        plain.CopyTo(volume, payloadStart);
+        var client = new VolumeClient(volume.Length, 7168) { Data = volume, VaryTotals = true, FakeTotalParts = 908 };
+        var storedSize = payloadStart + payloadLength;
+        var file = new DavMultipartFile { Metadata = new() { FileParts = [
+            new() { SegmentIds = client.Ids, SegmentIdByteRange = new(0, storedSize),
+                FilePartByteRange = new(payloadStart, storedSize) },
+        ] } };
+
+        var offset = payloadLength - 97;
+        var first = new byte[97];
+        await using (var s1 = new DavMultipartFileStream(file, client, 0, null))
+        {
+            s1.Position = offset;
+            await s1.ReadExactlyAsync(first);
+        }
+        Assert.Equal(plain[offset..], first);
+        Assert.Contains(client.Ids.Length - 1, client.HeaderProbes);
+
+        // Second HTTP range request reuses the cached DavMultipartFile part
+        // SegmentIds array and hits the fast path directly without re-probing.
+        client.HeaderProbes.Clear();
+        var second = new byte[97];
+        await using (var s2 = new DavMultipartFileStream(file, client, 0, null))
+        {
+            s2.Position = offset;
+            await s2.ReadExactlyAsync(second);
+        }
+        Assert.Equal(plain[offset..], second);
+        Assert.Empty(client.HeaderProbes);
+    }
+
     private static byte[] Expected(long offset, int count) =>
         Enumerable.Range(0, count).Select(i => (byte)((offset + i) % 251)).ToArray();
 
@@ -195,12 +269,13 @@ public class NzbSeekRecoveryTests
         public string? Failure { get; init; }
         public byte[]? Data { get; init; }
         public bool VaryTotals { get; init; }
+        public int? FakeTotalParts { get; init; }
 
         private UsenetYencHeader Header(int index) => new() {
             FileName = "volume.rar", FileSize = VaryTotals ? 6580 + index * 113 : size,
             PartOffset = (long)index * segmentSize,
             PartSize = Math.Min(segmentSize, size - (long)index * segmentSize),
-            PartNumber = index + 1, TotalParts = Ids.Length, LineLength = 128,
+            PartNumber = index + 1, TotalParts = FakeTotalParts ?? Ids.Length, LineLength = 128,
         };
 
         public override Task<UsenetYencHeader> GetYencHeadersAsync(string id, CancellationToken ct)

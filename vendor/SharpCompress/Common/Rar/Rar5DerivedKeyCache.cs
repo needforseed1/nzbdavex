@@ -9,7 +9,7 @@ namespace SharpCompress.Common.Rar;
 // supplies its own IV. Keep one derivation for an archive walk and continue to
 // create a fresh AES transform per header. The lock also coalesces derivation
 // if a canceled caller lets shared resolution work briefly overlap its retry.
-internal sealed class Rar5DerivedKeyCache : IDisposable
+internal sealed class Rar5DerivedKeyCache(bool deferPswCheck = false) : IDisposable
 {
     private readonly object _gate = new();
     private readonly List<List<byte[]>> _ownedKeys = new();
@@ -18,6 +18,8 @@ internal sealed class Rar5DerivedKeyCache : IDisposable
     private byte[]? _salt;
     private int _lg2Count;
     private List<byte[]>? _derivedKey;
+
+    internal bool DeferPswCheck { get; } = deferPswCheck;
 
     internal int DerivationCount { get; private set; }
 
@@ -85,6 +87,8 @@ internal sealed class Rar5DerivedKeyCache : IDisposable
 
     private static void Clear(List<byte[]> material)
     {
-        foreach (var bytes in material) CryptographicOperations.ZeroMemory(bytes);
+        foreach (var bytes in material)
+            if (bytes is not null)
+                CryptographicOperations.ZeroMemory(bytes);
     }
 }

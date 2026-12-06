@@ -108,6 +108,8 @@ public partial class UsenetClient
         }
     }
 
+    private const int PipeFlushThreshold = 16 * 1024;
+
     private async Task ReadBodyToPipeAsync(
         PipeWriter writer,
         CancellationToken cancellationToken,
@@ -115,6 +117,7 @@ public partial class UsenetClient
     {
         var completed = false;
         Exception? failure = null;
+        CancellationTokenSource? readCts = null;
         try
         {
             if (_reader == null)
@@ -124,12 +127,52 @@ public partial class UsenetClient
                 return;
             }
 
+            readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var shouldWrite = true;
+            var unflushedBytes = 0;
 
             // Read lines until we encounter the termination sequence (single dot on a line)
             while (!cancellationToken.IsCancellationRequested)
             {
-                var line = await ReadLineAsync(cancellationToken);
+                if (readCts.IsCancellationRequested)
+                {
+                    readCts.Dispose();
+                    readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                }
+
+                string? line;
+                var lineTask = _reader.ReadLineAsync(readCts.Token);
+                if (lineTask.IsCompleted)
+                {
+                    line = lineTask.GetAwaiter().GetResult();
+                }
+                else
+                {
+                    // Push any buffered lines downstream before waiting on the network
+                    // so headers and slow trickles never stall behind batching.
+                    if (shouldWrite && unflushedBytes > 0)
+                    {
+                        var preWaitFlush = await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+                        unflushedBytes = 0;
+                        if (preWaitFlush.IsCompleted || preWaitFlush.IsCanceled)
+                            shouldWrite = false;
+                    }
+
+                    readCts.CancelAfter(DefaultIoTimeout);
+                    try
+                    {
+                        line = await lineTask.ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (
+                        readCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                    {
+                        throw new TimeoutException("Timeout reading from NNTP stream.");
+                    }
+                    finally
+                    {
+                        readCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                    }
+                }
 
                 if (line == null)
                 {
@@ -143,6 +186,11 @@ public partial class UsenetClient
                 // Check for NNTP termination sequence (single dot)
                 if (line == ".")
                 {
+                    if (shouldWrite && unflushedBytes > 0)
+                    {
+                        await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+                        unflushedBytes = 0;
+                    }
                     completed = true;
                     break;
                 }
@@ -164,14 +212,20 @@ public partial class UsenetClient
                 span[written++] = (byte)'\r';
                 span[written++] = (byte)'\n';
                 writer.Advance(written);
+                unflushedBytes += written;
 
-                // Flush periodically to make data available for reading. Local
-                // pipe backpressure (e.g., paused player or slow cache write)
-                // should wait on cancellation rather than tripping a 10s network timeout.
-                var result = await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
-                if (result.IsCompleted || result.IsCanceled)
+                // Flush in 16 KiB batches (and before network waits above) instead of
+                // waking the pipe reader on every 128-byte yEnc line. Local pipe
+                // backpressure still waits on cancellation rather than tripping a 10s
+                // network timeout.
+                if (unflushedBytes >= PipeFlushThreshold)
                 {
-                    shouldWrite = false;
+                    var result = await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    unflushedBytes = 0;
+                    if (result.IsCompleted || result.IsCanceled)
+                    {
+                        shouldWrite = false;
+                    }
                 }
             }
 
@@ -189,6 +243,7 @@ public partial class UsenetClient
         }
         finally
         {
+            readCts?.Dispose();
             onFinally.Invoke(
                 completed ? ArticleBodyResult.Retrieved : ArticleBodyResult.NotRetrieved,
                 completed ? null : failure);

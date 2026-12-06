@@ -1,4 +1,9 @@
-import type { PlaybackCounters, PlaybackPlay, PlaybackProvider } from "~/clients/backend-client.server";
+import type {
+    PlaybackCounters,
+    PlaybackHistoryPage,
+    PlaybackPlay,
+    PlaybackProvider,
+} from "~/clients/backend-client.server";
 
 export type IssueTone = "info" | "warn" | "bad";
 
@@ -608,6 +613,44 @@ export function formatPct(value: number | null | undefined): string {
     return `${Math.min(100, Math.max(0, value)).toFixed(value >= 10 ? 0 : 1)}%`;
 }
 
+export function countPlaybackChip(
+    recentPlays: readonly PlaybackPlay[],
+    retainedPlayback: PlaybackHistoryPage | null,
+    filter: FilterKey,
+    hasNewerPlayback: boolean,
+): number {
+    if (filter === "playback") {
+        if (retainedPlayback !== null) return retainedPlayback.plays.length;
+        return recentPlays.filter(play => matchesFilter(play, "playback")).length;
+    }
+    if (retainedPlayback !== null && !hasNewerPlayback) {
+        const keys = new Set(retainedPlayback.plays.map(play => play.key));
+        for (const play of recentPlays) {
+            if (matchesFilter(play, "playback")) keys.add(play.key);
+        }
+        return keys.size;
+    }
+    return recentPlays.filter(play => matchesFilter(play, "playback")).length;
+}
+
+export function playbackPageEqual(
+    a: PlaybackHistoryPage | null,
+    b: PlaybackHistoryPage | null,
+): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return a.sampledSessions === b.sampledSessions
+        && a.truncated === b.truncated
+        && a.limit === b.limit
+        && a.nextCursor === b.nextCursor
+        && a.plexStatus.enabled === b.plexStatus.enabled
+        && a.plexStatus.connected === b.plexStatus.connected
+        && a.plexStatus.lastError === b.plexStatus.lastError
+        && a.plexStatus.activitiesConnected === b.plexStatus.activitiesConnected
+        && a.plexStatus.activitiesError === b.plexStatus.activitiesError
+        && playsEqual(a.plays, b.plays);
+}
+
 /** True when two polls returned the same thing, so React can skip a re-render. */
 export function playsEqual(a: readonly PlaybackPlay[], b: readonly PlaybackPlay[]): boolean {
     if (a === b) return true;
@@ -616,13 +659,18 @@ export function playsEqual(a: readonly PlaybackPlay[], b: readonly PlaybackPlay[
         const x = a[i];
         const y = b[i];
         if (x.key !== y.key) return false;
+        if (x.title !== y.title) return false;
+        if (x.nzbName !== y.nzbName) return false;
         if (x.endedAtUnix !== y.endedAtUnix) return false;
+        if (x.watchedMs !== y.watchedMs) return false;
+        if (x.firstByteMs !== y.firstByteMs) return false;
         if (x.bytesServed !== y.bytesServed) return false;
         if (x.bytesFetched !== y.bytesFetched) return false;
         if (x.averageReadAheadBytes !== y.averageReadAheadBytes) return false;
         if (x.minimumReadAheadBytes !== y.minimumReadAheadBytes) return false;
         if (x.sessions.length !== y.sessions.length) return false;
         if (x.endReason !== y.endReason) return false;
+        if (x.errorNote !== y.errorNote) return false;
         if (x.isRcloneActivity !== y.isRcloneActivity) return false;
         if (x.isReliablePlayback !== y.isReliablePlayback) return false;
         if (x.isLikelyBackgroundActivity !== y.isLikelyBackgroundActivity) return false;
@@ -633,6 +681,9 @@ export function playsEqual(a: readonly PlaybackPlay[], b: readonly PlaybackPlay[
         if (x.isPlexPlayback !== y.isPlexPlayback) return false;
         if (x.plexPurpose !== y.plexPurpose) return false;
         if (x.plexConfidence !== y.plexConfidence) return false;
+        if (x.plexPlaybackImpact !== y.plexPlaybackImpact) return false;
+        if (x.counters.upstreamStalls !== y.counters.upstreamStalls) return false;
+        if (x.counters.zeroFilledSegments !== y.counters.zeroFilledSegments) return false;
         if (x.issues.join(",") !== y.issues.join(",")) return false;
     }
     return true;

@@ -1,4 +1,6 @@
 ﻿using MemoryPack;
+using Microsoft.Extensions.Caching.Memory;
+using NzbWebDAV.Database.Models;
 using ZstdSharp;
 
 namespace NzbWebDAV.Database;
@@ -8,6 +10,12 @@ public class BlobStore
     private static readonly int CompressionLevel = 1;
     private static readonly string ConfigPath = DavDatabaseContext.ConfigPath;
     private static readonly Lock LockObj = new();
+    private static readonly MemoryCache MetadataCache = new(new MemoryCacheOptions
+    {
+        SizeLimit = 16,
+    });
+    private static readonly TimeSpan MetadataCacheSlidingExpiration = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan MetadataCacheAbsoluteExpiration = TimeSpan.FromMinutes(10);
 
     private static string GetBlobPath(Guid id)
     {
@@ -45,6 +53,7 @@ public class BlobStore
     public static async Task WriteBlob(Guid id, Stream stream)
     {
         await WriteBlobFile(GetBlobPath(id), stream);
+        InvalidateMetadataCache(id);
     }
 
     internal static async Task WriteBlobFile(string blobPath, Stream stream)
@@ -62,6 +71,7 @@ public class BlobStore
                 leaveOpen: true);
             await MemoryPackSerializer.SerializeAsync(compressionStream, blob);
         });
+        InvalidateMetadataCache(id);
     }
 
     /// <summary>
@@ -90,6 +100,7 @@ public class BlobStore
             {
                 if (!File.Exists(blobPath)) return false;
                 File.Move(temporaryPath, blobPath, overwrite: true);
+                MetadataCache.Remove(id);
                 return true;
             }
         }
@@ -135,11 +146,54 @@ public class BlobStore
 
     public static async Task<T?> ReadBlob<T>(Guid id)
     {
+        if (MetadataCache.TryGetValue(id, out var cached) && cached is T typedCached)
+            return typedCached;
+
         var stream = ReadBlob(id);
         if (stream == null) return default;
-        await using var fileStream = stream;
-        await using var decompressionStream = new DecompressionStream(fileStream);
-        return await MemoryPackSerializer.DeserializeAsync<T>(decompressionStream);
+        T? value;
+        await using (var fileStream = stream)
+        await using (var decompressionStream = new DecompressionStream(fileStream))
+        {
+            value = await MemoryPackSerializer.DeserializeAsync<T>(decompressionStream);
+        }
+
+        if (value is not null && IsCacheableMetadata(value))
+        {
+            lock (LockObj)
+            {
+                // Avoid caching an entry that was deleted while we were reading.
+                if (File.Exists(GetBlobPath(id)))
+                {
+                    MetadataCache.Set(id, value, new MemoryCacheEntryOptions
+                    {
+                        SlidingExpiration = MetadataCacheSlidingExpiration,
+                        AbsoluteExpirationRelativeToNow = MetadataCacheAbsoluteExpiration,
+                        Size = 1,
+                    });
+                }
+            }
+        }
+
+        return value;
+    }
+
+    private static bool IsCacheableMetadata<T>(T value) => value switch
+    {
+        DavNzbFile => true,
+        DavRarFile => true,
+        // Never cache unresolved lazy DavMultipartFile instances: LazyRarResolver
+        // mutates Metadata in-memory and compares against on-disk blobs when persisting.
+        DavMultipartFile mpf => !mpf.Metadata.IsLazy,
+        _ => false,
+    };
+
+    private static void InvalidateMetadataCache(Guid id)
+    {
+        lock (LockObj)
+        {
+            MetadataCache.Remove(id);
+        }
     }
 
     public static void Delete(Guid id)
@@ -148,6 +202,7 @@ public class BlobStore
 
         lock (LockObj)
         {
+            MetadataCache.Remove(id);
             // Delete the file under LockObj so WriteBlobIfExists cannot race
             // between its File.Exists check and File.Move to resurrect it.
             if (File.Exists(blobPath))

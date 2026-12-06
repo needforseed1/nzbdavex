@@ -10,6 +10,7 @@ using NzbWebDAV.Services.Metrics;
 using NzbWebDAV.Utils;
 using NzbWebDAV.Websocket;
 using Serilog;
+using UsenetSharp.Models;
 
 namespace NzbWebDAV.Clients.Usenet;
 
@@ -187,20 +188,33 @@ public class UsenetStreamingClient : WrappingNntpClient
             multiProviderClient,
             configManager,
             multiProviderClient.UpdateConnectionPriorityOdds);
-        if (!configManager.IsSegmentCacheEnabled()) return downloadingClient;
+        if (!configManager.IsSegmentCacheEnabled())
+        {
+            return new HotSegmentCacheNntpClient(
+                downloadingClient,
+                HotSegmentCacheNntpClient.DefaultMaxBytes,
+                reportCacheHits: false);
+        }
         try
         {
-            return new SegmentCacheNntpClient(
+            var diskCache = new SegmentCacheNntpClient(
                 downloadingClient,
                 configManager.GetSegmentCachePath(),
                 configManager.GetSegmentCacheMaxBytes()
             );
+            return new HotSegmentCacheNntpClient(
+                diskCache,
+                HotSegmentCacheNntpClient.DiskBackedMaxBytes,
+                reportCacheHits: true);
         }
         catch (Exception e)
         {
             Log.Warning(e, "Segment cache disabled: failed to initialise at {Path}.",
                 configManager.GetSegmentCachePath());
-            return downloadingClient;
+            return new HotSegmentCacheNntpClient(
+                downloadingClient,
+                HotSegmentCacheNntpClient.DefaultMaxBytes,
+                reportCacheHits: false);
         }
     }
 
@@ -659,14 +673,16 @@ public class UsenetStreamingClient : WrappingNntpClient
         }
     }
 
-    private static async ValueTask<bool> ValidateConnection(INntpClient connection, CancellationToken ct)
+    internal static async ValueTask<bool> ValidateConnection(INntpClient connection, CancellationToken ct)
     {
         using var validationCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         validationCts.CancelAfter(TimeSpan.FromSeconds(2));
         try
         {
-            await connection.DateAsync(validationCts.Token).ConfigureAwait(false);
-            return true;
+            var response = await connection.DateAsync(validationCts.Token).ConfigureAwait(false);
+            // Reject closing/error responses (e.g. 400, 480, 502, 503). Allow
+            // 500 for servers that remain connected but do not implement DATE.
+            return response.ResponseCode is (int)UsenetResponseType.DateAndTime or 500;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

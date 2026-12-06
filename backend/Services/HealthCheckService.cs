@@ -26,6 +26,11 @@ public class HealthCheckService(
     HealthCheckLinkFilter? linkFilter = null) : BackgroundService
 {
     private int? _scheduledIntervalDays;
+    private readonly object _configCacheLock = new();
+    private long _configVersion;
+    private long _cachedConfigVersion = -1;
+    private HealthCheckOptions? _cachedOptions;
+    private string? _cachedProviderFingerprint;
     internal static readonly TimeSpan IncompleteCheckRetryInterval = TimeSpan.FromHours(1);
     // Beyond this many confirmed missing articles the file is plainly damaged.
     // Confirming each further miss means asking every provider, so stop there.
@@ -33,30 +38,40 @@ public class HealthCheckService(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        while (!stoppingToken.IsCancellationRequested)
+        EventHandler<ConfigManager.ConfigEventArgs> onConfigChanged = (_, _) =>
+            Interlocked.Increment(ref _configVersion);
+        config.OnConfigChanged += onConfigChanged;
+        try
         {
-            try
+            while (!stoppingToken.IsCancellationRequested)
             {
-                var options = HealthCheckOptions.Read(config);
-                // Scanning the library can take seconds; do it outside the selection lock
-                // and only when scheduled automatic checks are actually eligible to run.
-                var skipped = options.Enabled && linkFilter is not null
-                    && coordinator.PauseReason(false, false, options) is null
-                    ? await linkFilter.GetSkippedAsync(stoppingToken).ConfigureAwait(false)
-                    : null;
-                var jobId = await SelectJob(options, skipped, stoppingToken).ConfigureAwait(false);
-                if (jobId is { } id)
-                    await Check(id, options, stoppingToken).ConfigureAwait(false);
-                else
-                    await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken).ConfigureAwait(false);
+                try
+                {
+                    var options = ReadCachedOptions();
+                    // Scanning the library can take seconds; do it outside the selection lock
+                    // and only when scheduled automatic checks are actually eligible to run.
+                    var skipped = options.Enabled && linkFilter is not null
+                        && coordinator.PauseReason(false, false, options) is null
+                        ? await linkFilter.GetSkippedAsync(stoppingToken).ConfigureAwait(false)
+                        : null;
+                    var jobId = await SelectJob(options, skipped, stoppingToken).ConfigureAwait(false);
+                    if (jobId is { } id)
+                        await Check(id, options, stoppingToken).ConfigureAwait(false);
+                    else
+                        await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+                catch (DbUpdateConcurrencyException) { /* A cancelled or replaced job wins. */ }
+                catch (Exception e)
+                {
+                    Log.Warning(e, "Background health check could not proceed");
+                    await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken).ConfigureAwait(false);
+                }
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-            catch (DbUpdateConcurrencyException) { /* A cancelled or replaced job wins. */ }
-            catch (Exception e)
-            {
-                Log.Warning(e, "Background health check could not proceed");
-                await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken).ConfigureAwait(false);
-            }
+        }
+        finally
+        {
+            config.OnConfigChanged -= onConfigChanged;
         }
     }
 
@@ -128,8 +143,26 @@ public class HealthCheckService(
         job.Message = null;
     }
 
-    private string ProviderFingerprint() => Convert.ToHexString(SHA256.HashData(
-        JsonSerializer.SerializeToUtf8Bytes(config.GetUsenetProviderConfig())));
+    private (HealthCheckOptions Options, string Providers) ReadCachedConfigSnapshot()
+    {
+        var version = Volatile.Read(ref _configVersion);
+        lock (_configCacheLock)
+        {
+            if (_cachedConfigVersion == version && _cachedOptions is not null && _cachedProviderFingerprint is not null)
+                return (_cachedOptions, _cachedProviderFingerprint);
+            var options = HealthCheckOptions.Read(config);
+            var providers = Convert.ToHexString(SHA256.HashData(
+                JsonSerializer.SerializeToUtf8Bytes(config.GetUsenetProviderConfig())));
+            _cachedOptions = options;
+            _cachedProviderFingerprint = providers;
+            _cachedConfigVersion = version;
+            return (options, providers);
+        }
+    }
+
+    private HealthCheckOptions ReadCachedOptions() => ReadCachedConfigSnapshot().Options;
+
+    private string ProviderFingerprint() => ReadCachedConfigSnapshot().Providers;
 
     private async Task Check(Guid id, HealthCheckOptions options, CancellationToken stoppingToken)
     {
@@ -172,6 +205,7 @@ public class HealthCheckService(
         };
         var monitor = Monitor(job, options, providers, work);
         using var budget = coordinator.ConnectionBudget.Enter();
+        using var backupScope = MultiProviderNntpClient.BeginHealthCheckBackupScope();
         try
         {
             var item = await GetHealthCheckQueueItemsQuery(client).SingleOrDefaultAsync(x => x.Id == id, work.Token).ConfigureAwait(false);
@@ -201,40 +235,59 @@ public class HealthCheckService(
                 coordinator.ReportProgress(job.RunId, resumedFrom, job.TotalSegments);
                 metadataReady = true;
                 await Save(db, job, work.Token).ConfigureAwait(false);
-                var depth = Math.Min(32, config.GetHealthPipeliningDepth());
+                var depth = config.GetHealthPipeliningDepth();
                 var pipelined = config.IsHealthPipeliningEnabled();
-                stoppedAtThreshold = await damage.ScanAsync(
-                    segments, job.CheckedSegments, options.Connections, pipelined ? depth : 8, DamageThreshold,
-                    async (remaining, token) =>
-                    {
-                        EnsureAllowed(job, options, providers, work);
-                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-                        timeout.CancelAfter(TimeSpan.FromMinutes(2));
-                        try
+                Func<int, CancellationToken, Task> checkpoint = async (checkedThrough, ct) =>
+                {
+                    EnsureAllowed(job, options, providers, work);
+                    job.CheckedSegments = checkedThrough;
+                    job.MissingArticleIdsJson = JsonSerializer.Serialize(damage.MissingArticles);
+                    await Save(db, job, ct).ConfigureAwait(false);
+                    await Notify(WebsocketTopic.HealthItemProgress,
+                        $"{id}|{job.CheckedSegments * 100L / job.TotalSegments}").ConfigureAwait(false);
+                };
+                if (pipelined)
+                {
+                    stoppedAtThreshold = await damage.ScanMissingAsync(
+                        segments, job.CheckedSegments, options.Connections, depth, DamageThreshold,
+                        async (remaining, token) =>
                         {
-                            // Each continuously replenished lane owns one pipeline.
-                            // Single-lane calls bypass large-job prewarming; the shared
-                            // pool budget still governs every fallback and retry.
-                            if (pipelined)
-                                await usenetClient.CheckAllSegmentsPipelinedAsync(remaining, depth, 1,
-                                    null, timeout.Token, qualifyProviders: false).ConfigureAwait(false);
-                            else
+                            EnsureAllowed(job, options, providers, work);
+                            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                            timeout.CancelAfter(TimeSpan.FromMinutes(2));
+                            try
+                            {
+                                // Resolve all missing verdicts in the batch in a single pass
+                                // instead of throwing on the first miss and binary-splitting.
+                                return await usenetClient.CheckSegmentsCollectMissingPipelinedAsync(
+                                    remaining, depth, timeout.Token).ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                            { throw new TimeoutException("Article availability check timed out."); }
+                        },
+                        checkpoint, work.Token,
+                        deferrable: e => e is UsenetArticleUnverifiableException or TimeoutException).ConfigureAwait(false);
+                }
+                else
+                {
+                    stoppedAtThreshold = await damage.ScanAsync(
+                        segments, job.CheckedSegments, options.Connections, 8, DamageThreshold,
+                        async (remaining, token) =>
+                        {
+                            EnsureAllowed(job, options, providers, work);
+                            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                            timeout.CancelAfter(TimeSpan.FromMinutes(2));
+                            try
+                            {
                                 await usenetClient.CheckAllSegmentsAsync(remaining, 1,
                                     null, timeout.Token).ConfigureAwait(false);
-                        }
-                        catch (OperationCanceledException) when (!token.IsCancellationRequested)
-                        { throw new TimeoutException("Article availability check timed out."); }
-                    },
-                    async (checkedThrough, ct) =>
-                    {
-                        EnsureAllowed(job, options, providers, work);
-                        job.CheckedSegments = checkedThrough;
-                        job.MissingArticleIdsJson = JsonSerializer.Serialize(damage.MissingArticles);
-                        await Save(db, job, ct).ConfigureAwait(false);
-                        await Notify(WebsocketTopic.HealthItemProgress,
-                            $"{id}|{job.CheckedSegments * 100L / job.TotalSegments}").ConfigureAwait(false);
-                    }, work.Token,
-                    deferrable: e => e is UsenetArticleUnverifiableException or TimeoutException).ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                            { throw new TimeoutException("Article availability check timed out."); }
+                        },
+                        checkpoint, work.Token,
+                        deferrable: e => e is UsenetArticleUnverifiableException or TimeoutException).ConfigureAwait(false);
+                }
                 EnsureAllowed(job, options, providers, work);
                 // A file may have been replaced or its lazy metadata resolved
                 // while this attempt was running. Never publish the old verdict
@@ -272,8 +325,11 @@ public class HealthCheckService(
             {
                 EnsureAllowed(job, options, providers, work);
                 Log.Warning(e, "Health check was incomplete for {Path}", item.Path);
-                var (result, message) = IncompleteVerdict(damage.MissingArticles.Length, e);
-                await Complete(db, job, item, result, message, Details(e), work.Token).ConfigureAwait(false);
+                var unverifiedRetry = damage.MissingArticles.Length == 0
+                    ? await HealthCheckSchedule.UnverifiedRetryDelayAsync(db, item.Id, e, work.Token).ConfigureAwait(false)
+                    : (TimeSpan?)null;
+                var (result, message) = IncompleteVerdict(damage.MissingArticles.Length, e, unverifiedRetry);
+                await Complete(db, job, item, result, message, Details(e), work.Token, unverifiedRetry).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -289,8 +345,9 @@ public class HealthCheckService(
     private void EnsureAllowed(HealthCheckJob job, HealthCheckOptions options, string providers,
         CancellationTokenSource work)
     {
-        if (HealthCheckOptions.Read(config) != options || ProviderFingerprint() != providers
-            || coordinator.PauseReason(job.Manual, job.OverrideWindow) is not null)
+        var (currentOptions, currentProviders) = ReadCachedConfigSnapshot();
+        if (currentOptions != options || currentProviders != providers
+            || coordinator.PauseReason(job.Manual, job.OverrideWindow, currentOptions) is not null)
             work.Cancel();
         work.Token.ThrowIfCancellationRequested();
     }
@@ -303,8 +360,9 @@ public class HealthCheckService(
             while (!work.IsCancellationRequested)
             {
                 await Task.Delay(500, work.Token).ConfigureAwait(false);
-                if (HealthCheckOptions.Read(config) != options || ProviderFingerprint() != providers
-                    || coordinator.PauseReason(job.Manual, job.OverrideWindow) is not null)
+                var (currentOptions, currentProviders) = ReadCachedConfigSnapshot();
+                if (currentOptions != options || currentProviders != providers
+                    || coordinator.PauseReason(job.Manual, job.OverrideWindow, currentOptions) is not null)
                 { await work.CancelAsync().ConfigureAwait(false); return; }
             }
         }
@@ -331,7 +389,8 @@ public class HealthCheckService(
     }
 
     private async Task Complete(DavDatabaseContext db, HealthCheckJob job, DavItem item,
-        HealthCheckResult.HealthResult result, string message, HealthCheckDetails details, CancellationToken ct)
+        HealthCheckResult.HealthResult result, string message, HealthCheckDetails details, CancellationToken ct,
+        TimeSpan? unverifiedRetry = null)
     {
         ct.ThrowIfCancellationRequested();
         var intervalDays = HealthCheckOptions.Read(config).RecheckIntervalDays;
@@ -342,8 +401,9 @@ public class HealthCheckService(
         item.LastHealthCheck = now;
         item.NextHealthCheck = result switch
         {
-            HealthCheckResult.HealthResult.Healthy => now.AddDays(intervalDays),
-            HealthCheckResult.HealthResult.Unverified => now + IncompleteCheckRetryInterval,
+            HealthCheckResult.HealthResult.Healthy =>
+                HealthCheckSchedule.NextHealthyCheck(item.Id, item.ReleaseDate, now, intervalDays),
+            HealthCheckResult.HealthResult.Unverified => now + (unverifiedRetry ?? IncompleteCheckRetryInterval),
             _ => now + unhealthyRetry,
         };
         job.State = "Completed";
@@ -382,23 +442,9 @@ public class HealthCheckService(
         }
     }
 
-    // Missing articles rarely come back, so a file that keeps failing is
-    // rechecked after one day, then three, then at the normal interval.
-    internal static async Task<TimeSpan> UnhealthyRetryDelayAsync(DavDatabaseContext db, Guid itemId,
-        int intervalDays, CancellationToken ct)
-    {
-        var recent = await db.HealthCheckResults.AsNoTracking()
-            .Where(x => x.DavItemId == itemId && x.Result != HealthCheckResult.HealthResult.Unverified)
-            .OrderByDescending(x => x.CreatedAt).Take(2).Select(x => x.Result)
-            .ToListAsync(ct).ConfigureAwait(false);
-        var days = recent.TakeWhile(x => x == HealthCheckResult.HealthResult.Unhealthy).Count() switch
-        {
-            0 => 1,
-            1 => 3,
-            _ => intervalDays,
-        };
-        return TimeSpan.FromDays(Math.Min(days, intervalDays));
-    }
+    internal static Task<TimeSpan> UnhealthyRetryDelayAsync(DavDatabaseContext db, Guid itemId,
+        int intervalDays, CancellationToken ct) =>
+        HealthCheckSchedule.UnhealthyRetryDelayAsync(db, itemId, intervalDays, ct);
 
     private async Task Notify(WebsocketTopic topic, string message)
     {
@@ -409,12 +455,13 @@ public class HealthCheckService(
     // Misses are only recorded after every provider said no, so a later
     // provider error cannot make the file healthy again.
     internal static (HealthCheckResult.HealthResult Result, string Message) IncompleteVerdict(
-        int confirmedMissing, Exception error) => confirmedMissing > 0
+        int confirmedMissing, Exception error, TimeSpan? retryDelay = null) => confirmedMissing > 0
         ? (HealthCheckResult.HealthResult.Unhealthy,
             $"Check stopped early after confirming {confirmedMissing} missing articles: {error.Message} " +
             "File retained; replacement needs attention.")
         : (HealthCheckResult.HealthResult.Unverified,
-            $"Availability could not be verified: {error.Message} File retained. Retry due in one hour.");
+            $"Availability could not be verified: {error.Message} File retained. " +
+            $"Retry due in {HealthCheckSchedule.FormatRetryDelay(retryDelay ?? IncompleteCheckRetryInterval)}.");
 
     internal static void ValidateSegments(IReadOnlyList<string> segments)
     {

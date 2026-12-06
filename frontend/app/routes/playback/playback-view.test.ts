@@ -3,6 +3,7 @@ import test from "node:test";
 import type { PlaybackCounters, PlaybackPlay, PlaybackProvider } from "~/clients/backend-client.server";
 import {
     computeStats,
+    countPlaybackChip,
     describeClient,
     describeIssues,
     formatMs,
@@ -12,6 +13,7 @@ import {
     matchesFilter,
     mountPurposeLabel,
     mountPurposeTitle,
+    playbackPageEqual,
     playVerdict,
     playVerdictLabel,
     playVerdictTitle,
@@ -511,6 +513,42 @@ test("polling skips re-render when nothing changed", () => {
     assert.equal(playsEqual(a, [play({ mountRelatedFileCount: 22 })]), false);
     assert.equal(playsEqual(a, [play({ submissionSource: "sonarr" })]), false);
     assert.equal(playsEqual(a, [play({ isPlexPlayback: true })]), false);
+    assert.equal(playsEqual(a, [play({ plexPlaybackImpact: "buffering-observed" })]), false);
+    assert.equal(playsEqual(a, [play({ title: "Other.mkv" })]), false);
     assert.equal(playsEqual(a, [play({ issues: ["stalled"] })]), false);
     assert.equal(playsEqual(a, []), false);
+
+    const page = {
+        plays: a,
+        plexStatus: { enabled: true, connected: true },
+        sampledSessions: 2000,
+        truncated: true,
+        limit: 2000,
+        nextCursor: "100:abc",
+    };
+    assert.equal(playbackPageEqual(page, { ...page, plays: b }), true);
+    assert.equal(playbackPageEqual(page, { ...page, nextCursor: "90:def" }), false);
+    assert.equal(playbackPageEqual(page, { ...page, plays: [play({ bytesServed: 10 })] }), false);
+});
+
+test("playback chip count stays current across mount and retained playback pages", () => {
+    const older = play({ key: "older" });
+    const shared = play({ key: "shared" });
+    const brandNew = play({ key: "brand-new" });
+    const mountOnly = play({ key: "mount-only", isRcloneActivity: true, isReliablePlayback: false });
+    const retained = {
+        plays: [shared, older],
+        plexStatus: { enabled: false, connected: false },
+        sampledSessions: 2000,
+        truncated: false,
+        limit: 2000,
+        nextCursor: null,
+    };
+
+    // On Playback tab, shows the visible retained page count.
+    assert.equal(countPlaybackChip([brandNew, shared, mountOnly], retained, "playback", false), 2);
+    // On another tab from page 1, keeps deep retained count and folds in newly finished plays.
+    assert.equal(countPlaybackChip([brandNew, shared, mountOnly], retained, "mount", false), 3);
+    // When retained state belongs to an older cursor page, do not leak that page's count onto other tabs.
+    assert.equal(countPlaybackChip([brandNew, mountOnly], retained, "mount", true), 1);
 });

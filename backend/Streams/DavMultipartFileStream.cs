@@ -8,7 +8,7 @@ using Serilog;
 
 namespace NzbWebDAV.Streams;
 
-public class DavMultipartFileStream : Stream
+public class DavMultipartFileStream : Stream, IPlaybackRangeHintStream
 {
     private readonly DavMultipartFile _mpf;
     private readonly INntpClient _usenetClient;
@@ -17,6 +17,7 @@ public class DavMultipartFileStream : Stream
     private readonly long _length;
 
     private long _position;
+    private long? _readBudgetBytes;
     private int _currentPartIndex = -1;
     private Stream? _currentPartStream;
     private long _currentPartRemaining;
@@ -111,6 +112,8 @@ public class DavMultipartFileStream : Stream
             {
                 _position += read;
                 _currentPartRemaining -= read;
+                if (_readBudgetBytes.HasValue)
+                    _readBudgetBytes = Math.Max(0L, _readBudgetBytes.Value - read);
                 if (_currentPartRemaining == 0)
                     await CloseCurrentPartAsync(advancePart: true).ConfigureAwait(false);
                 return read;
@@ -136,6 +139,11 @@ public class DavMultipartFileStream : Stream
 
             await CloseCurrentPartAsync(advancePart: true).ConfigureAwait(false);
         }
+    }
+
+    public void SetReadBudget(long? maxBytes)
+    {
+        _readBudgetBytes = maxBytes is >= 0 ? maxBytes : null;
     }
 
     public override long Seek(long offset, SeekOrigin origin)
@@ -278,8 +286,13 @@ public class DavMultipartFileStream : Stream
             part.SegmentIds, part.SegmentIdByteRange.Count, part.FilePartByteRange.EndExclusive,
             _usenetClient, ct).ConfigureAwait(false);
         var stream = _usenetClient.GetFileStream(part.SegmentIds, volumeSize, _readAheadBytes);
+        var partRemaining = Math.Max(0L, part.FilePartByteRange.Count - extraOffset);
+        var partBudget = _readBudgetBytes is { } budget
+            ? Math.Min(partRemaining, budget)
+            : partRemaining;
+        stream.SetReadBudget(partBudget);
         stream.Seek(part.FilePartByteRange.StartInclusive + extraOffset, SeekOrigin.Begin);
-        return stream.LimitLength(part.FilePartByteRange.Count - extraOffset);
+        return stream.LimitLength(partRemaining);
     }
 
     protected override void Dispose(bool disposing)

@@ -12,6 +12,11 @@ public class ActiveReadRegistry
 {
     private static readonly TimeSpan ActivityWindow = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan RecentReadRetention = TimeSpan.FromMinutes(30);
+    // Completed 0-1 byte availability probes (e.g. range=bytes=0-0) finish in
+    // milliseconds and do not need the 15 s seeking-grace window in the live
+    // "Right now" panel. Exclude them from active counts/snapshots and prune
+    // them on the next tick once their request closes.
+    private const long TinyProbeMaxBytes = 1;
     private readonly Func<DateTimeOffset> _utcNow;
 
     // Two indexes. _keyToId dedupes successive range requests from the same
@@ -174,6 +179,7 @@ public class ActiveReadRegistry
             entry.LastActivityAt = now;
             RecordRecentRead(entry.DavItemId, entry.HistoryItemId, now);
             entry.EndReason = endReason;
+            entry.HasEndedRequest = true;
             DecrementNonNegative(ref entry.OpenRequests);
         }
     }
@@ -211,6 +217,7 @@ public class ActiveReadRegistry
             lock (entry.LifetimeLock)
             {
                 if (!entry.Removed &&
+                    !IsCompletedTinyProbe(entry) &&
                     (entry.LastActivityAt >= cutoff || entry.IsRequestOpen))
                     active.Add(CreateSnapshot(entry));
             }
@@ -235,7 +242,8 @@ public class ActiveReadRegistry
                 // Re-check under the same lock used by Touch and request start.
                 // A range that resumes while pruning is being decided therefore
                 // wins cleanly instead of having its refreshed session removed.
-                if (entry.Removed || entry.IsRequestOpen || entry.LastActivityAt >= cutoff)
+                if (entry.Removed || entry.IsRequestOpen ||
+                    (entry.LastActivityAt >= cutoff && !IsCompletedTinyProbe(entry)))
                     continue;
                 entry.Removed = true;
                 var key = BuildKey(entry.Path, entry.ClientKey);
@@ -290,7 +298,28 @@ public class ActiveReadRegistry
         return drained;
     }
 
-    public int Count => _entries.Count;
+    public int Count
+    {
+        get
+        {
+            var count = 0;
+            foreach (var entry in _entries.Values)
+            {
+                lock (entry.LifetimeLock)
+                {
+                    if (!entry.Removed && !IsCompletedTinyProbe(entry))
+                        count++;
+                }
+            }
+            return count;
+        }
+    }
+
+    private static bool IsCompletedTinyProbe(Entry entry) =>
+        entry.HasEndedRequest &&
+        !entry.IsRequestOpen &&
+        entry.EndReason == ReadSession.EndReasonCode.Completed &&
+        Interlocked.Read(ref entry.BytesRead) <= TinyProbeMaxBytes;
 
     private static string BuildKey(string path, string clientKey) => path + "\n" + clientKey;
 
@@ -352,6 +381,7 @@ public class ActiveReadRegistry
         /// since it last moved a byte.
         /// </summary>
         public int OpenRequests;
+        public bool HasEndedRequest;
         public bool IsRequestOpen => Volatile.Read(ref OpenRequests) > 0;
         internal object LifetimeLock { get; } = new();
         internal bool Removed;

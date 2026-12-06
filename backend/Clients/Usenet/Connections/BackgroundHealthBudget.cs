@@ -4,6 +4,7 @@ namespace NzbWebDAV.Clients.Usenet.Connections;
 internal sealed class BackgroundHealthBudget(Func<int> connections)
 {
     private static readonly AsyncLocal<BackgroundHealthBudget?> Context = new();
+    private static readonly AsyncLocal<bool> PermitAlreadyHeld = new();
     private readonly object _sync = new();
     private int _active;
     private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -11,6 +12,17 @@ internal sealed class BackgroundHealthBudget(Func<int> connections)
     public BackgroundHealthBudget(int connections) : this(() => connections) { }
 
     public static BackgroundHealthBudget? Current => Context.Value;
+
+    internal static bool IsPermitHeldByCaller => PermitAlreadyHeld.Value;
+
+    internal int Limit => Math.Clamp(connections(), 1, 64);
+
+    internal static IDisposable SuppressNestedAcquisition()
+    {
+        var previous = PermitAlreadyHeld.Value;
+        PermitAlreadyHeld.Value = true;
+        return new Release(() => PermitAlreadyHeld.Value = previous);
+    }
 
     public IDisposable Enter()
     {

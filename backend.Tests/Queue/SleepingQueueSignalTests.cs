@@ -67,4 +67,19 @@ public class SleepingQueueSignalTests
         await signal.WaitAsync(TimeSpan.FromMinutes(1), cancellation.Token)
             .WaitAsync(TimeSpan.FromSeconds(5));
     }
+
+    [Fact]
+    public async Task ScheduledAwakenDoesNotWakeBeforeTargetTimestamp()
+    {
+        using var signal = new SleepingQueueSignal();
+        var target = DateTime.Now.AddMilliseconds(80);
+        signal.Awaken(target);
+
+        await signal.WaitAsync(TimeSpan.FromMinutes(1), CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(
+            DateTime.Now >= target,
+            $"Woke early at {DateTime.Now:HH:mm:ss.fff} before scheduled target {target:HH:mm:ss.fff}.");
+    }
 }

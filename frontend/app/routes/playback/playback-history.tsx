@@ -9,6 +9,7 @@ import styles from "./playback-layout.module.css";
 import { PlaybackCard } from "./playback-card";
 import {
     computeStats,
+    countPlaybackChip,
     formatBytes,
     formatCount,
     playsForFilter,
@@ -60,7 +61,9 @@ export function PlaybackHistory({
         () => filter === "playback" && !retainedPlaybackPlays && retainedPlaybackLoading
             ? [] : playsForFilter(plays, retainedPlaybackPlays, filter),
         [plays, retainedPlaybackPlays, filter, retainedPlaybackLoading]);
-    const playbackCount = retainedPlayback?.plays.length ?? stats.playback;
+    const playbackCount = useMemo(
+        () => countPlaybackChip(plays, retainedPlayback, filter, hasNewerPlayback),
+        [plays, retainedPlayback, filter, hasNewerPlayback]);
     const nothingVisible = visiblePlays.length === 0;
     const noActivity = plays.length === 0
         && (retainedPlayback?.plays.length ?? 0) === 0;
@@ -117,18 +120,18 @@ export function PlaybackHistory({
 
             <div className={styles.filterBar}>
                 <FilterChip
-                    active={filter === "mount"}
-                    onClick={() => onFilterChange("mount")}
-                    count={stats.mount}
-                    title="Every request made through rclone, including symlink resolution, import inspection, Plex activity, probes, scans, and unattributed mount reads.">
-                    All mount activity
-                </FilterChip>
-                <FilterChip
                     active={filter === "playback"}
                     onClick={() => onFilterChange("playback")}
                     count={playbackCount}
                     title="Playback identified within the current page of reads. Browse older activity for earlier playback. Probable time-only Plex matches retain an uncertainty badge.">
                     Playback
+                </FilterChip>
+                <FilterChip
+                    active={filter === "mount"}
+                    onClick={() => onFilterChange("mount")}
+                    count={stats.mount}
+                    title="Every request made through rclone, including symlink resolution, import inspection, Plex activity, probes, scans, and unattributed mount reads.">
+                    All mount activity
                 </FilterChip>
                 <FilterChip
                     active={filter === "probes"}

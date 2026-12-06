@@ -1,5 +1,6 @@
 ﻿using System.Text.Json.Serialization;
 using NzbWebDAV.Extensions;
+using NzbWebDAV.Services;
 
 namespace NzbWebDAV.Database.Models;
 
@@ -52,7 +53,9 @@ public class DavItem
             Path = System.IO.Path.Join(parent.Path, name),
             ReleaseDate = releaseDate,
             LastHealthCheck = lastHealthCheck,
-            NextHealthCheck = lastHealthCheck?.AddDays(healthRecheckIntervalDays),
+            NextHealthCheck = lastHealthCheck is { } checkedAt
+                ? HealthCheckSchedule.NextHealthyCheck(id, releaseDate, checkedAt, healthRecheckIntervalDays)
+                : null,
             HistoryItemId = historyItemId,
             FileBlobId = fileBlobId,
             NzbBlobId = nzbBlobId

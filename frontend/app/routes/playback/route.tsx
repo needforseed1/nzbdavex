@@ -14,27 +14,36 @@ import {
     PLAYBACK_HISTORY_LIMIT,
 } from "./playback-api";
 import { PlaybackHistory } from "./playback-history";
-import { playsEqual, type FilterKey } from "./playback-view";
+import { playbackPageEqual, playsEqual, type FilterKey } from "./playback-view";
 
 import { PlaybackRequest, refreshPlaybackData } from "./playback-refresh";
 
 const POLL_INTERVAL_MS = 5000;
 
 export async function loader() {
+    const [page, retainedPlayback] = await Promise.all([
+        backendClient.getPlaybackSessions(PLAYBACK_HISTORY_LIMIT),
+        backendClient.getPlaybackSessions(DEEP_PLAYBACK_HISTORY_LIMIT, {
+            filter: "playback",
+            deep: true,
+        }),
+    ]);
     return {
-        page: await backendClient.getPlaybackSessions(PLAYBACK_HISTORY_LIMIT),
+        page,
+        retainedPlayback,
     };
 }
 
 export default function Playback({ loaderData }: Route.ComponentProps) {
     const recentRequest = useRef(new PlaybackRequest());
     const retainedRequest = useRef(new PlaybackRequest());
+    const skipInitialRetainedFetch = useRef(true);
     const [cursors, setCursors] = useState<string[]>([""]);
     const cursor = cursors[cursors.length - 1];
     const [plays, setPlays] = useState<PlaybackPlay[]>(loaderData.page.plays);
-    const [filter, setFilter] = useState<FilterKey>("mount");
+    const [filter, setFilter] = useState<FilterKey>("playback");
     const [retainedPlayback, setRetainedPlayback] =
-        useState<PlaybackHistoryPage | null>(null);
+        useState<PlaybackHistoryPage | null>(loaderData.retainedPlayback);
     const [retainedPlaybackRefreshing, setRetainedPlaybackRefreshing] = useState(false);
     const [retainedPlaybackError, setRetainedPlaybackError] = useState<string | null>(null);
     const [plexStatus, setPlexStatus] = useState<PlexStatus>(loaderData.page.plexStatus);
@@ -88,14 +97,16 @@ export default function Playback({ loaderData }: Route.ComponentProps) {
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const data = await response.json();
             if (!request.isCurrent()) return;
-            setRetainedPlayback({
+            const nextPage: PlaybackHistoryPage = {
                 plays: Array.isArray(data?.plays) ? data.plays : [],
                 plexStatus: data?.plexStatus ?? { enabled: false, connected: false },
                 sampledSessions: data?.sampledSessions ?? 0,
                 truncated: data?.truncated ?? false,
                 limit: data?.limit ?? DEEP_PLAYBACK_HISTORY_LIMIT,
                 nextCursor: data?.nextCursor ?? null,
-            });
+            };
+            setRetainedPlayback(previous =>
+                playbackPageEqual(previous, nextPage) ? previous : nextPage);
             setRetainedPlaybackError(null);
         } catch (e: any) {
             if (request.isCurrent()) setRetainedPlaybackError(e?.message ?? String(e));
@@ -133,9 +144,14 @@ export default function Playback({ loaderData }: Route.ComponentProps) {
 
     useEffect(() => {
         if (filter !== "playback" || clearing) return;
+        if (skipInitialRetainedFetch.current && cursor === "") {
+            skipInitialRetainedFetch.current = false;
+            return;
+        }
+        skipInitialRetainedFetch.current = false;
         void refreshRetainedPlayback();
         return () => retainedRequest.current.cancel();
-    }, [filter, clearing, refreshRetainedPlayback]);
+    }, [filter, clearing, cursor, refreshRetainedPlayback]);
 
     useEffect(() => {
         if (!autoRefresh || clearing) return;
@@ -163,6 +179,14 @@ export default function Playback({ loaderData }: Route.ComponentProps) {
     const refreshVisible = useCallback(() => {
         void refreshPlaybackData(filter === "playback", () => refresh(), refreshRetainedPlayback);
     }, [filter, refresh, refreshRetainedPlayback]);
+    const handleFilterChange = useCallback((nextFilter: FilterKey) => {
+        if (nextFilter !== "playback" && cursors.length > 1) {
+            retainedRequest.current.cancel();
+            setCursors([""]);
+            setRetainedPlayback(null);
+        }
+        setFilter(nextFilter);
+    }, [cursors.length]);
     const visibleError = filter === "playback" && retainedPlaybackError
         ? retainedPlaybackError
         : error;
@@ -199,7 +223,7 @@ export default function Playback({ loaderData }: Route.ComponentProps) {
                     setCursors(previous => [...previous, retainedPlayback.nextCursor!]);
                     setRetainedPlayback(null);
                 }}
-                onFilterChange={setFilter}
+                onFilterChange={handleFilterChange}
                 onToggleAutoRefresh={() => setAutoRefresh(value => !value)}
                 onRefresh={refreshVisible}
                 onClear={() => { void clearAll(); }}

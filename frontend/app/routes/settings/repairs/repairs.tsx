@@ -28,7 +28,11 @@ export function RepairsSettings({ config, setNewConfig }: RepairsSettingsProps) 
             <Form.Control className={styles.input} type="number" min={1} max={365}
                 value={config["repair.interval-days"] ?? "7"}
                 onChange={e => set("repair.interval-days", e.target.value)} />
-            <Form.Text>Unverified files retry after 1 hour. Files with missing articles retry after 1 day, then 3, then this interval.</Form.Text>
+            <Form.Text>
+                Releases under 7 days old check every 2 days (or this interval if shorter), with up to 20% spread to smooth out large imports.
+                Missing-article files retry after 1 day, 3 days, then 30 days (or this interval if longer).
+                Incomplete checks retry after 1 hour, 6 hours, then 24 hours.
+            </Form.Text>
         </Form.Group>
         <Form.Check className="mt-3" type="switch" id="health-window" label="Only check during specified hours"
             checked={windowEnabled} onChange={e => set("repair.window.enabled", String(e.target.checked))} />

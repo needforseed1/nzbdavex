@@ -3,9 +3,14 @@
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-lg);
     padding: 18px 20px;
+    min-width: 0;
 }
 
 .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
     margin-bottom: 14px;
 }
 
@@ -23,22 +28,32 @@
     margin-top: 2px;
 }
 
-.empty {
-    text-align: center;
+.link {
+    font-size: 11px;
     color: var(--text-muted);
-    font-size: 12px;
-    padding: 30px 0;
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+.link:hover {
+    color: var(--text-primary);
 }
 
 .grid {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(2, 1fr);
     gap: 10px;
 }
 
-@media (max-width: 800px) {
-    .grid {
-        grid-template-columns: repeat(2, 1fr);
+.gridThree {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+}
+
+@media (max-width: 560px) {
+    .gridThree {
+        grid-template-columns: 1fr;
     }
 }
 
@@ -47,6 +62,19 @@
     padding: 12px 14px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border-subtle);
+    min-width: 0;
+}
+
+.good .value {
+    color: var(--success);
+}
+
+.warn .value {
+    color: #eab308;
+}
+
+.danger .value {
+    color: var(--danger-muted);
 }
 
 .label {
@@ -59,10 +87,20 @@
 }
 
 .value {
-    font-size: 22px;
-    font-weight: 700;
+    font-size: 20px;
+    font-weight: 600;
     color: var(--text-primary);
-    letter-spacing: -0.025em;
+    letter-spacing: -0.02em;
     line-height: 1.1;
+    font-variant-numeric: tabular-nums;
+}
+
+.cellSub {
+    margin-top: 4px;
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-variant-numeric: tabular-nums;
 }

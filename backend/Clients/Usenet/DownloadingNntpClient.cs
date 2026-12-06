@@ -32,7 +32,10 @@ public class DownloadingNntpClient : WrappingNntpClient
         var streamingPriority = configManager.GetStreamingPriority();
         _configManager = configManager;
         _connectionPriorityUpdater = connectionPriorityUpdater;
-        _streamingSemaphore = new PrioritizedSemaphore(maxDownloadConnections, maxDownloadConnections);
+        _streamingSemaphore = new PrioritizedSemaphore(
+            maxDownloadConnections,
+            maxDownloadConnections,
+            urgentReserve: ComputeUrgentPermitReserve(maxDownloadConnections));
         _queueSemaphore = new PrioritizedSemaphore(maxQueueConnections, maxQueueConnections);
         _limitQueueDownloads = maxQueueConnections < configManager.GetUsenetProviderConfig().TotalPooledConnections;
         _connectionPriorityUpdater?.Invoke(streamingPriority);
@@ -45,7 +48,12 @@ public class DownloadingNntpClient : WrappingNntpClient
     private void OnConfigChanged(object? sender, ConfigManager.ConfigEventArgs e)
     {
         if (e.ChangedConfig.ContainsKey("usenet.max-download-connections"))
-            _streamingSemaphore.UpdateMaxAllowed(_configManager.GetMaxDownloadConnections());
+        {
+            var maxDownloadConnections = _configManager.GetMaxDownloadConnections();
+            _streamingSemaphore.UpdateMaxAllowed(
+                maxDownloadConnections,
+                ComputeUrgentPermitReserve(maxDownloadConnections));
+        }
 
         if (e.ChangedConfig.ContainsKey("usenet.max-queue-connections")
             || e.ChangedConfig.ContainsKey("usenet.max-download-connections")
@@ -122,9 +130,13 @@ public class DownloadingNntpClient : WrappingNntpClient
             return default;
 
         var semaphore = semaphorePriority == SemaphorePriority.High ? _streamingSemaphore : _queueSemaphore;
-        await WaitForPermitAsync(semaphore, semaphorePriority, cancellationToken).ConfigureAwait(false);
-        return new DownloadPermit(semaphore, semaphorePriority);
+        var urgent = semaphorePriority == SemaphorePriority.High && UrgentRead.IsActive;
+        await WaitForPermitAsync(semaphore, semaphorePriority, urgent, cancellationToken).ConfigureAwait(false);
+        return new DownloadPermit(semaphore, semaphorePriority, urgent);
     }
+
+    internal static int ComputeUrgentPermitReserve(int maxDownloadConnections) =>
+        maxDownloadConnections >= 6 ? 2 : maxDownloadConnections >= 3 ? 1 : 0;
 
     public override async Task<UsenetExclusiveConnection> AcquireExclusiveConnectionAsync
     (
@@ -187,7 +199,8 @@ public class DownloadingNntpClient : WrappingNntpClient
     {
         var priority = cancellationToken.GetContext<DownloadPriorityContext>()?.Priority ?? SemaphorePriority.Low;
         var semaphore = priority == SemaphorePriority.High ? _streamingSemaphore : _queueSemaphore;
-        await WaitForPermitAsync(semaphore, priority, cancellationToken).ConfigureAwait(false);
+        var urgent = priority == SemaphorePriority.High && UrgentRead.IsActive;
+        await WaitForPermitAsync(semaphore, priority, urgent, cancellationToken).ConfigureAwait(false);
         try
         {
             await foreach (var result in base.DecodedBodiesPipelinedAsync(segmentIds, depth, cancellationToken)
@@ -196,7 +209,7 @@ public class DownloadingNntpClient : WrappingNntpClient
         }
         finally
         {
-            semaphore.Release(priority);
+            semaphore.Release(priority, urgent);
         }
     }
 
@@ -206,7 +219,8 @@ public class DownloadingNntpClient : WrappingNntpClient
     {
         var priority = cancellationToken.GetContext<DownloadPriorityContext>()?.Priority ?? SemaphorePriority.Low;
         var semaphore = priority == SemaphorePriority.High ? _streamingSemaphore : _queueSemaphore;
-        await WaitForPermitAsync(semaphore, priority, cancellationToken).ConfigureAwait(false);
+        var urgent = priority == SemaphorePriority.High && UrgentRead.IsActive;
+        await WaitForPermitAsync(semaphore, priority, urgent, cancellationToken).ConfigureAwait(false);
         try
         {
             await foreach (var result in base.DecodedArticlesPipelinedAsync(segmentIds, depth, cancellationToken)
@@ -215,7 +229,7 @@ public class DownloadingNntpClient : WrappingNntpClient
         }
         finally
         {
-            semaphore.Release(priority);
+            semaphore.Release(priority, urgent);
         }
     }
 
@@ -246,13 +260,14 @@ public class DownloadingNntpClient : WrappingNntpClient
     private static async Task WaitForPermitAsync(
         PrioritizedSemaphore semaphore,
         SemaphorePriority priority,
+        bool urgent,
         CancellationToken cancellationToken)
     {
         var timer = Stopwatch.StartNew();
         var acquired = false;
         try
         {
-            await semaphore.WaitAsync(priority, cancellationToken, UrgentRead.IsActive).ConfigureAwait(false);
+            await semaphore.WaitAsync(priority, cancellationToken, urgent).ConfigureAwait(false);
             acquired = true;
         }
         finally
@@ -272,8 +287,8 @@ public class DownloadingNntpClient : WrappingNntpClient
         GC.SuppressFinalize(this);
     }
 
-    private readonly struct DownloadPermit(PrioritizedSemaphore? semaphore, SemaphorePriority priority)
+    private readonly struct DownloadPermit(PrioritizedSemaphore? semaphore, SemaphorePriority priority, bool urgent)
     {
-        public void Release() => semaphore?.Release(priority);
+        public void Release() => semaphore?.Release(priority, urgent);
     }
 }

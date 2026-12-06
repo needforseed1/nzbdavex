@@ -108,9 +108,8 @@ public sealed class PlexReadAttributionMonitor(
             var exact = overlapping.Where(sample =>
                     sample.Source == "session" && sample.DavItemId == exactId)
                 .ToList();
-            var exactMatch = BuildUniqueAttribution(
+            var exactMatch = BuildExactPathAttribution(
                 exact,
-                "exact-path",
                 upstreamWaitWindows);
             if (exactMatch is not null) return exactMatch;
         }
@@ -389,6 +388,7 @@ public sealed class PlexReadAttributionMonitor(
                 server.MachineIdentifier ?? "unknown-server",
                 session.SessionId ?? session.SessionKey,
                 session.PlayerMachineIdentifier ?? "unknown-player"),
+            PlayerKey = session.PlayerMachineIdentifier,
             Source = "session",
             Purpose = ClassifySession(session),
             // Library symlinks and STRM files can be replaced under the same
@@ -518,15 +518,66 @@ public sealed class PlexReadAttributionMonitor(
                 .GroupBy(sample => sample.CorrelationKey)
                 .Select(group => group.OrderByDescending(sample => sample.At).First())
                 .ToList();
-            var match = BuildUniqueAttribution(recent, "exact-path", null);
-            if (match?.Purpose == "playback") return match;
-            // Keep an already-playing stream visible when Plex starts buffering.
-            if (match?.Purpose == "prebuffering" && recent.Count == 1
-                && _samples.Any(sample => sample.CorrelationKey == recent[0].CorrelationKey
-                    && sample.DavItemId == davItemId && sample.Purpose == "playback"
-                    && sample.At < recent[0].At)) return match;
-            return null;
+            var liveEligible = recent.Where(sample =>
+                    sample.Purpose == "playback"
+                    || (sample.Purpose == "prebuffering"
+                        && _samples.Any(prior => prior.CorrelationKey == sample.CorrelationKey
+                            && prior.DavItemId == davItemId
+                            && prior.Purpose == "playback"
+                            && prior.At < sample.At)))
+                .ToList();
+            return BuildExactPathAttribution(liveEligible, upstreamWaitWindows: null);
         }
+    }
+
+    private static PlexReadAttribution? BuildExactPathAttribution(
+        IReadOnlyList<AttributionSample> samples,
+        IReadOnlyList<PlaybackWaitWindow>? upstreamWaitWindows)
+    {
+        if (samples.Count == 0) return null;
+
+        var keys = samples.Select(sample => sample.CorrelationKey)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (keys.Count == 1)
+            return BuildUniqueAttribution(samples, "exact-path", upstreamWaitWindows);
+
+        // Multiple Plex sessions for the exact same file still prove Plex read
+        // this item (for example, a viewer switching audio/transcode or two
+        // viewers watching the same title). Prefer active playback/buffering
+        // samples over paused ones, keep player identity only when every active
+        // session came from the same player, and never mix ViewOffsetMs impact
+        // across distinct sessions.
+        var activeSamples = samples
+            .Where(sample => sample.Purpose is "playback" or "prebuffering")
+            .ToList();
+        var purposePool = activeSamples.Count > 0 ? activeSamples : samples;
+        var purpose = SelectPurpose(purposePool);
+        var matching = purposePool
+            .Where(sample => sample.Purpose == purpose)
+            .OrderByDescending(sample => sample.At)
+            .ToList();
+        var representative = matching[0];
+        var distinctPlayers = matching
+            .Select(sample => sample.PlayerKey)
+            .Where(key => !string.IsNullOrWhiteSpace(key))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        var singleKnownPlayer = distinctPlayers.Count == 1
+                                && matching.All(sample => !string.IsNullOrWhiteSpace(sample.PlayerKey));
+
+        return new PlexReadAttribution
+        {
+            Purpose = purpose,
+            Confidence = "exact-path",
+            Product = singleKnownPlayer ? representative.Product : null,
+            Player = singleKnownPlayer ? representative.Player : null,
+            Platform = singleKnownPlayer ? representative.Platform : null,
+            RatingKey = representative.RatingKey,
+            Detail = representative.Detail,
+            IsTranscode = purposePool.Any(sample => sample.IsTranscode),
+            PlaybackImpact = null,
+        };
     }
 
     private static PlexReadAttribution? BuildUniqueAttribution(
@@ -539,21 +590,7 @@ public sealed class PlexReadAttributionMonitor(
             .ToList();
         if (keys.Count != 1) return null;
 
-        // A brief "playing" observation must not dominate a long paused read.
-        // Poll-count is an approximation of how much of this NzbDAVex read
-        // overlapped each Plex state; on a tie, the most recent state wins.
-        var purpose = samples
-            .GroupBy(sample => sample.Purpose, StringComparer.Ordinal)
-            .Select(group => new
-            {
-                Purpose = group.Key,
-                Count = group.Count(),
-                LastObservedAt = group.Max(sample => sample.At),
-            })
-            .OrderByDescending(group => group.Count)
-            .ThenByDescending(group => group.LastObservedAt)
-            .First()
-            .Purpose;
+        var purpose = SelectPurpose(samples);
         var representative = samples
             .Where(sample => sample.Purpose == purpose)
             .OrderByDescending(sample => sample.At)
@@ -574,6 +611,23 @@ public sealed class PlexReadAttributionMonitor(
                 upstreamWaitWindows),
         };
     }
+
+    private static string SelectPurpose(IReadOnlyList<AttributionSample> samples) =>
+        // A brief "playing" observation must not dominate a long paused read.
+        // Poll-count is an approximation of how much of this NzbDAVex read
+        // overlapped each Plex state; on a tie, the most recent state wins.
+        samples
+            .GroupBy(sample => sample.Purpose, StringComparer.Ordinal)
+            .Select(group => new
+            {
+                Purpose = group.Key,
+                Count = group.Count(),
+                LastObservedAt = group.Max(sample => sample.At),
+            })
+            .OrderByDescending(group => group.Count)
+            .ThenByDescending(group => group.LastObservedAt)
+            .First()
+            .Purpose;
 
     private static string? ClassifyPlaybackImpact(
         IReadOnlyList<AttributionSample> samples,
@@ -719,6 +773,7 @@ public sealed class PlexReadAttributionMonitor(
     {
         public required long At { get; init; }
         public required string CorrelationKey { get; init; }
+        public string? PlayerKey { get; init; }
         public required string Source { get; init; }
         public required string Purpose { get; init; }
         public Guid? DavItemId { get; init; }

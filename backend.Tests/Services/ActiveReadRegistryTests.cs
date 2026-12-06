@@ -111,6 +111,40 @@ public class ActiveReadRegistryTests
         Assert.NotEqual(first, second);
     }
 
+    [Fact]
+    public void CompletedOneByteProbeDoesNotLingerInActiveReadsAndPrunesImmediately()
+    {
+        var (registry, clock) = CreateRegistry();
+        var probeId = registry.GetOrCreate("/content/movie", "10.0.0.5|probe", "movie.mkv", fileSize: 10_000_000);
+        registry.MarkRequestStarted(probeId, "10.0.0.5", "probe");
+        registry.Touch(probeId, bytesRead: 1, currentOffset: 1);
+        Assert.Equal(1, registry.Count);
+        Assert.Single(registry.Snapshot());
+
+        registry.MarkRequestEnded(probeId, ReadSession.EndReasonCode.Completed);
+
+        // Once the 1-byte probe completes, it must not show up as a lingering
+        // second active stream during the 15 s seeking-grace window.
+        Assert.Equal(0, registry.Count);
+        Assert.Empty(registry.Snapshot());
+
+        // Still handed off cleanly to the recorder on the very next prune tick.
+        clock.Advance(TimeSpan.FromSeconds(1));
+        var pruned = Assert.Single(registry.PruneExpired());
+        Assert.Equal(probeId, pruned.Id);
+        Assert.Equal(1, pruned.BytesRead);
+
+        // Real streams (>1 byte) and aborted reads still keep the 15 s grace window.
+        var realId = registry.GetOrCreate("/content/movie", "10.0.0.5|player", "movie.mkv", fileSize: 10_000_000);
+        registry.MarkRequestStarted(realId, "10.0.0.5", "player");
+        registry.Touch(realId, bytesRead: 4096, currentOffset: 4096);
+        registry.MarkRequestEnded(realId, ReadSession.EndReasonCode.Completed);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(1, registry.Count);
+        Assert.Single(registry.Snapshot());
+        Assert.Empty(registry.PruneExpired());
+    }
+
     private static (ActiveReadRegistry Registry, TestClock Clock) CreateRegistry()
     {
         var clock = new TestClock();

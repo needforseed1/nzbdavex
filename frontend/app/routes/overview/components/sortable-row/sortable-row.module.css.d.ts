@@ -1,8 +1,8 @@
 declare const styles: {
-  readonly row: string;
-  readonly rowEditing: string;
-  readonly rowDragging: string;
-  readonly rowContent: string;
-  readonly handle: string;
+  readonly "handle": string;
+  readonly "row": string;
+  readonly "rowContent": string;
+  readonly "rowDragging": string;
+  readonly "rowEditing": string;
 };
 export = styles;

@@ -432,6 +432,49 @@ public abstract class NntpClient : INntpClient
         }
     }
 
+    public virtual async Task<IReadOnlyList<string>> CheckSegmentsCollectMissingPipelinedAsync
+    (
+        IReadOnlyList<string> segmentIds,
+        int depth,
+        CancellationToken cancellationToken
+    )
+    {
+        if (segmentIds.Count == 0) return [];
+        var confirmedMissing = new List<string>();
+        var indeterminate = new List<string>();
+        await foreach (var result in StatsPipelinedAsync(segmentIds, depth, cancellationToken)
+                           .WithCancellation(cancellationToken).ConfigureAwait(false))
+        {
+            if (result.Exists) continue;
+            if (result.Indeterminate)
+                indeterminate.Add(result.SegmentId);
+            else
+                confirmedMissing.Add(result.SegmentId);
+        }
+
+        if (indeterminate.Count > 0)
+        {
+            var recoveredMissing = await ResolveIndeterminateCollectMissingAsync(
+                    indeterminate.Distinct(StringComparer.Ordinal).ToArray(),
+                    depth,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            confirmedMissing.AddRange(recoveredMissing);
+        }
+
+        return confirmedMissing.Count <= 1
+            ? confirmedMissing
+            : confirmedMissing.Distinct(StringComparer.Ordinal).ToArray();
+    }
+
+    protected virtual Task<IReadOnlyList<string>> ResolveIndeterminateCollectMissingAsync(
+        IReadOnlyList<string> segmentIds,
+        int depth,
+        CancellationToken cancellationToken)
+    {
+        throw new UsenetArticleUnverifiableException(segmentIds, []);
+    }
+
     /// <summary>
     /// Called once per pipelined check when segments finished indeterminate:
     /// no provider found them, but not every eligible provider answered.

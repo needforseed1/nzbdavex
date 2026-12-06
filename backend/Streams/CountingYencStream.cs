@@ -25,7 +25,7 @@ public sealed class CountingYencStream : YencStream
         YencStream inner,
         ProviderBytesTracker tracker,
         string host,
-        Action<int>? onBytesRead = null) : base(Null)
+        Action<int>? onBytesRead = null) : base()
     {
         _inner = inner;
         _tracker = tracker;

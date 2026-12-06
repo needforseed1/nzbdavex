@@ -120,15 +120,16 @@ public sealed class DavDatabaseClient(DavDatabaseContext ctx)
     // queue
     public async Task<(QueueItem? queueItem, Stream? queueNzbStream)> GetTopQueueItem
     (
-        CancellationToken ct = default
+        CancellationToken ct = default,
+        DateTime? nowTime = null
     )
     {
         // read queue item from database
-        var nowTime = DateTime.Now;
+        var effectiveNow = nowTime ?? DateTime.Now;
         var queueItem = await Ctx.QueueItems
             .OrderByDescending(q => q.Priority)
             .ThenBy(q => q.CreatedAt)
-            .Where(q => q.PauseUntil == null || nowTime >= q.PauseUntil)
+            .Where(q => q.PauseUntil == null || effectiveNow >= q.PauseUntil)
             .Skip(0)
             .Take(1)
             .FirstOrDefaultAsync(ct).ConfigureAwait(false);
@@ -159,11 +160,13 @@ public sealed class DavDatabaseClient(DavDatabaseContext ctx)
     /// queue item is waiting on a scheduled retry. Used to wake the queue when
     /// a paused item becomes eligible instead of sleeping a full poll interval.
     /// </summary>
-    public Task<DateTime?> GetNextQueueItemPauseUntilAsync(CancellationToken ct = default)
+    public Task<DateTime?> GetNextQueueItemPauseUntilAsync(
+        CancellationToken ct = default,
+        DateTime? nowTime = null)
     {
-        var nowTime = DateTime.Now;
+        var effectiveNow = nowTime ?? DateTime.Now;
         return Ctx.QueueItems
-            .Where(q => q.PauseUntil != null && q.PauseUntil > nowTime)
+            .Where(q => q.PauseUntil != null && q.PauseUntil > effectiveNow)
             .MinAsync(q => q.PauseUntil, ct);
     }
 

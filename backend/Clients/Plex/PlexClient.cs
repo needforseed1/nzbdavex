@@ -70,10 +70,7 @@ public sealed class PlexClient : IDisposable
         {
             var player = FirstObject(item, "Player");
             var session = FirstObject(item, "Session");
-            var media = FirstObject(item, "Media");
-            var part = media is { } mediaValue
-                ? FirstObject(mediaValue, "Part")
-                : null;
+            var (media, part) = SelectMediaAndPart(item);
             var transcode = FirstObject(item, "TranscodeSession");
 
             var sessionKey = GetString(item, "sessionKey")
@@ -292,6 +289,62 @@ public sealed class PlexClient : IDisposable
 
     private static JsonElement GetContainer(JsonElement root) =>
         root.TryGetProperty("MediaContainer", out var container) ? container : root;
+
+    private static (JsonElement? Media, JsonElement? Part) SelectMediaAndPart(JsonElement item)
+    {
+        var mediaItems = EnumerateObjects(item, "Media");
+        if (mediaItems.Count == 0) return (null, null);
+
+        foreach (var media in mediaItems)
+        {
+            if (!IsSelected(media)) continue;
+            return (media, FirstSelectedOrFirstObject(media, "Part"));
+        }
+
+        foreach (var media in mediaItems)
+        {
+            var selectedPart = FirstSelectedObject(media, "Part");
+            if (selectedPart is not null) return (media, selectedPart);
+        }
+
+        var firstMedia = mediaItems[0];
+        return (firstMedia, FirstObject(firstMedia, "Part"));
+    }
+
+    private static JsonElement? FirstSelectedOrFirstObject(JsonElement parent, string property) =>
+        FirstSelectedObject(parent, property) ?? FirstObject(parent, property);
+
+    private static JsonElement? FirstSelectedObject(JsonElement parent, string property)
+    {
+        foreach (var item in EnumerateObjects(parent, property))
+            if (IsSelected(item)) return item;
+        return null;
+    }
+
+    private static IReadOnlyList<JsonElement> EnumerateObjects(JsonElement parent, string property)
+    {
+        if (!parent.TryGetProperty(property, out var value)) return [];
+        if (value.ValueKind == JsonValueKind.Object) return [value];
+        if (value.ValueKind != JsonValueKind.Array) return [];
+
+        var result = new List<JsonElement>();
+        foreach (var item in value.EnumerateArray())
+            if (item.ValueKind == JsonValueKind.Object) result.Add(item);
+        return result;
+    }
+
+    private static bool IsSelected(JsonElement element)
+    {
+        if (!element.TryGetProperty("selected", out var selected)) return false;
+        return selected.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.Number => selected.TryGetInt32(out var number) && number == 1,
+            JsonValueKind.String => selected.GetString() is { } text
+                && (text == "1" || text.Equals("true", StringComparison.OrdinalIgnoreCase)),
+            _ => false,
+        };
+    }
 
     private static JsonElement? FirstObject(JsonElement parent, string property)
     {

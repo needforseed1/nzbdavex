@@ -25,6 +25,14 @@ test("incomplete checks combine the cause and next step", () => {
         "Availability could not be verified: Article availability check timed out. File retained. Retry due in one hour.",
         { ...details, checkedSegments: 12340, scanComplete: false, missingArticleIds: [] }),
     "Check timed out; retry scheduled in one hour.");
+    assert.equal(checkSummary(2,
+        "Availability could not be verified: Article availability check timed out. File retained. Retry due in 6 hours.",
+        { ...details, checkedSegments: 12340, scanComplete: false, missingArticleIds: [] }),
+    "Check timed out; retry scheduled in 6 hours.");
+    assert.equal(checkSummary(2,
+        "Availability could not be verified: File has no usable article metadata. File retained. Retry due in 24 hours.",
+        { ...details, checkedSegments: 0, scanComplete: false, missingArticleIds: [] }),
+    "Check incomplete: File has no usable article metadata; retry scheduled in 24 hours.");
     assert.equal(checkCoverage({ ...details, checkedSegments: 12340, scanComplete: false }),
         "Saved checkpoint: first 12,340 of 56,350 articles; later articles may also have been checked.");
     assert.equal(checkCoverage(details), "56,350 articles checked");

@@ -11,6 +11,7 @@ using NzbWebDAV.Exceptions;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Par2Recovery;
 using NzbWebDAV.Services;
+using NzbWebDAV.Streams;
 using NzbWebDAV.Utils;
 using NzbWebDAV.WebDav;
 using NzbWebDAV.WebDav.Base;
@@ -88,6 +89,8 @@ public class GetWebdavItemController(
         context.Items["effectiveRangeStart"] = 0L;
         if (request.RangeStart is null && request.SuffixLength is null)
         {
+            if (stream is IPlaybackRangeHintStream fullHint)
+                fullHint.SetReadBudget(fileSize);
             response.ContentLength = fileSize;
             return stream;
         }
@@ -111,6 +114,8 @@ public class GetWebdavItemController(
         context.Items["effectiveRangeStart"] = start;
         var chunkSize = end - start + 1;
         stream.Seek(start, SeekOrigin.Begin);
+        if (stream is IPlaybackRangeHintStream rangeHint)
+            rangeHint.SetReadBudget(chunkSize);
         response.Headers.ContentRange = $"bytes {start}-{end}/{fileSize}";
         response.ContentLength = chunkSize;
         response.StatusCode = StatusCodes.Status206PartialContent;

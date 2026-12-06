@@ -1,4 +1,5 @@
 using NzbWebDAV.Clients.Usenet;
+using NzbWebDAV.Clients.Usenet.Contexts;
 using NzbWebDAV.Exceptions;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Models.Nzb;
@@ -45,7 +46,7 @@ public class PlaybackFastVerifier
         MultiProviderNntpClient.AttributionContext.Value = attribution;
 
         var timeout = segmentTimeout ?? DefaultSegmentTimeout;
-        using var checks = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var checks = ContextualCancellationTokenSource.CreateLinkedTokenSource(ct);
         var tasks = samples.Select(s => CheckSegmentAsync(s, mode, timeout, checks.Token)).ToList();
         var pending = tasks.ToList();
         var timedOut = false;
@@ -85,18 +86,21 @@ public class PlaybackFastVerifier
 
     private async Task<Verdict> CheckSegmentAsync(string messageId, string mode, TimeSpan timeout, CancellationToken ct)
     {
-        var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var timeoutCts = ContextualCancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeout);
         var work = CheckSegmentCoreAsync(messageId, mode, timeoutCts.Token);
         try
         {
-            var winner = await Task.WhenAny(work, Task.Delay(timeout, ct)).ConfigureAwait(false);
+            using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var delay = Task.Delay(timeout, delayCts.Token);
+            var winner = await Task.WhenAny(work, delay).ConfigureAwait(false);
             if (winner != work)
             {
                 ct.ThrowIfCancellationRequested();
                 Log.Debug("Fast-verify timed out after {Timeout:n0}s on {Segment}", timeout.TotalSeconds, messageId);
                 return Verdict.Timeout;
             }
+            delayCts.Cancel();
             return await work.ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -122,7 +126,7 @@ public class PlaybackFastVerifier
             _ = work.ContinueWith(static (t, s) =>
             {
                 _ = t.Exception;
-                ((CancellationTokenSource)s!).Dispose();
+                ((IDisposable)s!).Dispose();
             }, timeoutCts, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
     }

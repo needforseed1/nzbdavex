@@ -27,26 +27,29 @@ public sealed class HealthCheckLinkFilter(ConfigManager config)
     internal HealthCheckLinkFilter(ConfigManager config,
         Func<CancellationToken, Task<LibraryLinkScanner.ScanResult>> scan) : this(config) => _scan = scan;
 
+    /// <summary>Latest cached set of unlinked file IDs, without triggering a filesystem scan.</summary>
+    public IReadOnlySet<Guid> CachedSkipped => Volatile.Read(ref _skipped);
+
     /// <summary>File IDs that scheduled checks skip. Files released after the scan are not included.</summary>
     public async Task<IReadOnlySet<Guid>> GetSkippedAsync(CancellationToken ct)
     {
-        if (DateTimeOffset.UtcNow - _refreshedAt < RefreshInterval) return _skipped;
+        if (DateTimeOffset.UtcNow - _refreshedAt < RefreshInterval) return Volatile.Read(ref _skipped);
         await _refresh.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (DateTimeOffset.UtcNow - _refreshedAt < RefreshInterval) return _skipped;
+            if (DateTimeOffset.UtcNow - _refreshedAt < RefreshInterval) return Volatile.Read(ref _skipped);
             try
             {
-                _skipped = await RefreshAsync(ct).ConfigureAwait(false);
+                Volatile.Write(ref _skipped, await RefreshAsync(ct).ConfigureAwait(false));
                 _refreshedAt = DateTimeOffset.UtcNow;
             }
             catch (Exception e) when (!e.IsCancellationException())
             {
                 Log.Warning(e, "Scheduled health checks include files with no library link: the link check failed");
-                _skipped = None;
+                Volatile.Write(ref _skipped, None);
                 _refreshedAt = DateTimeOffset.UtcNow - RefreshInterval + FailureRetryInterval;
             }
-            return _skipped;
+            return Volatile.Read(ref _skipped);
         }
         finally { _refresh.Release(); }
     }

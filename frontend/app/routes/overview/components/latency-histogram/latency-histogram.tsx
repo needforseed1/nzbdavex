@@ -25,9 +25,9 @@ export function LatencyHistogram({ p50Ms, p95Ms, p99Ms, samples, buckets }: Late
         <div className={styles.container}>
             <div className={styles.header}>
                 <div>
-                    <h3 className={styles.title}>Fetch time per article</h3>
+                    <h3 className={styles.title}>NNTP response time</h3>
                     <div className={styles.sub}>
-                        How long each successful article takes to retrieve from a Usenet provider
+                        Last 24h · successful provider responses (BODY &amp; STAT)
                         {!empty && <> · {formatNumber(samples)} samples</>}
                     </div>
                 </div>

@@ -10,6 +10,7 @@ export type ActivityHeatmapProps = {
     windowEndMs: number,
     bucketSizeMs: number,
     cells: HeatmapCell[],
+    embedded?: boolean,
 }
 
 const ONE_HOUR = 3_600_000;
@@ -33,10 +34,17 @@ type GridRow = {
 type GridShape = {
     rows: GridRow[],
     cols: number,
+    maxInGrid: number,
     columnLabels?: { index: number, label: string }[],
 }
 
-export function ActivityHeatmap({ maxCell, mode, windowStartMs, windowEndMs, bucketSizeMs, cells }: ActivityHeatmapProps) {
+const MODE_CLASS: Partial<Record<HeatmapMode, string>> = {
+    day: styles.mode_day,
+    month: styles.mode_month,
+    year: styles.mode_year,
+};
+
+export function ActivityHeatmap({ maxCell, mode, windowStartMs, windowEndMs, bucketSizeMs, cells, embedded }: ActivityHeatmapProps) {
     const [hover, setHover] = useState<GridCell | null>(null);
 
     const grid = useMemo(
@@ -44,40 +52,47 @@ export function ActivityHeatmap({ maxCell, mode, windowStartMs, windowEndMs, buc
         [mode, windowStartMs, windowEndMs, cells],
     );
 
-    const total = useMemo(() => cells.reduce((s, c) => s + c.count, 0), [cells]);
-    const empty = total === 0;
+    const effectiveMax = grid.maxInGrid > 0 ? grid.maxInGrid : maxCell;
+    const empty = grid.maxInGrid === 0;
 
     const peak = useMemo(() => {
-        let best: HeatmapCell | null = null;
-        for (const c of cells) if (!best || c.count > best.count) best = c;
+        let best: GridCell | null = null;
+        for (const row of grid.rows) {
+            for (const c of row.cells) {
+                if (!c.inRange) continue;
+                if (!best || c.count > best.count) best = c;
+            }
+        }
         return best;
-    }, [cells]);
+    }, [grid]);
 
     const subtitle = subtitleFor(mode);
     const emptyMessage = emptyMessageFor(mode);
-    const peakLabel = peak ? formatBucket(peak.bucket, bucketSizeMs) : null;
+    const peakLabel = peak && peak.count > 0 ? formatBucket(peak.bucket, bucketSizeMs) : null;
 
     return (
-        <div className={styles.container}>
-            <div className={styles.header}>
-                <div>
-                    <h3 className={styles.title}>Activity heatmap</h3>
-                    <div className={styles.sub}>{subtitle}</div>
-                </div>
-                {peak && peak.count > 0 && peakLabel && (
-                    <div className={styles.peak}>
-                        <span className={styles.peakLabel}>Peak</span>
-                        <span className={styles.peakValue}>{peakLabel}</span>
-                        <span className={styles.peakCount}>{formatNumber(peak.count)} attempts</span>
+        <div className={embedded ? styles.embedded : styles.container}>
+            {!embedded && (
+                <div className={styles.header}>
+                    <div>
+                        <h3 className={styles.title}>Activity heatmap</h3>
+                        <div className={styles.sub}>{subtitle}</div>
                     </div>
-                )}
-            </div>
+                    {peak && peak.count > 0 && peakLabel && (
+                        <div className={styles.peak}>
+                            <span className={styles.peakLabel}>Peak</span>
+                            <span className={styles.peakValue}>{peakLabel}</span>
+                            <span className={styles.peakCount}>{formatNumber(peak.count)} attempts</span>
+                        </div>
+                    )}
+                </div>
+            )}
 
             {empty ? (
                 <div className={styles.empty}>{emptyMessage}</div>
             ) : (
                 <>
-                    <div className={`${styles.grid} ${styles[`mode_${mode}`]}`}>
+                    <div className={`${styles.grid} ${MODE_CLASS[mode] ?? ""}`}>
                         {grid.rows.map((row, r) => (
                             <div key={r} className={styles.row}>
                                 <div className={styles.dayLabel} title={row.title}>{row.label}</div>
@@ -88,7 +103,7 @@ export function ActivityHeatmap({ maxCell, mode, windowStartMs, windowEndMs, buc
                                         if (!cell.inRange) {
                                             return <div key={c} className={styles.cellEmpty} />;
                                         }
-                                        const intensity = maxCell > 0 ? cell.count / maxCell : 0;
+                                        const intensity = effectiveMax > 0 ? cell.count / effectiveMax : 0;
                                         return (
                                             <div
                                                 key={c}
@@ -125,6 +140,8 @@ export function ActivityHeatmap({ maxCell, mode, windowStartMs, windowEndMs, buc
                                     {formatBucket(hover.bucket, bucketSizeMs)} &mdash;{" "}
                                     {formatNumber(hover.count)} {hover.count === 1 ? "attempt" : "attempts"}
                                 </>
+                            ) : peak && peak.count > 0 && peakLabel ? (
+                                <>Peak {peakLabel} ({formatNumber(peak.count)}) · hover a cell for details</>
                             ) : (
                                 <>Hover a cell for details</>
                             )}
@@ -151,15 +168,20 @@ function buildGrid(
     windowEndMs: number,
     cells: HeatmapCell[],
 ): GridShape {
+    let maxInGrid = 0;
+
     if (mode === "day") {
         const byBucket = new Map<number, number>();
         for (const c of cells) byBucket.set(c.bucket, c.count);
         const row: GridCell[] = [];
         for (let h = 0; h < 24; h++) {
             const bucket = windowStartMs + h * ONE_HOUR;
-            row.push({ bucket, count: byBucket.get(bucket) ?? 0, inRange: bucket <= windowEndMs });
+            const count = byBucket.get(bucket) ?? 0;
+            const inRange = bucket <= windowEndMs;
+            if (inRange && count > maxInGrid) maxInGrid = count;
+            row.push({ bucket, count, inRange });
         }
-        return { rows: [{ label: "Hours", cells: row }], cols: 24, columnLabels: rollingHourLabels(row) };
+        return { rows: [{ label: "Hours", cells: row }], cols: 24, maxInGrid, columnLabels: rollingHourLabels(row) };
     }
 
     if (mode === "week" || mode === "month") {
@@ -169,21 +191,22 @@ function buildGrid(
             counts.set(key, (counts.get(key) ?? 0) + c.count);
         }
 
-        const firstDay = startOfLocalDay(windowStartMs);
+        // Always render exactly 7 local days (week) or 30 local days (month) ending today,
+        // avoiding an extra 8th/31st partial row caused by UTC-to-local day offset.
+        const targetDays = mode === "week" ? 7 : 30;
         const lastDay = startOfLocalDay(windowEndMs);
-        const dayCount = Math.round((lastDay - firstDay) / ONE_DAY) + 1;
+        const firstDay = addLocalDays(lastDay, -(targetDays - 1));
 
         const rows: GridRow[] = [];
-        for (let d = 0; d < dayCount; d++) {
+        for (let d = 0; d < targetDays; d++) {
             const dayStart = addLocalDays(firstDay, d);
             const cellsRow: GridCell[] = [];
             for (let h = 0; h < 24; h++) {
-                const instant = dayStart + h * ONE_HOUR;
-                cellsRow.push({
-                    bucket: instant,
-                    count: counts.get(`${dayStart}:${h}`) ?? 0,
-                    inRange: instant >= windowStartMs && instant <= windowEndMs,
-                });
+                const instant = localHourInstant(dayStart, h);
+                const inRange = instant <= windowEndMs;
+                const count = inRange ? (counts.get(`${dayStart}:${h}`) ?? 0) : 0;
+                if (inRange && count > maxInGrid) maxInGrid = count;
+                cellsRow.push({ bucket: instant, count, inRange });
             }
             rows.push({
                 label: rowDateLabel(dayStart, mode),
@@ -191,33 +214,33 @@ function buildGrid(
                 cells: cellsRow,
             });
         }
-        return { rows, cols: 24, columnLabels: hourAxisLabels() };
+        return { rows, cols: 24, maxInGrid, columnLabels: hourAxisLabels() };
     }
 
-    const firstMonday = startOfLocalWeek(windowStartMs);
+    const lastDay = startOfLocalDay(windowEndMs);
+    const firstMonday = addLocalDays(startOfLocalWeek(lastDay), -52 * 7);
     const counts = new Map<string, number>();
     for (const c of cells) {
         const day = startOfLocalDay(c.bucket);
         const week = Math.round((startOfLocalWeek(day) - firstMonday) / ONE_WEEK);
+        if (week < 0) continue;
         counts.set(`${localDow(day)}:${week}`, (counts.get(`${localDow(day)}:${week}`) ?? 0) + c.count);
     }
 
-    const lastDay = startOfLocalDay(windowEndMs);
-    const weekCount = Math.round((startOfLocalWeek(windowEndMs) - firstMonday) / ONE_WEEK) + 1;
+    const weekCount = Math.round((startOfLocalWeek(lastDay) - firstMonday) / ONE_WEEK) + 1;
     const rows: GridRow[] = [];
     for (let dow = 0; dow < 7; dow++) {
         const cellsRow: GridCell[] = [];
         for (let w = 0; w < weekCount; w++) {
             const dayStart = addLocalDays(firstMonday, w * 7 + dow);
-            cellsRow.push({
-                bucket: dayStart,
-                count: counts.get(`${dow}:${w}`) ?? 0,
-                inRange: dayStart <= lastDay,
-            });
+            const inRange = dayStart <= lastDay;
+            const count = inRange ? (counts.get(`${dow}:${w}`) ?? 0) : 0;
+            if (inRange && count > maxInGrid) maxInGrid = count;
+            cellsRow.push({ bucket: dayStart, count, inRange });
         }
         rows.push({ label: DOW_LABELS[dow], cells: cellsRow });
     }
-    return { rows, cols: weekCount, columnLabels: monthAxisLabels(firstMonday, weekCount) };
+    return { rows, cols: weekCount, maxInGrid, columnLabels: monthAxisLabels(firstMonday, weekCount) };
 }
 
 function startOfLocalDay(ms: number): number {
@@ -230,6 +253,12 @@ function addLocalDays(dayStartMs: number, days: number): number {
     const d = new Date(dayStartMs);
     d.setDate(d.getDate() + days);
     d.setHours(0, 0, 0, 0);
+    return d.getTime();
+}
+
+function localHourInstant(dayStartMs: number, hour: number): number {
+    const d = new Date(dayStartMs);
+    d.setHours(hour, 0, 0, 0);
     return d.getTime();
 }
 

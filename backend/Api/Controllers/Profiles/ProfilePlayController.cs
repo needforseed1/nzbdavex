@@ -6,6 +6,8 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using NzbWebDAV.Api.Controllers.GetWebdavItem;
 using NzbWebDAV.Api.SabControllers.AddFile;
+using NzbWebDAV.Clients.Usenet.Concurrency;
+using NzbWebDAV.Clients.Usenet.Contexts;
 using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
@@ -869,7 +871,10 @@ public class ProfilePlayController(
 
             pvTimer.Restart();
             using var verifyStream = new MemoryStream(nzbBytes, writable: false);
-            var outcome = await fastVerifier.VerifyAsync(verifyStream, verifyMode, verifySampleCount, ct).ConfigureAwait(false);
+            using var verifyCts = ContextualCancellationTokenSource.CreateLinkedTokenSource(ct);
+            verifyCts.SetContext(new DownloadPriorityContext { Priority = SemaphorePriority.High });
+            using var urgent = UrgentRead.Scope(true);
+            var outcome = await fastVerifier.VerifyAsync(verifyStream, verifyMode, verifySampleCount, verifyCts.Token).ConfigureAwait(false);
             Log.Debug("play-timing preverify {Indexer} fetch={Fetch}ms verify={Verify}ms verdict={Verdict}",
                 candidate.IndexerName, msFetch, pvTimer.ElapsedMilliseconds, outcome.Verdict);
             return new PreVerifyResult(candidate, nzbBytes, outcome.Verdict, outcome.ResponderHost);
@@ -1152,7 +1157,7 @@ public class ProfilePlayController(
             if (_playLastSeen.ContainsKey(nzoId))
                 _playLastSeen[nzoId] = DateTimeOffset.UtcNow;
 
-            try { await Task.Delay(PollInterval, ct).ConfigureAwait(false); }
+            try { await queueManager.WaitForItemSettledAsync(nzoId, PollInterval, ct).ConfigureAwait(false); }
             catch (OperationCanceledException)
             {
                 return (null, ClassifyCancellation(), newlyEnqueuedNzoId, null, null, null, null, null, null);
@@ -1339,7 +1344,7 @@ public class ProfilePlayController(
 
             if (_playLastSeen.ContainsKey(nzoId))
                 _playLastSeen[nzoId] = DateTimeOffset.UtcNow;
-            try { await Task.Delay(PollInterval, ct).ConfigureAwait(false); }
+            try { await queueManager.WaitForItemSettledAsync(nzoId, PollInterval, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { return null; }
         }
         return null;

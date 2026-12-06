@@ -13,12 +13,17 @@ internal class CryptKey5 : ICryptKey
     const int AES_256 = 256;
     const int DERIVED_KEY_LENGTH = 0x10;
     const int SHA256_DIGEST_SIZE = 32;
+    // Use native OpenSSL PBKDF2 (hardware SHA-NI) for practical RAR5 work factors
+    // (LG2 <= 18, ~4-33 ms/call). Larger synthetic counts stay on the cancellable
+    // per-round loop so mid-derivation cancellation remains responsive.
+    internal const int NativePbkdf2MaxIterations = 1 << 18;
 
     private string _password;
     private Rar5CryptoInfo _cryptoInfo;
     private readonly Rar5DerivedKeyCache _derivedKeyCache;
     private byte[] _pswCheck = [];
-    private byte[] _hashKey = [];
+    private byte[]? _hashKey;
+    private byte[]? _lastSalt;
 
     public CryptKey5(string? password, Rar5CryptoInfo rar5CryptoInfo)
         : this(password, rar5CryptoInfo, new Rar5DerivedKeyCache()) { }
@@ -36,7 +41,70 @@ internal class CryptKey5 : ICryptKey
 
     public byte[] PswCheck => _pswCheck;
 
-    public byte[] HashKey => _hashKey;
+    public byte[] HashKey
+    {
+        get
+        {
+            if (_hashKey is not null) return _hashKey;
+            if (_lastSalt is null) return [];
+            var iterations = 1 << _cryptoInfo.LG2Count;
+            _hashKey = DerivePbkdf2Block(_password, _lastSalt, iterations + 16, CancellationToken.None);
+            return _hashKey;
+        }
+    }
+
+    internal static byte[] DerivePbkdf2Block(
+        string password,
+        byte[] rawSalt,
+        int iterations,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var passwordBytes = Encoding.UTF8.GetBytes(password);
+        byte[]? derived = null;
+        try
+        {
+            derived = Rfc2898DeriveBytes.Pbkdf2(
+                passwordBytes,
+                rawSalt,
+                iterations,
+                HashAlgorithmName.SHA256,
+                SHA256_DIGEST_SIZE);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                CryptographicOperations.ZeroMemory(derived);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            return derived;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(passwordBytes);
+        }
+    }
+
+    internal static List<byte[]> DeriveNativeKeys(
+        string password,
+        byte[] rawSalt,
+        int iterations,
+        bool includePswCheck,
+        CancellationToken cancellationToken = default)
+    {
+        var key = DerivePbkdf2Block(password, rawSalt, iterations, cancellationToken);
+        byte[]? pswCheckBlock = null;
+        try
+        {
+            if (includePswCheck)
+                pswCheckBlock = DerivePbkdf2Block(password, rawSalt, iterations + 32, cancellationToken);
+            return [key, null!, pswCheckBlock!];
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(key);
+            if (pswCheckBlock is not null) CryptographicOperations.ZeroMemory(pswCheckBlock);
+            throw;
+        }
+    }
 
     internal static List<byte[]> GenerateRarPBKDF2Key(
         string password,
@@ -95,34 +163,69 @@ internal class CryptKey5 : ICryptKey
     public ICryptoTransform Transformer(byte[] salt, CancellationToken cancellationToken = default)
     {
         var iterations = (1 << _cryptoInfo.LG2Count); // Adjust the number of iterations as needed
+        var checkPassword = _cryptoInfo.UsePswCheck && !_derivedKeyCache.DeferPswCheck;
+        var useNativePbkdf2 = iterations <= NativePbkdf2MaxIterations;
 
-        var salt_rar5 = salt.Concat(new byte[] { 0, 0, 0, 1 });
         var derivedKey = _derivedKeyCache.GetOrCreate(
             _password,
             salt,
             _cryptoInfo.LG2Count,
-            () => GenerateRarPBKDF2Key(
-                _password,
-                salt_rar5.ToArray(),
-                iterations,
-                DERIVED_KEY_LENGTH,
-                cancellationToken
-            ),
+            () => useNativePbkdf2
+                ? DeriveNativeKeys(_password, salt, iterations, checkPassword, cancellationToken)
+                : GenerateRarPBKDF2Key(
+                    _password,
+                    salt.Concat(new byte[] { 0, 0, 0, 1 }).ToArray(),
+                    iterations,
+                    DERIVED_KEY_LENGTH,
+                    cancellationToken
+                ),
             cancellationToken
         );
         cancellationToken.ThrowIfCancellationRequested();
-        _hashKey = (byte[])derivedKey[1].Clone();
+        _lastSalt = (byte[])salt.Clone();
+        _hashKey = derivedKey.Count > 1 && derivedKey[1] is not null
+            ? (byte[])derivedKey[1].Clone()
+            : null;
 
-        _pswCheck = new byte[EncryptionConstV5.SIZE_PSWCHECK];
-
-        for (var i = 0; i < SHA256_DIGEST_SIZE; i++)
+        if (checkPassword)
         {
-            _pswCheck[i % EncryptionConstV5.SIZE_PSWCHECK] ^= derivedKey[2][i];
+            var pswCheckSource = derivedKey.Count > 2 ? derivedKey[2] : null;
+            byte[]? transientPswCheckSource = null;
+            if (pswCheckSource is null)
+            {
+                transientPswCheckSource = DerivePbkdf2Block(_password, salt, iterations + 32, cancellationToken);
+                pswCheckSource = transientPswCheckSource;
+            }
+            try
+            {
+                _pswCheck = new byte[EncryptionConstV5.SIZE_PSWCHECK];
+                for (var i = 0; i < SHA256_DIGEST_SIZE; i++)
+                {
+                    _pswCheck[i % EncryptionConstV5.SIZE_PSWCHECK] ^= pswCheckSource[i];
+                }
+
+                if (!_cryptoInfo.PswCheck.SequenceEqual(_pswCheck))
+                {
+                    throw new CryptographicException("The password did not match.");
+                }
+            }
+            finally
+            {
+                if (transientPswCheckSource is not null)
+                    CryptographicOperations.ZeroMemory(transientPswCheckSource);
+            }
         }
-
-        if (_cryptoInfo.UsePswCheck && !_cryptoInfo.PswCheck.SequenceEqual(_pswCheck))
+        else if (derivedKey.Count > 2 && derivedKey[2] is { } existingPswSource)
         {
-            throw new CryptographicException("The password did not match.");
+            _pswCheck = new byte[EncryptionConstV5.SIZE_PSWCHECK];
+            for (var i = 0; i < SHA256_DIGEST_SIZE; i++)
+            {
+                _pswCheck[i % EncryptionConstV5.SIZE_PSWCHECK] ^= existingPswSource[i];
+            }
+        }
+        else
+        {
+            _pswCheck = [];
         }
 
         using var aes = Aes.Create();

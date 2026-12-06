@@ -447,8 +447,7 @@ public static class PlaybackHistory
             .EndsWith(".rclonelink", StringComparison.OrdinalIgnoreCase));
         var plex = group
             .Where(IsUsefulPlexAttribution)
-            .OrderByDescending(session =>
-                session.PlexConfidence == "exact-path" ? 1 : 0)
+            .OrderByDescending(PlexAttributionPriority)
             .ThenByDescending(session => session.BytesServed)
             .ThenByDescending(session => session.StartedAtMs)
             .FirstOrDefault();
@@ -531,16 +530,31 @@ public static class PlaybackHistory
             PlexPlaybackImpact = plexPlaybackImpact,
             // Reading a .rclonelink descriptor is proven mount metadata. A
             // playing Plex session that merely happened at the same time must
-            // not promote those few bytes into Playback.
+            // not promote those few bytes into Playback. An exact-path
+            // prebuffering observation proves Plex was actively buffering this
+            // exact media file, so it remains visible as Playback.
             IsPlexPlayback = !isSymlinkResolution
-                             && plex?.PlexPurpose == "playback"
-                             && plex.PlexConfidence is "exact-path" or "time-only",
+                             && plex is not null
+                             && ((plex.PlexPurpose == "playback"
+                                  && plex.PlexConfidence is "exact-path" or "time-only")
+                                 || (plex.PlexPurpose == "prebuffering"
+                                     && plex.PlexConfidence == "exact-path")),
             Issues = issues,
             Counters = counters,
             Providers = providers,
             Sessions = group.OrderByDescending(x => x.StartedAtMs).ToList(),
         };
     }
+
+    private static int PlexAttributionPriority(SessionDto session) =>
+        (session.PlexConfidence, session.PlexPurpose) switch
+        {
+            ("exact-path", "playback") => 4,
+            ("exact-path", "prebuffering") => 3,
+            ("exact-path", _) => 2,
+            ("time-only", "playback") => 1,
+            _ => 0,
+        };
 
     private static bool IsUsefulPlexAttribution(SessionDto session)
     {

@@ -158,4 +158,88 @@ public class CachedRarHeaderWarmupTests
         Assert.Null(CachedRarHeaderWarmup.TryStart(Barrier().Task, Unexpected, CancellationToken.None, Guid.Empty, true, gate));
         Assert.Equal(0, gate.CurrentCount);
     }
+
+    [Fact]
+    public async Task PostHealthEvidenceGraceContinuesRunningUntilDoneOrPreemptedByNextJob()
+    {
+        using var gate = new SemaphoreSlim(1, 1);
+        var health = Barrier();
+        var started = Barrier();
+        var release = Barrier();
+        CancellationToken workerToken = default;
+
+        using var warmup = CachedRarHeaderWarmup.TryStart(health.Task, async token =>
+        {
+            workerToken = token;
+            started.SetResult();
+            await release.Task;
+            return Map();
+        }, CancellationToken.None, Guid.NewGuid(), true, gate)!;
+        await started.Task;
+        health.SetResult();
+
+        var result = await CachedRarHeaderWarmup.CompleteAfterHealthAsync(
+            health.Task, warmup, CancellationToken.None, TimeSpan.FromSeconds(5));
+        Assert.Null(result);
+        // Worker keeps running into its post-health evidence grace instead of cancelling immediately.
+        Assert.False(workerToken.IsCancellationRequested);
+        Assert.False(warmup.WorkerCompletion.IsCompleted);
+
+        // A new queue job preempts the detached post-health tail and acquires the worker.
+        var nextHealth = Barrier();
+        var nextRan = false;
+        var preemptTask = Task.Run(() =>
+        {
+            // Release the first worker as soon as preemption cancels its token.
+            using var reg = workerToken.Register(() => release.TrySetResult());
+            return CachedRarHeaderWarmup.TryStart(nextHealth.Task, _ =>
+            {
+                nextRan = true;
+                return Task.FromResult(Map());
+            }, CancellationToken.None, Guid.NewGuid(), true, gate);
+        });
+
+        using var nextWarmup = await preemptTask.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(workerToken.IsCancellationRequested);
+        Assert.NotNull(nextWarmup);
+        await nextWarmup!.WorkerCompletion.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(nextRan);
+        nextHealth.SetResult();
+        Assert.Single((await CachedRarHeaderWarmup.CompleteAfterHealthAsync(
+            nextHealth.Task, nextWarmup, CancellationToken.None))!);
+        await Task.WhenAll(warmup.CleanupCompletion, nextWarmup.CleanupCompletion);
+        Assert.Equal(1, gate.CurrentCount);
+    }
+
+    [Fact]
+    public async Task PlaybackHandoffCancelsActivePostHealthTail()
+    {
+        using var gate = new SemaphoreSlim(1, 1);
+        var health = Barrier();
+        var started = Barrier();
+        var cancelled = Barrier();
+        CancellationToken workerToken = default;
+
+        using var warmup = CachedRarHeaderWarmup.TryStart(health.Task, async token =>
+        {
+            workerToken = token;
+            started.SetResult();
+            using var reg = token.Register(() => cancelled.TrySetResult());
+            await cancelled.Task;
+            token.ThrowIfCancellationRequested();
+            return Map();
+        }, CancellationToken.None, Guid.NewGuid(), true, gate)!;
+        await started.Task;
+        health.SetResult();
+
+        Assert.Null(await CachedRarHeaderWarmup.CompleteAfterHealthAsync(
+            health.Task, warmup, CancellationToken.None, TimeSpan.FromSeconds(5)));
+        Assert.False(workerToken.IsCancellationRequested);
+
+        CachedRarHeaderWarmup.CancelActivePostHealthTail(gate);
+
+        await warmup.CleanupCompletion.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(workerToken.IsCancellationRequested);
+        Assert.Equal(1, gate.CurrentCount);
+    }
 }

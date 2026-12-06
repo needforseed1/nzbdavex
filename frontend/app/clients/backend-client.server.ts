@@ -280,6 +280,29 @@ class BackendClient {
         return data;
     }
 
+    public async getHealthCheckUpcoming(options?: {
+        summaryOnly?: boolean;
+        scope?: "due" | "24h";
+        offset?: number;
+        pageSize?: number;
+    }): Promise<HealthCheckUpcomingResponse> {
+        const params = new URLSearchParams();
+        if (options?.summaryOnly) params.set("summaryOnly", "true");
+        if (options?.scope) params.set("scope", options.scope);
+        if (options?.offset) params.set("offset", String(options.offset));
+        if (options?.pageSize !== undefined) params.set("pageSize", String(options.pageSize));
+        const qs = params.toString();
+        const url = `${BACKEND_URL}/api/get-health-check-upcoming${qs ? `?${qs}` : ""}`;
+        const response = await fetch(url, {
+            method: "GET",
+            headers: { "x-api-key": FRONTEND_BACKEND_API_KEY }
+        });
+        if (!response.ok) {
+            throw new Error(`Failed to get upcoming health checks: ${(await response.json()).error}`);
+        }
+        return response.json();
+    }
+
     public async getWatchdogEntries(limit: number = 200): Promise<WatchdogEntry[]> {
         const url = BACKEND_URL + `/api/get-watchdog-entries?limit=${limit}`;
         const apiKey = FRONTEND_BACKEND_API_KEY;
@@ -867,6 +890,30 @@ export type HealthCheckQueueResponse = {
     items: HealthCheckQueueItem[]
 }
 
+export type HealthCheckUpcomingBucket = {
+    nzbCount: number,
+    fileCount: number,
+    totalBytes: number,
+}
+
+export type HealthCheckUpcomingItem = {
+    groupKey: string,
+    path: string,
+    fileCount: number,
+    dueFileCount: number,
+    totalBytes: number,
+    status: "Checking" | "Manual" | "Queued" | "Initial" | "Due" | "Upcoming",
+    nextCheckAt: string | null,
+}
+
+export type HealthCheckUpcomingResponse = {
+    automaticEnabled: boolean,
+    dueNow: HealthCheckUpcomingBucket,
+    next24Hours: HealthCheckUpcomingBucket,
+    totalCount: number,
+    items: HealthCheckUpcomingItem[],
+}
+
 export type HealthCheckQueueItem = {
     id: string,
     name: string,
@@ -964,11 +1011,14 @@ export type OverviewStatsResponse = {
         activeReads: number,
         articlesPerMinute: number,
         errorsPerMinute: number,
+        missingPerMinute: number,
         bytesServedPerMinute: number,
+        bytesFetchedPerMinute: number,
     },
     throughput: ThroughputPoint[],
     totalArticles: number,
     totalErrors: number,
+    totalMissing: number,
     totalBytesFetched: number,
     providers: ProviderRow[],
     catalogue: {
@@ -977,13 +1027,7 @@ export type OverviewStatsResponse = {
         largestFileBytes: number,
         addedLast7Days: number,
     },
-    sessions: {
-        count: number,
-        totalBytesServed: number,
-        avgDurationMs: number,
-        longestDurationMs: number,
-        biggestReadBytes: number,
-    },
+    sessions: SessionsStats,
     heatmap: {
         maxCell: number,
         mode: HeatmapMode,
@@ -1017,6 +1061,51 @@ export type OverviewStatsResponse = {
         bestHourAt: number | null,
     },
     failover: FailoverBlock,
+    health: OverviewHealthBlock,
+    queue: OverviewQueueBlock,
+    pipeline: OverviewPipelineBlock,
+}
+
+export type SessionsStats = {
+    count: number,
+    playbackCount: number,
+    probeCount: number,
+    totalBytesServed: number,
+    totalBytesFetched: number,
+    avgDurationMs: number,
+    longestDurationMs: number,
+    playbackAvgDurationMs: number,
+    playbackLongestDurationMs: number,
+    biggestReadBytes: number,
+    stalledSessions: number,
+    zeroFilledSessions: number,
+    cacheHits: number,
+    cacheMisses: number,
+}
+
+export type OverviewHealthBlock = {
+    attentionCount: number,
+    resolvedCount: number,
+    checkedLast30Days: number,
+    healthyLast30Days: number,
+    unhealthyLast30Days: number,
+    unverifiedLast30Days: number,
+}
+
+export type OverviewQueueBlock = {
+    queuedCount: number,
+    inProgressName?: string | null,
+    inProgressPercent?: number | null,
+    completedInWindow: number,
+    failedInWindow: number,
+}
+
+export type OverviewPipelineBlock = {
+    droppedTotal: number,
+    droppedFetches: number,
+    droppedSessions: number,
+    droppedFailoverMisses: number,
+    lastFlushLagMs: number,
 }
 
 export type FailoverBlock = {
@@ -1035,12 +1124,14 @@ export type FailoverBlock = {
 
 export type FailoverProvider = {
     provider: string,
+    host?: string | null,
     nickname?: string | null,
     saves: number,
 }
 
 export type FailoverFrom = {
     provider: string,
+    host?: string | null,
     nickname?: string | null,
     misses: number,
 }
@@ -1059,11 +1150,14 @@ export type ThroughputPoint = {
     bucket: number,
     articles: number,
     errors: number,
+    missing: number,
+    bytesFetched: number,
     bytesServed: number,
 }
 
 export type ProviderRow = {
     provider: string,
+    host?: string | null,
     nickname?: string | null,
     role?: "primary" | "backup" | "health" | "disabled" | null,
     articles: number,
@@ -1075,6 +1169,11 @@ export type ProviderRow = {
     missingRate: number,
     errorRate: number,
     spark: number[],
+    bytesUsed?: number | null,
+    byteLimit?: number | null,
+    overLimit?: boolean,
+    daysRemaining?: number | null,
+    maxConnections?: number | null,
 }
 
 export type HeatmapMode = "day" | "week" | "month" | "year";
@@ -1105,13 +1204,15 @@ export type IndexerRow = {
 }
 
 export type IndexerApiUsageRow = {
+    id: string,
     name: string,
     apiHits: number,
     apiHitLimit: number | null,
     downloadHits: number,
     downloadHitLimit: number | null,
-    resetAtMs: number,
+    resetAtMs: number | null,
     resetHourUtc: number | null,
+    isRolling: boolean,
 }
 
 export type ActiveReadsMessage = {
@@ -1144,7 +1245,9 @@ export type LiveStatsMessage = {
     activeReads: number,
     articlesPerMinute: number,
     errorsPerMinute: number,
+    missingPerMinute?: number,
     bytesServedPerMinute: number,
+    bytesFetchedPerMinute?: number,
     ts: number,
 }
 

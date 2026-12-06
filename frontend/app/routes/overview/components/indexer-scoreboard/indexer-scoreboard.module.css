@@ -15,7 +15,57 @@
 }
 
 .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    flex-wrap: wrap;
     margin-bottom: 14px;
+}
+
+.seg {
+    display: inline-flex;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: 2px;
+    gap: 2px;
+}
+
+.segBtn,
+.segActive {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: calc(var(--radius-md) - 2px);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 120ms ease, color 120ms ease;
+}
+
+.segBtn:hover {
+    color: var(--text-secondary);
+}
+
+.segActive {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+}
+
+.tabBadge {
+    padding: 0 5px;
+    border-radius: 100px;
+    font-size: 10px;
+    font-weight: 600;
+    background: rgba(202, 138, 4, 0.22);
+    color: #eab308;
+    line-height: 15px;
 }
 
 .title {

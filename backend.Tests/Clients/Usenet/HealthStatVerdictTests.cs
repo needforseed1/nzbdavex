@@ -257,8 +257,8 @@ public class HealthStatVerdictTests
                 segments, depth: 16, fallbackConcurrency: 8, null, CancellationToken.None)
             .WaitAsync(TestTimeout);
 
-        Assert.Equal(2, backup.Calls);
-        Assert.Equal([128, segments.Length - 128], backup.BatchSizes);
+        Assert.Equal(3, backup.Calls);
+        Assert.Equal([8, 120, segments.Length - 128], backup.BatchSizes);
     }
 
     [Fact]
@@ -288,7 +288,7 @@ public class HealthStatVerdictTests
                 segments, depth: 16, fallbackConcurrency: 8, null, CancellationToken.None)
             .WaitAsync(TestTimeout);
 
-        Assert.Equal(3, backup.Calls);
+        Assert.Equal(4, backup.Calls);
         var snapshot = Assert.IsType<HealthCheckUsageSnapshot>(
             tracker.SnapshotHealthCheck(queueId));
         var backupStats = Assert.Single(
@@ -470,7 +470,7 @@ public class HealthStatVerdictTests
         Assert.Equal(0, backupStats.Missing);
         Assert.Equal(0, backupStats.Failures);
         Assert.Equal(1, backupStats.Batches);
-        Assert.Equal(3, backup.Calls);
+        Assert.Equal(4, backup.Calls);
         Assert.Null(tracker.SnapshotRecoveryNotice(queueId));
     }
 
@@ -550,14 +550,14 @@ public class HealthStatVerdictTests
             {
                 Assert.Equal("first", provider.ProviderId);
                 Assert.Equal(0, provider.ProbeFound);
-                Assert.Equal(sample.Length, provider.ProbeReceived);
+                Assert.Equal(8, provider.ProbeReceived);
                 Assert.Equal("ok", provider.ProbeStatus);
             },
             provider =>
             {
                 Assert.Equal("second", provider.ProviderId);
                 Assert.Equal(0, provider.ProbeFound);
-                Assert.Equal(sample.Length, provider.ProbeReceived);
+                Assert.Equal(8, provider.ProbeReceived);
                 Assert.Equal("ok", provider.ProbeStatus);
             });
     }
@@ -584,7 +584,7 @@ public class HealthStatVerdictTests
             .WaitAsync(TestTimeout);
 
         Assert.True(flaky.Calls > 3);
-        Assert.Equal([64, 64, 128], flaky.BatchSizes.Take(3));
+        Assert.Equal([4, 4, 8], flaky.BatchSizes.Take(3));
     }
 
     [Fact]
@@ -642,6 +642,141 @@ public class HealthStatVerdictTests
         // Probe + at most a burst of concurrent lane picks before quarantine;
         // far fewer than the ~19 batches the workload contains.
         Assert.InRange(dying.Calls, 1, 16);
+    }
+
+    [Fact]
+    public async Task PartialProbeStallWithConfirmedGlobalMissFailsImmediatelyInsteadOfUnverifiable()
+    {
+        // One provider stalls after answering only a prefix of the canary probe,
+        // while peers confirm all canary articles missing. Because at least one
+        // specific article was answered "missing" by every provider, qualification
+        // must fail immediately instead of triggering a 60s unverifiable retry.
+        var firstMissing = new VerdictStatClient((_, _) => StatAnswer.Missing);
+        var secondMissing = new VerdictStatClient((_, _) => StatAnswer.Missing);
+        var partialStall = new VerdictStatClient(
+            (segmentId, _) => segmentId == "s0" ? StatAnswer.Missing : StatAnswer.Error);
+        using var client = CreateClient([
+            Provider(firstMissing, "first-missing", maxConnections: 8),
+            Provider(secondMissing, "second-missing", maxConnections: 8),
+            Provider(partialStall, "partial-stall", maxConnections: 8),
+        ]);
+        var segments = Enumerable.Range(0, 300).Select(i => $"s{i}").ToArray();
+
+        var exception = await Assert.ThrowsAsync<UsenetHealthQualificationException>(() =>
+            client.CheckAllSegmentsPipelinedAsync(
+                    segments, depth: 16, fallbackConcurrency: 8, null, CancellationToken.None)
+                .WaitAsync(TestTimeout));
+
+        Assert.Equal(8, exception.SampleSize);
+        Assert.Equal(0, exception.AggregateCoverage);
+    }
+
+    [Fact]
+    public async Task CanaryQualificationUsesUpToEightWarmLanesAndRejectsDeadReleaseWithoutWaveTwo()
+    {
+        var warmMissing = new VerdictStatClient((_, _) => StatAnswer.Missing);
+        var peerMissing = new VerdictStatClient((_, _) => StatAnswer.Missing);
+        var warmProvider = Provider(warmMissing, "warm-missing", maxConnections: 16);
+        await warmProvider.PrewarmAsync(8, CancellationToken.None);
+        using var client = CreateClient([
+            warmProvider,
+            Provider(peerMissing, "peer-missing", maxConnections: 8),
+        ]);
+        var segments = Enumerable.Range(0, 300).Select(i => $"s{i}").ToArray();
+
+        var exception = await Assert.ThrowsAsync<UsenetHealthQualificationException>(() =>
+            client.CheckAllSegmentsPipelinedAsync(
+                    segments, depth: 32, fallbackConcurrency: 8, null, CancellationToken.None)
+                .WaitAsync(TestTimeout));
+
+        Assert.Equal(8, exception.SampleSize);
+        Assert.Equal(0, exception.AggregateCoverage);
+        Assert.Equal(8, warmMissing.BatchSizes.Count());
+        Assert.All(warmMissing.BatchSizes, size => Assert.Equal(1, size));
+        Assert.Equal([8], peerMissing.BatchSizes);
+    }
+
+    [Fact]
+    public async Task WaveTwoGapConfirmsMissingArticlesOnSkippedZeroCoveragePrimary()
+    {
+        // Primary A covers all 8 canary articles so Wave 1 passes while Primary B
+        // returns 0/8 and skips Wave 2's 120-article probe. When Primary A misses
+        // two Wave 2 articles, Primary B is queried only on those two gaps and
+        // confirms them missing without triggering a false unverifiable retry.
+        var segments = Enumerable.Range(0, 128).Select(i => $"s{i}").ToArray();
+        var waveTwoGaps = new HashSet<string> { "s1", "s2" };
+        var primaryA = new VerdictStatClient(
+            (segmentId, _) => waveTwoGaps.Contains(segmentId) ? StatAnswer.Missing : StatAnswer.Found);
+        var primaryB = new VerdictStatClient((_, _) => StatAnswer.Missing);
+        using var client = CreateClient([
+            Provider(primaryA, "primary-a", maxConnections: 8),
+            Provider(primaryB, "primary-b", maxConnections: 8),
+        ]);
+
+        var exception = await Assert.ThrowsAsync<UsenetHealthQualificationException>(() =>
+            client.CheckAllSegmentsPipelinedAsync(
+                    segments, depth: 32, fallbackConcurrency: 8, null, CancellationToken.None)
+                .WaitAsync(TestTimeout));
+
+        Assert.Equal(128, exception.SampleSize);
+        Assert.Equal(126, exception.AggregateCoverage);
+        Assert.Equal([8, 2], primaryB.BatchSizes);
+    }
+
+    [Fact]
+    public async Task WaveTwoGapCanStillBeRescuedBySkippedZeroCoveragePrimary()
+    {
+        var segments = Enumerable.Range(0, 128).Select(i => $"s{i}").ToArray();
+        var waveTwoGaps = new HashSet<string> { "s1", "s2" };
+        var primaryA = new VerdictStatClient(
+            (segmentId, _) => waveTwoGaps.Contains(segmentId) ? StatAnswer.Missing : StatAnswer.Found);
+        var primaryB = new VerdictStatClient(
+            (segmentId, _) => waveTwoGaps.Contains(segmentId) ? StatAnswer.Found : StatAnswer.Missing);
+        using var client = CreateClient([
+            Provider(primaryA, "primary-a", maxConnections: 8),
+            Provider(primaryB, "primary-b", maxConnections: 8),
+        ]);
+
+        await client.CheckAllSegmentsPipelinedAsync(
+                segments, depth: 32, fallbackConcurrency: 8, null, CancellationToken.None)
+            .WaitAsync(TestTimeout);
+
+        Assert.Equal([8, 2], primaryB.BatchSizes);
+    }
+
+    [Fact]
+    public async Task QualifyHealthCheckAsyncInvokesCanaryPassedOnlyWhenCanarySucceeds()
+    {
+        var segments = Enumerable.Range(0, 128).Select(i => $"s{i}").ToArray();
+
+        // Dead release: canary fails and onCanaryPassed never fires.
+        var deadCalls = 0;
+        using (var deadClient = CreateClient([
+                   Provider(new VerdictStatClient((_, _) => StatAnswer.Missing), "dead-1", maxConnections: 8),
+                   Provider(new VerdictStatClient((_, _) => StatAnswer.Missing), "dead-2", maxConnections: 8),
+               ]))
+        {
+            await Assert.ThrowsAsync<UsenetHealthQualificationException>(() =>
+                deadClient.QualifyHealthCheckAsync(
+                        segments, depth: 32, fallbackConcurrency: 8, CancellationToken.None,
+                        onCanaryPassed: () => Interlocked.Increment(ref deadCalls))
+                    .WaitAsync(TestTimeout));
+        }
+        Assert.Equal(0, deadCalls);
+
+        // Healthy release: canary passes and fires onCanaryPassed once.
+        var healthyCalls = 0;
+        using (var healthyClient = CreateClient([
+                   Provider(new VerdictStatClient((_, _) => StatAnswer.Found), "ok-1", maxConnections: 8),
+                   Provider(new VerdictStatClient((_, _) => StatAnswer.Found), "ok-2", maxConnections: 8),
+               ]))
+        {
+            await healthyClient.QualifyHealthCheckAsync(
+                    segments, depth: 32, fallbackConcurrency: 8, CancellationToken.None,
+                    onCanaryPassed: () => Interlocked.Increment(ref healthyCalls))
+                .WaitAsync(TestTimeout);
+        }
+        Assert.Equal(1, healthyCalls);
     }
 
     private static MultiProviderNntpClient CreateClient(

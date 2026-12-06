@@ -244,17 +244,23 @@ public class QueueItemProcessor(
                 configManager.GetHealthPipeliningLanes())
             : configManager.GetHealthCheckConnections();
         using var healthConnectionWarmupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        Task healthConnectionWarmupTask = connectionWarmer is not null
-            ? PrewarmHealthConnectionsDuringPrepAsync(
+        Task healthConnectionWarmupTask = Task.CompletedTask;
+        var healthPrewarmStarted = 0;
+        void StartHealthPrewarm()
+        {
+            if (connectionWarmer is null || Interlocked.Exchange(ref healthPrewarmStarted, 1) != 0)
+                return;
+            healthConnectionWarmupTask = PrewarmHealthConnectionsDuringPrepAsync(
                 connectionWarmer, healthConnectionDemand, queueItem,
-                healthConnectionWarmupCts.Token)
-            : Task.CompletedTask;
+                healthConnectionWarmupCts.Token);
+        }
         await using var healthWarmupLifetime = new HealthWarmupLifetime(
             healthConnectionWarmupCts,
             () => healthConnectionWarmupTask,
             queueItem.JobName);
 
-        // read the nzb document while dedicated health pools validate in parallel
+        // read the nzb document first (~ms) so we can decide whether to gate
+        // health connection prewarm behind the 8-article canary wave
         var nzb = await NzbDocument.LoadAsync(queueNzbStream).ConfigureAwait(false);
         var nzbFiles = nzb.Files.Where(x => x.Segments.Count > 0).ToList();
 
@@ -268,15 +274,11 @@ public class QueueItemProcessor(
                                                             configManager.IsHealthProviderQualificationEnabled()
             ? SelectHealthPrimeSegmentIds(nzbFiles, HealthAdmissionSegmentCount, configManager.GetBlocklistedFiles())
             : [];
-        IReadOnlyList<string> healthPrimeSegmentIds = healthAdmissionSegmentIds.Count > 0
-            ? healthAdmissionSegmentIds.Take(HealthPrimeSegmentCount).ToArray()
-            : shouldCheckHealth && configManager.IsHealthPipeliningEnabled()
-                ? SelectHealthPrimeSegmentIds(nzbFiles, HealthPrimeSegmentCount, configManager.GetBlocklistedFiles())
-                : [];
-        var healthPrimeDepth = Math.Min(
-            HealthPrimeSegmentCount, configManager.GetHealthPipeliningDepth());
         QueueHealthQualification? healthQualification = null;
-        if (connectionWarmer is not null && healthAdmissionSegmentIds.Count > 0)
+        // Only run pre-prep qualification when the NZB has at least one full
+        // qualification sample (128 segments); smaller NZBs bypass BulkStatPlan
+        // and would otherwise get fully STAT-checked twice (before and after prep).
+        if (connectionWarmer is not null && healthAdmissionSegmentIds.Count >= HealthAdmissionSegmentCount)
         {
             // Qualification has no meaningful percentage: every provider probes
             // the same bounded sample and completion order is intentionally
@@ -290,23 +292,6 @@ public class QueueItemProcessor(
                     "queue-stage nzo={NzoId} job={JobName} stage=health-qualification start " +
                     "sample={Sample} order=before-prep",
                     queueItem.Id, queueItem.JobName, healthAdmissionSegmentIds.Count);
-                if (!healthConnectionWarmupTask.IsCompleted)
-                {
-                    var graceTask = Task.Delay(DefaultHealthWarmupHandoffGrace, ct);
-                    if (await Task.WhenAny(healthConnectionWarmupTask, graceTask).ConfigureAwait(false) !=
-                        healthConnectionWarmupTask)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        Log.Information(
-                            "queue-stage nzo={NzoId} job={JobName} " +
-                            "stage=health-qualification-warmup handoff=concurrent graceMs={GraceMs}",
-                            queueItem.Id, queueItem.JobName,
-                            DefaultHealthWarmupHandoffGrace.TotalMilliseconds);
-                    }
-                }
-
-                if (healthConnectionWarmupTask.IsCompleted)
-                    await healthConnectionWarmupTask.ConfigureAwait(false);
 
                 var healthPipelineDepth = configManager.GetHealthPipeliningDepth();
                 var healthPipelineLanes = Math.Min(
@@ -316,8 +301,12 @@ public class QueueItemProcessor(
                         healthAdmissionSegmentIds,
                         healthPipelineDepth,
                         healthPipelineLanes,
-                        ct)
+                        ct,
+                        onCanaryPassed: StartHealthPrewarm)
                     .ConfigureAwait(false);
+                // If qualification bypassed probing (e.g., single healthy provider),
+                // start prewarm now before prep begins.
+                StartHealthPrewarm();
                 Log.Information(
                     "queue-stage nzo={NzoId} job={JobName} stage=health-qualification done " +
                     "sample={Sample} ms={ElapsedMs}",
@@ -345,6 +334,10 @@ public class QueueItemProcessor(
                     HealthQualificationMs: _healthQualificationDurationMs.Value));
                 healthProgress.Report(null);
             }
+        }
+        else
+        {
+            StartHealthPrewarm();
         }
 
         List<string> articlesToCheck = [];
@@ -387,19 +380,18 @@ public class QueueItemProcessor(
                 configManager.IsHealthPipeliningEnabled() ? healthPipelineDepth : 1,
                 configManager.IsHealthPipeliningEnabled() ? healthPipelineLanes : healthCheckConcurrency);
             healthTimer = Stopwatch.StartNew();
-            if (connectionWarmer is not null)
+            if (connectionWarmer is not null && healthQualification?.State is null)
             {
-                // Preparation is finished. Warm and prime primary sockets only
-                // now, so STAT priming cannot compete with archive BODY reads.
-                // Keep any dedicated warmup already in flight instead of duplicating it.
+                // Pre-prep qualification did not run (for example, obfuscated
+                // filenames). Establish primary sockets without issuing a
+                // redundant STAT primer that would be aborted on handoff.
                 healthConnectionWarmupTask = Task.WhenAll(
                     healthConnectionWarmupTask.IsCompleted
                         ? PrewarmHealthConnectionsDuringPrepAsync(
                             connectionWarmer, healthConnectionDemand, queueItem, healthConnectionWarmupCts.Token)
                         : healthConnectionWarmupTask,
                     PrewarmPrimaryHealthConnectionsAfterPrepAsync(
-                        connectionWarmer, healthConnectionDemand, healthPrimeSegmentIds,
-                        healthPrimeDepth,
+                        connectionWarmer, healthConnectionDemand,
                         queueItem, healthConnectionWarmupCts.Token));
             }
             var healthWorkTask = RunHealthCheckAfterWarmupAsync(
@@ -407,7 +399,7 @@ public class QueueItemProcessor(
                 healthConnectionWarmupCts,
                 ct,
                 () => configManager.IsHealthPipeliningEnabled()
-                    ? healthQualification is not null && connectionWarmer is not null
+                    ? healthQualification?.State is not null && connectionWarmer is not null
                         ? connectionWarmer.CheckAllSegmentsPipelinedAfterQualificationAsync(
                             healthQualification,
                             articlesToCheck,
@@ -568,7 +560,7 @@ public class QueueItemProcessor(
         // step 2b -- per-file processing for everything else (and for the
         // rar group when lazy mounting was skipped or unsupported).
         var skipRarGroup = lazyRarResult is not null;
-        var fileProcessors = GetFileProcessors(fileInfos, archivePassword, skipRarGroup).ToList();
+        var fileProcessors = GetFileProcessors(fileInfos, archivePassword, skipRarGroup, out var networkProcessorCount).ToList();
         var part2Progress = progress
             .Offset(50)
             .Scale(50, 100)
@@ -581,11 +573,10 @@ public class QueueItemProcessor(
             articlesToCheck = GetRequiredHealthSegmentIds(fileInfos, configManager.GetBlocklistedFiles());
 
         // File processors and full health checks share provider pools. Wait for
-        // all processor preparation to finish before starting the STAT workload;
-        // otherwise even one processor wave can starve both workloads and trip
-        // provider timeouts.
+        // processors that actually require NNTP work before starting STAT;
+        // metadata-only FileProcessors whose sizes are already known do no I/O.
         var deferHealthCheck = shouldCheckHealth && healthCheckTask is null &&
-            ShouldDeferHealthCheck(fileProcessors.Count, processorConcurrency);
+            ShouldDeferHealthCheck(networkProcessorCount, processorConcurrency);
 
         if (shouldCheckHealth && healthCheckTask is null && !deferHealthCheck)
             StartHealthCheck("processors");
@@ -652,7 +643,10 @@ public class QueueItemProcessor(
             try
             {
                 var completeParts = await CachedRarHeaderWarmup.CompleteAfterHealthAsync(
-                    healthCheckTask, cachedRarWarmup, ct).ConfigureAwait(false);
+                    healthCheckTask,
+                    cachedRarWarmup,
+                    ct,
+                    CachedRarHeaderWarmup.DefaultPostHealthEvidenceGrace).ConfigureAwait(false);
                 if (lazyRarResult is not null) lazyRarResult.CompleteFileParts = completeParts;
                 checkedFullHealth = true;
                 _fullHealthVerified = true;
@@ -895,8 +889,6 @@ public class QueueItemProcessor(
     private static async Task PrewarmPrimaryHealthConnectionsAfterPrepAsync(
         IQueueConnectionWarmer connectionWarmer,
         int connectionDemand,
-        IReadOnlyList<string> primeSegmentIds,
-        int primeDepth,
         QueueItem queueItem,
         CancellationToken cancellationToken)
     {
@@ -910,19 +902,6 @@ public class QueueItemProcessor(
                 .ConfigureAwait(false);
             Log.Information(
                 "queue-stage nzo={NzoId} job={JobName} stage=primary-health-prewarm done ms={ElapsedMs}",
-                queueItem.Id, queueItem.JobName, timer.ElapsedMilliseconds);
-            if (primeSegmentIds.Count == 0 || cancellationToken.IsCancellationRequested) return;
-
-            timer.Restart();
-            Log.Information(
-                "queue-stage nzo={NzoId} job={JobName} stage=primary-health-prime start " +
-                "segments={Segments} depth={Depth}",
-                queueItem.Id, queueItem.JobName, primeSegmentIds.Count, primeDepth);
-            await connectionWarmer.PrimePrimaryHealthCheckAsync(
-                    primeSegmentIds, primeDepth, cancellationToken)
-                .ConfigureAwait(false);
-            Log.Information(
-                "queue-stage nzo={NzoId} job={JobName} stage=primary-health-prime done ms={ElapsedMs}",
                 queueItem.Id, queueItem.JobName, timer.ElapsedMilliseconds);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -985,13 +964,16 @@ public class QueueItemProcessor(
         return result;
     }
 
-    private IEnumerable<Func<CancellationToken, BaseProcessor>> GetFileProcessors
+    private List<Func<CancellationToken, BaseProcessor>> GetFileProcessors
     (
         List<GetFileInfosStep.FileInfo> fileInfos,
         string? archivePassword,
-        bool skipRarGroup = false
+        bool skipRarGroup,
+        out int networkProcessorCount
     )
     {
+        var processors = new List<Func<CancellationToken, BaseProcessor>>();
+        networkProcessorCount = 0;
         var blocklistedFiles = configManager.GetBlocklistedFiles();
         var groups = fileInfos
             .GroupBy(GetGroupName);
@@ -1000,24 +982,38 @@ public class QueueItemProcessor(
         {
             if (group.Key == "7z")
                 foreach (var archive in GroupMultipartFiles(group))
-                    yield return processorToken => new SevenZipProcessor(archive, usenetClient, configManager, archivePassword, processorToken);
+                {
+                    networkProcessorCount++;
+                    processors.Add(processorToken => new SevenZipProcessor(archive, usenetClient, configManager, archivePassword, processorToken));
+                }
 
             else if (group.Key == "rar")
             {
                 if (skipRarGroup) continue;
                 foreach (var fileInfo in group)
-                    yield return processorToken => new RarProcessor(fileInfo, usenetClient, archivePassword, processorToken);
+                {
+                    networkProcessorCount++;
+                    processors.Add(processorToken => new RarProcessor(fileInfo, usenetClient, archivePassword, processorToken));
+                }
             }
 
             else if (group.Key == "multipart-mkv")
                 foreach (var video in GroupMultipartFiles(group))
-                    yield return processorToken => new MultipartMkvProcessor(video, usenetClient, processorToken, configManager.GetMaxQueueConnections());
+                {
+                    if (video.Any(file => !file.FileSize.HasValue)) networkProcessorCount++;
+                    processors.Add(processorToken => new MultipartMkvProcessor(video, usenetClient, processorToken, configManager.GetMaxQueueConnections()));
+                }
 
             else if (group.Key == "other")
                 foreach (var fileInfo in group)
                     if (ShouldProcessNonArchiveFile(fileInfo.FileName, blocklistedFiles))
-                        yield return processorToken => new FileProcessor(fileInfo, usenetClient, processorToken);
+                    {
+                        if (!fileInfo.FileSize.HasValue) networkProcessorCount++;
+                        processors.Add(processorToken => new FileProcessor(fileInfo, usenetClient, processorToken));
+                    }
         }
+
+        return processors;
     }
 
     internal static IEnumerable<List<GetFileInfosStep.FileInfo>> GroupMultipartFiles(

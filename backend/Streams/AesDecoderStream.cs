@@ -4,7 +4,7 @@ using NzbWebDAV.Services;
 
 namespace NzbWebDAV.Streams
 {
-    internal sealed class AesDecoderStream : Stream
+    internal sealed class AesDecoderStream : Stream, IPlaybackRangeHintStream
     {
         private readonly Stream _mStream;
         private Aes _aes; // keep Aes alive for transform lifetime
@@ -235,6 +235,21 @@ namespace NzbWebDAV.Streams
             }
 
             return totalCopied;
+        }
+
+        public void SetReadBudget(long? maxBytes)
+        {
+            if (_mStream is not IPlaybackRangeHintStream hint) return;
+            if (maxBytes is not { } b)
+            {
+                hint.SetReadBudget(null);
+                return;
+            }
+
+            // Include headroom for CBC previous-block IV read and block-boundary alignment.
+            const long overhead = BlockSize * 3;
+            var padded = b > long.MaxValue - overhead ? long.MaxValue : Math.Max(0L, b) + overhead;
+            hint.SetReadBudget(padded);
         }
 
         public override void SetLength(long value) => throw new NotImplementedException();

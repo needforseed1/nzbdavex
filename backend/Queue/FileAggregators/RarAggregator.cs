@@ -61,12 +61,11 @@ public class RarAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, b
             type: DavItem.ItemType.UsenetFile,
             subType: DavItem.ItemSubType.MultipartFile,
             releaseDate: result.ReleaseDate,
-            // Lazy mounts skip the per-part health check entirely; mark
-            // unchecked so the background health-check sweep covers them.
-            lastHealthCheck: null,
+            lastHealthCheck: checkedFullHealth ? DateTimeOffset.UtcNow : null,
             historyItemId: MountDirectory.HistoryItemId,
             fileBlobId: davMultipartFile.Id,
-            nzbBlobId: MountDirectory.HistoryItemId
+            nzbBlobId: MountDirectory.HistoryItemId,
+            healthRecheckIntervalDays: healthRecheckIntervalDays
         );
 
         dbClient.Ctx.Items.Add(davItem);

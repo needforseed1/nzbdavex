@@ -47,6 +47,8 @@ public class MultiProviderNntpClient(
     }
 
     private const int HealthPrimeConnectionLimitPerProvider = 4;
+    private const int BulkStatCanarySize = 8;
+    private const int BulkStatCanaryLaneLimit = 8;
     private const int BulkStatProbeSize = 128;
     private const int BulkStatProbeThreshold = 128;
     private const int BulkStatProbeLaneLimit = 4;
@@ -66,7 +68,6 @@ public class MultiProviderNntpClient(
     // demoting a provider mid-run; see BulkStatPlan.RecordAttempt.
     private const double PartialStatMinimumCoverage = 0.50;
     private static readonly TimeSpan BulkStatProbeJoinWindow = TimeSpan.FromMilliseconds(100);
-    private static readonly TimeSpan BulkStatProbeCapacitySettleWindow = TimeSpan.Zero;
     private static readonly TimeSpan BulkStatProbeTimeout = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan DefaultProviderAttemptTimeout = TimeSpan.FromSeconds(5);
     // Silence, not slowness. A body that keeps delivering bytes is left alone
@@ -983,7 +984,7 @@ public class MultiProviderNntpClient(
                             provider.Id, provider.Host, playbackSegmentId,
                             "missing", providerStopwatch.ElapsedMilliseconds);
                     RecordFetch(provider.Id, SegmentFetch.FetchStatus.Missing,
-                        providerStopwatch.ElapsedMilliseconds, i);
+                        providerStopwatch.ElapsedMilliseconds, priorMisses?.Count ?? 0);
                     (priorMisses ??= new()).Add((provider.Id, SegmentFetch.FetchStatus.Missing));
                     continue;
                 }
@@ -999,6 +1000,7 @@ public class MultiProviderNntpClient(
                     result is UsenetDecodedBodyResponse or UsenetDecodedArticleResponse &&
                     result.ResponseType is UsenetResponseType.ArticleRetrievedBodyFollows
                         or UsenetResponseType.ArticleRetrievedHeadAndBodyFollow;
+                var priorFailureCount = priorMisses?.Count ?? 0;
                 Action? onBodyCompleted = null;
                 Action<Exception, long>? onBodyFailure = null;
 
@@ -1014,7 +1016,7 @@ public class MultiProviderNntpClient(
                             playbackSegmentId,
                             returnedArticle ? "rescued" : "missing",
                             providerStopwatch.ElapsedMilliseconds);
-                    if (returnedArticle && i > 0 && playbackSegmentId is not null)
+                    if (returnedArticle && priorFailureCount > 0 && playbackSegmentId is not null)
                         playback?.RecordFallbackRescue(
                             provider.Host,
                             playbackSegmentId,
@@ -1029,8 +1031,8 @@ public class MultiProviderNntpClient(
                     if (playback is null)
                     {
                         usageTracker.RecordSuccess(provider.Id);
-                        RecordFetch(provider.Id, SegmentFetch.FetchStatus.Ok, responseMs, i);
-                        if (i > 0)
+                        RecordFetch(provider.Id, SegmentFetch.FetchStatus.Ok, responseMs, priorFailureCount);
+                        if (priorFailureCount > 0)
                         {
                             usageTracker.RecordFailoverSave();
                             RecordFailoverMisses(priorMisses, rescuer: provider.Id);
@@ -1048,7 +1050,7 @@ public class MultiProviderNntpClient(
                                     provider.Id,
                                     SegmentFetch.FetchStatus.Ok,
                                     responseMs + bodyTimer.ElapsedMilliseconds,
-                                    i);
+                                    priorFailureCount);
                                 if (isPlaybackBackupAttempt)
                                     playback.RecordBackupOutcome(
                                         provider.Id,
@@ -1056,7 +1058,7 @@ public class MultiProviderNntpClient(
                                         playbackSegmentId,
                                         "rescued",
                                         responseMs + bodyTimer.ElapsedMilliseconds);
-                                if (i > 0 && playbackSegmentId is not null)
+                                if (priorFailureCount > 0 && playbackSegmentId is not null)
                                 {
                                     playback.RecordFallbackRescue(
                                         provider.Host,
@@ -1084,7 +1086,7 @@ public class MultiProviderNntpClient(
                                     provider.Id,
                                     status,
                                     responseMs + bodyTimer.ElapsedMilliseconds,
-                                    i);
+                                    priorFailureCount);
                                 if (isPlaybackBackupAttempt)
                                     playback.RecordBackupOutcome(
                                         provider.Id,
@@ -1108,9 +1110,11 @@ public class MultiProviderNntpClient(
                 }
                 else
                 {
+                    // STAT checks do not transfer article bodies or emit FailoverMisses; keep
+                    // Retries at 0 so health checks do not inflate FailoverSaves.
                     RecordFetch(provider.Id, statOperation && result.ResponseType == UsenetResponseType.ArticleExists
                             ? SegmentFetch.FetchStatus.Ok : SegmentFetch.FetchStatus.Missing,
-                        providerStopwatch.ElapsedMilliseconds, i);
+                        providerStopwatch.ElapsedMilliseconds, retries: 0);
                 }
 
                 result = PreserveCallerCancellationForStreamingResult(
@@ -1118,7 +1122,7 @@ public class MultiProviderNntpClient(
                     // Queue downloads tolerate a slow body; a playback read cannot,
                     // because one wedged socket starves the whole stream.
                     playback is null ? null : BodyProgressInactivityTimeout,
-                    playbackArticleRead ? AbandonedBodyDrainGrace : null,
+                    playbackArticleRead || prepFallback is not null ? AbandonedBodyDrainGrace : null,
                     onBodyCompleted,
                     onBodyFailure,
                     provider.Id,
@@ -1151,6 +1155,8 @@ public class MultiProviderNntpClient(
             {
                 providerStopwatch.Stop();
                 providerCheckIncomplete = true;
+                if (phaseSplitFallback)
+                    prepFallback!.RecordTimeout(provider);
                 var operationDescription = checkingPrepAvailability
                     ? "preparation availability check"
                     : prepFallback is not null
@@ -1160,7 +1166,7 @@ public class MultiProviderNntpClient(
                     $"Provider {provider.Host} did not answer the {operationDescription} within " +
                     $"{attemptTimeout.TotalSeconds:0.#} seconds.", e);
                 RecordFetch(provider.Id, SegmentFetch.FetchStatus.Timeout,
-                    providerStopwatch.ElapsedMilliseconds, i);
+                    providerStopwatch.ElapsedMilliseconds, priorMisses?.Count ?? 0);
                 if (isPlaybackBackupAttempt)
                     playback?.RecordBackupOutcome(
                         provider.Id, provider.Host, playbackSegmentId,
@@ -1191,7 +1197,7 @@ public class MultiProviderNntpClient(
                         continue;
                     }
                 }
-                RecordFetch(provider.Id, reason, providerStopwatch.ElapsedMilliseconds, i);
+                RecordFetch(provider.Id, reason, providerStopwatch.ElapsedMilliseconds, priorMisses?.Count ?? 0);
                 if (isPlaybackBackupAttempt)
                     playback?.RecordBackupOutcome(
                         provider.Id, provider.Host, playbackSegmentId,
@@ -1357,14 +1363,15 @@ public class MultiProviderNntpClient(
                 {
                     Stream = new LifetimeYencStream(
                         body.Stream,
-                        CombineLifetimes(attemptCts, accompanyingLifetime),
+                        attemptCts,
                         bodyProgressTimeout,
                         OnStall,
                         onBodyCompleted,
                         onBodyFailure,
                         providerId,
                         providerHost,
-                        abandonedDrainGrace),
+                        abandonedDrainGrace,
+                        immediateLifetime: accompanyingLifetime),
                 });
             case UsenetDecodedArticleResponse article when article.Stream is not null:
                 attemptCts.CancelAfter(Timeout.InfiniteTimeSpan);
@@ -1373,36 +1380,20 @@ public class MultiProviderNntpClient(
                 {
                     Stream = new LifetimeYencStream(
                         article.Stream,
-                        CombineLifetimes(attemptCts, accompanyingLifetime),
+                        attemptCts,
                         bodyProgressTimeout,
                         OnStall,
                         onBodyCompleted,
                         onBodyFailure,
                         providerId,
                         providerHost,
-                        abandonedDrainGrace),
+                        abandonedDrainGrace,
+                        immediateLifetime: accompanyingLifetime),
                 });
             default:
                 return result;
         }
     }
-
-    private static IDisposable CombineLifetimes(
-        ContextualCancellationTokenSource attemptCts,
-        IDisposable? accompanyingLifetime) =>
-        accompanyingLifetime is null
-            ? attemptCts
-            : new ScopeReleaser(() =>
-            {
-                try
-                {
-                    attemptCts.Dispose();
-                }
-                finally
-                {
-                    accompanyingLifetime.Dispose();
-                }
-            });
 
     private static SegmentFetch.FetchStatus ClassifyException(Exception ex)
     {
@@ -2116,6 +2107,27 @@ public class MultiProviderNntpClient(
         return replacement;
     }
 
+    public override async Task<IReadOnlyList<string>> CheckSegmentsCollectMissingPipelinedAsync(
+        IReadOnlyList<string> segmentIds,
+        int depth,
+        CancellationToken cancellationToken)
+    {
+        if (segmentIds.Count == 0) return [];
+        var previousCollector = VerdictCollectorContext.Value;
+        VerdictCollectorContext.Value = new StatVerdictCollector(
+            this, SelectStatEligibleProviders(cancellationToken));
+        try
+        {
+            return await base.CheckSegmentsCollectMissingPipelinedAsync(
+                    segmentIds, depth, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            VerdictCollectorContext.Value = previousCollector;
+        }
+    }
+
     public override Task CheckAllSegmentsPipelinedAsync(
         IReadOnlyList<string> segmentIds,
         int depth,
@@ -2168,7 +2180,8 @@ public class MultiProviderNntpClient(
         IReadOnlyList<string> segmentIds,
         int depth,
         int fallbackConcurrency,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? onCanaryPassed = null)
     {
         // Qualification can fail before the tracked bulk pass begins. Open the
         // snapshot here so its provider probe summaries still reach Watchdog.
@@ -2181,7 +2194,8 @@ public class MultiProviderNntpClient(
                 cancellationToken,
                 qualifyProviders: true,
                 reusablePlan: null,
-                connectionAllocationMode: HealthConnectionAllocationMode.PreserveWarmup)
+                connectionAllocationMode: HealthConnectionAllocationMode.PreserveWarmup,
+                onCanaryPassed: onCanaryPassed)
             .ConfigureAwait(false);
         return plan is null
             ? QueueHealthQualification.None
@@ -2215,7 +2229,8 @@ public class MultiProviderNntpClient(
         CancellationToken cancellationToken,
         bool qualifyProviders,
         BulkStatPlan? reusablePlan,
-        HealthConnectionAllocationMode connectionAllocationMode)
+        HealthConnectionAllocationMode connectionAllocationMode,
+        Action? onCanaryPassed = null)
     {
         // One verdict collector per operation: a segment may only be confirmed
         // missing when every provider in this snapshot answered "missing".
@@ -2226,7 +2241,7 @@ public class MultiProviderNntpClient(
         {
             return await CheckAllSegmentsPipelinedWithCollectorAsync(
                 segmentIds, depth, fallbackConcurrency, progress, cancellationToken,
-                qualifyProviders, reusablePlan, connectionAllocationMode).ConfigureAwait(false);
+                qualifyProviders, reusablePlan, connectionAllocationMode, onCanaryPassed).ConfigureAwait(false);
         }
         finally
         {
@@ -2242,7 +2257,8 @@ public class MultiProviderNntpClient(
         CancellationToken cancellationToken,
         bool qualifyProviders,
         BulkStatPlan? reusablePlan,
-        HealthConnectionAllocationMode connectionAllocationMode)
+        HealthConnectionAllocationMode connectionAllocationMode,
+        Action? onCanaryPassed = null)
     {
         if (segmentIds.Count < BulkStatProbeThreshold || fallbackConcurrency <= 1)
         {
@@ -2272,7 +2288,7 @@ public class MultiProviderNntpClient(
             {
                 qualification = qualifyProviders
                     ? await QualifyBulkStatProvidersAsync(
-                            segmentIds, depth, fallbackConcurrency, cancellationToken)
+                            segmentIds, depth, fallbackConcurrency, cancellationToken, onCanaryPassed)
                         .ConfigureAwait(false)
                     : CreateUnqualifiedBulkStatPlan(segmentIds.Count, cancellationToken);
             }
@@ -2344,6 +2360,7 @@ public class MultiProviderNntpClient(
             .Select(provider => new BulkStatProbe(
                 provider,
                 Exists: [],
+                Answered: [],
                 Received: 0,
                 Found: 0,
                 Missing: 0,
@@ -2382,7 +2399,8 @@ public class MultiProviderNntpClient(
         IReadOnlyList<string> segmentIds,
         int depth,
         int connectionDemand,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? onCanaryPassed = null)
     {
         List<MultiConnectionNntpClient> candidates;
         lock (_selectLock)
@@ -2407,17 +2425,126 @@ public class MultiProviderNntpClient(
 
         var sampleIndexes = SelectProbeIndexes(segmentIds.Count, BulkStatProbeSize);
         var sample = sampleIndexes.Select(index => segmentIds[index]).ToArray();
+        var canaryPositions = SelectProbeIndexes(sample.Length, BulkStatCanarySize);
+        var canaryPositionSet = canaryPositions.ToHashSet();
+        var remainingPositions = Enumerable.Range(0, sample.Length)
+            .Where(position => !canaryPositionSet.Contains(position))
+            .ToArray();
+        var canarySample = canaryPositions.Select(position => sample[position]).ToArray();
+        var remainingSample = remainingPositions.Select(position => sample[position]).ToArray();
+
         var qualificationTimer = Stopwatch.StartNew();
-        var pendingProbes = probeCandidates
-            .Select(provider => ProbeStatProviderWithRetryAsync(
-                provider, sample, depth, provider.IsTripped, cancellationToken))
-            .ToList();
-        var probes = new List<BulkStatProbe>(pendingProbes.Count);
-        var endedEarly = false;
         var capacityTarget = Math.Min(
             Math.Max(1, connectionDemand),
             ApplicationConnectionLimit);
 
+        // Wave 1: probe a small canary subset across up to 8 lanes per provider
+        // so dead releases fail in ~0.5-1.1 s even on slow-430 backends, without
+        // aborting pipelined sockets mid-batch.
+        var pendingCanaryProbes = probeCandidates
+            .Select(provider => ProbeStatProviderWithRetryAsync(
+                provider, canarySample, depth, provider.IsTripped,
+                BulkStatCanaryLaneLimit, cancellationToken))
+            .ToList();
+        var canaryProbes = new List<BulkStatProbe>(pendingCanaryProbes.Count);
+
+        while (pendingCanaryProbes.Count > 0)
+        {
+            var completedTask = await Task.WhenAny(pendingCanaryProbes).ConfigureAwait(false);
+            pendingCanaryProbes.Remove(completedTask);
+            var completedProbe = await completedTask.ConfigureAwait(false);
+            canaryProbes.Add(completedProbe);
+
+            if (GetAggregateCoverage(
+                    canaryProbes.Where(probe => probe.Success), canarySample.Length) == canarySample.Length)
+            {
+                await CollectCompletedTasksAsync(pendingCanaryProbes, canaryProbes).ConfigureAwait(false);
+                break;
+            }
+        }
+
+        var backupCanaryByProvider = new Dictionary<MultiConnectionNntpClient, BulkStatProbe>();
+        var canaryCoverage = GetAggregateCoverage(canaryProbes, canarySample.Length);
+        if (canaryCoverage < canarySample.Length)
+        {
+            var backupCanaryProbes = await Task.WhenAll(candidates
+                    .Where(provider => provider.ProviderType == ProviderType.BackupOnly)
+                    .Select(provider => ProbeBackupStatProviderAsync(
+                        provider, canarySample, depth, cancellationToken)))
+                .ConfigureAwait(false);
+            foreach (var backupProbe in backupCanaryProbes)
+            {
+                canaryProbes.Add(backupProbe);
+                backupCanaryByProvider[backupProbe.Provider] = backupProbe;
+            }
+            canaryCoverage = GetAggregateCoverage(canaryProbes, canarySample.Length);
+            if (canaryCoverage < canarySample.Length)
+            {
+                foreach (var probe in canaryProbes)
+                    LogBulkStatProbe(probe, canarySample.Length);
+
+                var canarySuccessful = canaryProbes.Where(x => x.Success).ToList();
+                var canaryBestCoverage = canaryProbes.Count == 0 ? 0 : canaryProbes.Max(x => x.Found);
+                var canaryPreferred = SelectPreferredStatProviders(canarySuccessful);
+                var failedCanaryPlan = new BulkStatPlan(this, canaryProbes, canaryPreferred);
+                Log.Information(
+                    "health-stat plan sample={Sample} preferred={Preferred} " +
+                    "bestProviderCoverage={BestCoverage}/{Sample} aggregateCoverage={AggregateCoverage}/{Sample} " +
+                    "preferredCapacity={PreferredCapacity}/{CapacityTarget} " +
+                    "qualificationMs={QualificationMs} endedEarly=False",
+                    canarySample.Length,
+                    canaryPreferred.Count == 0
+                        ? "default-routing"
+                        : string.Join(',', canaryPreferred.Select(x => x.Host)),
+                    canaryBestCoverage, canarySample.Length, canaryCoverage, canarySample.Length,
+                    canaryPreferred.Sum(provider => provider.MaxConnections), capacityTarget,
+                    qualificationTimer.ElapsedMilliseconds);
+                Log.Warning(
+                    "health-stat fast-fail sample={Sample} reason=incomplete-aggregate-coverage " +
+                    "bestProviderCoverage={BestCoverage} aggregateCoverage={AggregateCoverage} " +
+                    "successfulProbes={SuccessfulProbes}",
+                    canarySample.Length, canaryBestCoverage, canaryCoverage, canarySuccessful.Count);
+                failedCanaryPlan.LogSummary();
+                ThrowQualificationFailure(candidates, canaryProbes, canarySample, canaryCoverage);
+            }
+        }
+
+        // Wave 1 passed (8/8 collective coverage). Allow callers to launch
+        // background health connection prewarm now that the release is viable.
+        onCanaryPassed?.Invoke();
+
+        // Wave 2: probe the remaining 120 articles on providers that had canary
+        // coverage (or are still finishing Wave 1). Providers that cleanly
+        // returned 0/8 skip Wave 2 unless a Wave 2 gap needs confirming.
+        var wave1HasCompleteLiveProvider = canaryProbes.Any(probe =>
+            probe.Success &&
+            IsPrimaryStatProvider(probe.Provider) &&
+            probe.Found == canarySample.Length &&
+            probe.Provider.LiveConnections > 0);
+        var probes = new List<BulkStatProbe>(probeCandidates.Count);
+        var pendingProbes = new List<Task<BulkStatProbe>>(probeCandidates.Count);
+
+        foreach (var canaryProbe in canaryProbes.Where(probe => IsPrimaryStatProvider(probe.Provider)))
+        {
+            if (ShouldSkipWave2Probe(canaryProbe, wave1HasCompleteLiveProvider))
+            {
+                probes.Add(ExpandCanaryProbe(canaryProbe, sample.Length, canaryPositions));
+                continue;
+            }
+
+            pendingProbes.Add(RunWave2AfterCanaryAsync(
+                canaryProbe, remainingSample, depth, sample.Length,
+                canaryPositions, remainingPositions, cancellationToken));
+        }
+
+        foreach (var pendingCanaryTask in pendingCanaryProbes)
+        {
+            pendingProbes.Add(ChainCanaryToWave2Async(
+                pendingCanaryTask, remainingSample, depth, sample.Length,
+                canaryPositions, remainingPositions, wave1HasCompleteLiveProvider, cancellationToken));
+        }
+
+        var endedEarly = false;
         while (pendingProbes.Count > 0)
         {
             var completedTask = await Task.WhenAny(pendingProbes).ConfigureAwait(false);
@@ -2430,82 +2557,77 @@ public class MultiProviderNntpClient(
             if (!hasCompletePrimary) continue;
 
             // Complete collective coverage cannot be beaten. Give similarly fast peers a
-            // brief chance to join the plan. If those completed providers cannot
-            // supply the requested lane capacity, keep accepting completed probes
-            // for a short bounded settle window. This prevents hundreds of lanes
-            // from queueing behind the first small provider set while full-coverage
-            // peers finish probes a few hundred milliseconds later.
-            var settleTimer = Stopwatch.StartNew();
+            // brief chance to join the plan before launching the bulk STAT workload.
             if (pendingProbes.Count > 0)
                 await Task.Delay(BulkStatProbeJoinWindow, cancellationToken).ConfigureAwait(false);
 
-            await CollectCompletedProbesAsync().ConfigureAwait(false);
-            while (pendingProbes.Count > 0 &&
-                   GetPreferredCapacity() < capacityTarget &&
-                   settleTimer.Elapsed < BulkStatProbeCapacitySettleWindow)
-            {
-                var remaining = BulkStatProbeCapacitySettleWindow - settleTimer.Elapsed;
-                if (remaining <= TimeSpan.Zero)
-                    break;
-                var timeoutTask = Task.Delay(remaining, cancellationToken);
-                var completed = await Task.WhenAny(
-                    pendingProbes.Cast<Task>().Append(timeoutTask)).ConfigureAwait(false);
-                if (ReferenceEquals(completed, timeoutTask))
-                {
-                    await timeoutTask.ConfigureAwait(false);
-                    break;
-                }
-
-                var joinedProbe = (Task<BulkStatProbe>)completed;
-                pendingProbes.Remove(joinedProbe);
-                probes.Add(await joinedProbe.ConfigureAwait(false));
-                await CollectCompletedProbesAsync().ConfigureAwait(false);
-            }
+            await CollectCompletedTasksAsync(pendingProbes, probes).ConfigureAwait(false);
 
             endedEarly = pendingProbes.Count > 0;
             break;
+        }
 
-            async Task CollectCompletedProbesAsync()
-            {
-                var joinedProbes = pendingProbes.Where(x => x.IsCompleted).ToList();
-                foreach (var joinedTask in joinedProbes)
-                {
-                    pendingProbes.Remove(joinedTask);
-                    probes.Add(await joinedTask.ConfigureAwait(false));
-                }
-            }
+        foreach (var backupCanary in backupCanaryByProvider.Values)
+            probes.Add(ExpandCanaryProbe(backupCanary, sample.Length, canaryPositions));
 
-            int GetPreferredCapacity() => SelectPreferredStatProviders(
-                    probes.Where(x => x.Success))
-                .Sum(provider => provider.MaxConnections);
+        var aggregateCoverage = GetAggregateCoverage(probes, sample.Length);
+        var backupRescuedWave1 = backupCanaryByProvider.Count > 0;
+        if (aggregateCoverage < sample.Length && !backupRescuedWave1)
+        {
+            // Primaries covered Wave 1, so check any primary that skipped Wave 2
+            // (after 0/8 in Wave 1) on only the uncovered positions before using
+            // BackupOnly or failing.
+            await ProbeSkippedPrimariesForGapsAsync(
+                    probes, sample, canarySample.Length, depth, cancellationToken)
+                .ConfigureAwait(false);
+            aggregateCoverage = GetAggregateCoverage(probes, sample.Length);
         }
 
         foreach (var probe in probes)
+        {
+            if (backupRescuedWave1 && !IsPrimaryStatProvider(probe.Provider))
+                continue;
             LogBulkStatProbe(probe, sample.Length);
+        }
 
         var successful = probes.Where(x => x.Success).ToList();
 
         // Every sampled article must exist somewhere, but no single provider
         // needs to retain the whole release. This is the same collective
         // coverage model used by the full health pass.
-        var aggregateCoverage = GetAggregateCoverage(successful, sample.Length);
         if (aggregateCoverage < sample.Length)
         {
+            var uncoveredPositions = GetUncoveredPositions(probes, sample.Length);
+            var backupGapSample = uncoveredPositions.Select(position => sample[position]).ToArray();
             var backupProbes = await Task.WhenAll(candidates
                     .Where(provider => provider.ProviderType == ProviderType.BackupOnly)
                     .Select(provider => ProbeBackupStatProviderAsync(
-                        provider, sample, depth, cancellationToken)))
+                        provider, backupGapSample, depth, cancellationToken)))
                 .ConfigureAwait(false);
             foreach (var backupProbe in backupProbes)
             {
-                probes.Add(backupProbe);
-                LogBulkStatProbe(backupProbe, sample.Length);
+                var existingIndex = probes.FindIndex(p => p.Provider == backupProbe.Provider);
+                var mergedBackup = existingIndex >= 0
+                    ? MergePositionProbe(probes[existingIndex], backupProbe, uncoveredPositions)
+                    : ExpandPositionProbe(backupProbe, sample.Length, uncoveredPositions);
+                if (existingIndex >= 0) probes[existingIndex] = mergedBackup;
+                else probes.Add(mergedBackup);
+                LogBulkStatProbe(mergedBackup, sample.Length);
+            }
+            aggregateCoverage = GetAggregateCoverage(probes, sample.Length);
+            if (aggregateCoverage < sample.Length && backupRescuedWave1)
+            {
+                // Backup also missed some Wave 2 positions; confirm those specific
+                // gaps on any 0/8 primary that skipped Wave 2 before failing.
+                await ProbeSkippedPrimariesForGapsAsync(
+                        probes, sample, canarySample.Length, depth, cancellationToken)
+                    .ConfigureAwait(false);
+                aggregateCoverage = GetAggregateCoverage(probes, sample.Length);
             }
             successful = probes.Where(x => x.Success).ToList();
-            aggregateCoverage = GetAggregateCoverage(successful, sample.Length);
         }
 
-        var bestCoverage = successful.Count == 0 ? 0 : successful.Max(x => x.Found);
+        var bestCoverage = probes.Count == 0 ? 0 : probes.Max(x => x.Found);
         var preferred = SelectPreferredStatProviders(successful);
         var plan = new BulkStatPlan(this, probes, preferred);
         plan.ObserveLateProbes(pendingProbes, sample.Length, cancellationToken);
@@ -2529,28 +2651,277 @@ public class MultiProviderNntpClient(
                 "successfulProbes={SuccessfulProbes}",
                 sample.Length, bestCoverage, aggregateCoverage, successful.Count);
             plan.LogSummary();
-            var unavailable = candidates
-                .Where(provider => !probes.Any(probe => probe.Provider == provider && probe.Success))
-                .Select(provider => provider.Host)
-                .Distinct()
-                .ToArray();
-            if (unavailable.Length > 0)
-            {
-                var unresolved = sample.Where((_, index) =>
-                    !successful.Any(probe => probe.Exists[index])).ToArray();
-                throw new UsenetArticleUnverifiableException(unresolved, unavailable);
-            }
-            throw new UsenetHealthQualificationException(sample.Length, aggregateCoverage);
+            ThrowQualificationFailure(candidates, probes, sample, aggregateCoverage);
         }
 
         var verified = new HashSet<int>();
         for (var sampleIndex = 0; sampleIndex < sampleIndexes.Count; sampleIndex++)
         {
-            if (successful.Any(probe => probe.Exists[sampleIndex]))
+            if (probes.Any(probe => sampleIndex < probe.Exists.Length && probe.Exists[sampleIndex]))
                 verified.Add(sampleIndexes[sampleIndex]);
         }
 
         return new BulkStatQualification(plan, verified);
+    }
+
+    private async Task ProbeSkippedPrimariesForGapsAsync(
+        List<BulkStatProbe> probes,
+        IReadOnlyList<string> sample,
+        int canarySampleLength,
+        int depth,
+        CancellationToken cancellationToken)
+    {
+        var uncoveredPositions = GetUncoveredPositions(probes, sample.Count);
+        if (uncoveredPositions.Length == 0) return;
+
+        var gapSample = uncoveredPositions.Select(position => sample[position]).ToArray();
+        var skippedPrimaries = probes
+            .Where(probe => IsPrimaryStatProvider(probe.Provider) &&
+                            probe.Success &&
+                            probe.Received == canarySampleLength &&
+                            uncoveredPositions.Any(position => !probe.Answered[position]))
+            .ToList();
+        if (skippedPrimaries.Count == 0) return;
+
+        var gapProbes = await Task.WhenAll(skippedPrimaries.Select(probe =>
+                ProbeStatProviderWithRetryAsync(
+                    probe.Provider, gapSample, depth, probe.Provider.IsTripped,
+                    BulkStatCanaryLaneLimit, cancellationToken)))
+            .ConfigureAwait(false);
+        for (var i = 0; i < skippedPrimaries.Count; i++)
+        {
+            var merged = MergePositionProbe(
+                skippedPrimaries[i], gapProbes[i], uncoveredPositions);
+            var replaceIndex = probes.IndexOf(skippedPrimaries[i]);
+            if (replaceIndex >= 0) probes[replaceIndex] = merged;
+        }
+    }
+
+    private static async Task CollectCompletedTasksAsync(
+        List<Task<BulkStatProbe>> pendingTasks,
+        List<BulkStatProbe> destination)
+    {
+        var completed = pendingTasks.Where(x => x.IsCompleted).ToList();
+        foreach (var task in completed)
+        {
+            pendingTasks.Remove(task);
+            destination.Add(await task.ConfigureAwait(false));
+        }
+    }
+
+    private static bool ShouldSkipWave2Probe(
+        BulkStatProbe canaryProbe,
+        bool wave1HasCompleteLiveProvider) =>
+        (canaryProbe.Success && canaryProbe.Found == 0) ||
+        (canaryProbe.Provider.LiveConnections == 0 && wave1HasCompleteLiveProvider);
+
+    private async Task<BulkStatProbe> RunWave2AfterCanaryAsync(
+        BulkStatProbe canaryProbe,
+        IReadOnlyList<string> remainingSample,
+        int depth,
+        int fullSampleLength,
+        IReadOnlyList<int> canaryPositions,
+        IReadOnlyList<int> remainingPositions,
+        CancellationToken cancellationToken)
+    {
+        var remainingProbe = await ProbeStatProviderWithRetryAsync(
+                canaryProbe.Provider, remainingSample, depth, canaryProbe.Provider.IsTripped,
+                BulkStatProbeLaneLimit, cancellationToken)
+            .ConfigureAwait(false);
+        return MergeCanaryAndRemainingProbes(
+            canaryProbe, remainingProbe, fullSampleLength, canaryPositions, remainingPositions);
+    }
+
+    private async Task<BulkStatProbe> ChainCanaryToWave2Async(
+        Task<BulkStatProbe> canaryTask,
+        IReadOnlyList<string> remainingSample,
+        int depth,
+        int fullSampleLength,
+        IReadOnlyList<int> canaryPositions,
+        IReadOnlyList<int> remainingPositions,
+        bool wave1HasCompleteLiveProvider,
+        CancellationToken cancellationToken)
+    {
+        var canaryProbe = await canaryTask.ConfigureAwait(false);
+        if (!canaryProbe.Success || ShouldSkipWave2Probe(canaryProbe, wave1HasCompleteLiveProvider))
+            return ExpandCanaryProbe(canaryProbe, fullSampleLength, canaryPositions);
+
+        return await RunWave2AfterCanaryAsync(
+                canaryProbe, remainingSample, depth, fullSampleLength,
+                canaryPositions, remainingPositions, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private static BulkStatProbe ExpandCanaryProbe(
+        BulkStatProbe canaryProbe,
+        int fullSampleLength,
+        IReadOnlyList<int> canaryPositions) =>
+        ExpandPositionProbe(canaryProbe, fullSampleLength, canaryPositions);
+
+    private static BulkStatProbe ExpandPositionProbe(
+        BulkStatProbe partialProbe,
+        int fullSampleLength,
+        IReadOnlyList<int> positions)
+    {
+        var exists = new bool[fullSampleLength];
+        var answered = new bool[fullSampleLength];
+        for (var i = 0; i < positions.Count && i < partialProbe.Answered.Length; i++)
+        {
+            exists[positions[i]] = partialProbe.Exists[i];
+            answered[positions[i]] = partialProbe.Answered[i];
+        }
+
+        return partialProbe with
+        {
+            Exists = exists,
+            Answered = answered,
+        };
+    }
+
+    private static BulkStatProbe MergeCanaryAndRemainingProbes(
+        BulkStatProbe canaryProbe,
+        BulkStatProbe remainingProbe,
+        int fullSampleLength,
+        IReadOnlyList<int> canaryPositions,
+        IReadOnlyList<int> remainingPositions)
+    {
+        var expandedCanary = ExpandCanaryProbe(canaryProbe, fullSampleLength, canaryPositions);
+        return MergePositionProbe(expandedCanary, remainingProbe, remainingPositions);
+    }
+
+    private static BulkStatProbe MergePositionProbe(
+        BulkStatProbe baseProbe,
+        BulkStatProbe overlayProbe,
+        IReadOnlyList<int> overlayPositions)
+    {
+        var exists = (bool[])baseProbe.Exists.Clone();
+        var answered = (bool[])baseProbe.Answered.Clone();
+        for (var i = 0; i < overlayPositions.Count && i < overlayProbe.Answered.Length; i++)
+        {
+            var target = overlayPositions[i];
+            if (target >= answered.Length) continue;
+            if (overlayProbe.Answered[i])
+            {
+                answered[target] = true;
+                exists[target] = overlayProbe.Exists[i];
+            }
+        }
+
+        var received = answered.Count(a => a);
+        var found = exists.Count(e => e);
+        var missing = received - found;
+        var firstResponseMs = baseProbe.FirstResponseMs >= 0
+            ? baseProbe.FirstResponseMs
+            : overlayProbe.FirstResponseMs;
+        var success = baseProbe.Success && overlayProbe.Success;
+        var status = overlayProbe.Success
+            ? (baseProbe.Success ? overlayProbe.Status : $"{baseProbe.Status}+{overlayProbe.Status}")
+            : (baseProbe.Success ? overlayProbe.Status : $"{baseProbe.Status}+{overlayProbe.Status}");
+
+        return baseProbe with
+        {
+            Exists = exists,
+            Answered = answered,
+            Received = received,
+            Found = found,
+            Missing = missing,
+            ElapsedMs = baseProbe.ElapsedMs + overlayProbe.ElapsedMs,
+            FirstResponseMs = firstResponseMs,
+            MaxResponseGapMs = Math.Max(baseProbe.MaxResponseGapMs, overlayProbe.MaxResponseGapMs),
+            LaneMs = baseProbe.LaneMs + overlayProbe.LaneMs,
+            Lanes = Math.Max(baseProbe.Lanes, overlayProbe.Lanes),
+            Success = success,
+            Status = status,
+        };
+    }
+
+    private static int[] GetUncoveredPositions(
+        IEnumerable<BulkStatProbe> probes,
+        int sampleSize)
+    {
+        var covered = new bool[sampleSize];
+        foreach (var probe in probes)
+        for (var index = 0; index < Math.Min(sampleSize, probe.Exists.Length); index++)
+            covered[index] |= probe.Exists[index];
+
+        var uncovered = new List<int>();
+        for (var index = 0; index < sampleSize; index++)
+        {
+            if (!covered[index])
+                uncovered.Add(index);
+        }
+
+        return uncovered.ToArray();
+    }
+
+    private static bool HasConfirmedGlobalMiss(
+        IReadOnlyList<MultiConnectionNntpClient> candidates,
+        IReadOnlyList<BulkStatProbe> probes,
+        int sampleSize)
+    {
+        if (candidates.Count == 0 || sampleSize == 0) return false;
+        var probeByProvider = new Dictionary<MultiConnectionNntpClient, BulkStatProbe>(probes.Count);
+        foreach (var probe in probes)
+            probeByProvider[probe.Provider] = probe;
+
+        for (var index = 0; index < sampleSize; index++)
+        {
+            var confirmedMissingEverywhere = true;
+            foreach (var candidate in candidates)
+            {
+                if (!probeByProvider.TryGetValue(candidate, out var probe) ||
+                    index >= probe.Answered.Length ||
+                    !probe.Answered[index] ||
+                    probe.Exists[index])
+                {
+                    confirmedMissingEverywhere = false;
+                    break;
+                }
+            }
+
+            if (confirmedMissingEverywhere)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static void ThrowQualificationFailure(
+        IReadOnlyList<MultiConnectionNntpClient> candidates,
+        IReadOnlyList<BulkStatProbe> probes,
+        IReadOnlyList<string> sample,
+        int aggregateCoverage)
+    {
+        if (HasConfirmedGlobalMiss(candidates, probes, sample.Count))
+            throw new UsenetHealthQualificationException(sample.Count, aggregateCoverage);
+
+        var probeByProvider = new Dictionary<MultiConnectionNntpClient, BulkStatProbe>(probes.Count);
+        foreach (var probe in probes)
+            probeByProvider[probe.Provider] = probe;
+
+        var unresolved = new List<string>();
+        var unavailable = new HashSet<string>(StringComparer.Ordinal);
+        for (var index = 0; index < sample.Count; index++)
+        {
+            if (probes.Any(probe => index < probe.Exists.Length && probe.Exists[index]))
+                continue;
+
+            unresolved.Add(sample[index]);
+            foreach (var candidate in candidates)
+            {
+                if (!probeByProvider.TryGetValue(candidate, out var probe) ||
+                    index >= probe.Answered.Length ||
+                    !probe.Answered[index])
+                {
+                    unavailable.Add(candidate.Host);
+                }
+            }
+        }
+
+        if (unavailable.Count > 0)
+            throw new UsenetArticleUnverifiableException(unresolved.ToArray(), unavailable.ToArray());
+
+        throw new UsenetHealthQualificationException(sample.Count, aggregateCoverage);
     }
 
     private static int GetAggregateCoverage(
@@ -2573,7 +2944,8 @@ public class MultiProviderNntpClient(
         using var lease = await _backupRecovery.EnterAsync(provider, cancellationToken)
             .ConfigureAwait(false);
         var first = await ProbeStatProviderOnceAsync(
-                provider, segmentIds, fallbackDepth, provider.IsTripped, cancellationToken)
+                provider, segmentIds, fallbackDepth, provider.IsTripped,
+                laneLimit: 1, cancellationToken)
             .ConfigureAwait(false);
         if (first.Success)
             return first;
@@ -2584,14 +2956,10 @@ public class MultiProviderNntpClient(
             "health-stat backup probe retry provider={Provider} reason={Reason} received={Received}",
             provider.Host, first.Status, first.Received);
         var retry = await ProbeStatProviderOnceAsync(
-                provider, segmentIds, fallbackDepth, provider.IsTripped, cancellationToken)
+                provider, segmentIds, fallbackDepth, provider.IsTripped,
+                laneLimit: 1, cancellationToken)
             .ConfigureAwait(false);
-        return retry with
-        {
-            Status = retry.Success
-                ? "ok-after-fresh-socket-retry"
-                : $"{retry.Status}-after-fresh-socket-retry",
-        };
+        return MergeRetryProbe(first, retry);
     }
 
     private async Task<BulkStatProbe> ProbeStatProviderWithRetryAsync(
@@ -2599,27 +2967,69 @@ public class MultiProviderNntpClient(
         IReadOnlyList<string> segmentIds,
         int fallbackDepth,
         bool recoveryProbe,
+        int laneLimit,
         CancellationToken cancellationToken)
     {
         var hadEstablishedIdleConnection = provider.IdleConnections > 0;
         var first = await ProbeStatProviderOnceAsync(
-                provider, segmentIds, fallbackDepth, recoveryProbe, cancellationToken)
+                provider, segmentIds, fallbackDepth, recoveryProbe, laneLimit, cancellationToken)
             .ConfigureAwait(false);
         if (first.Success || !hadEstablishedIdleConnection)
             return first;
 
-        // Qualification deliberately uses one socket per provider. A failed or
+        // Qualification uses a bounded socket count per provider. A failed or
         // incomplete batch gets one fresh-socket retry; cold providers do not
         // get a second acquisition wait.
         Log.Debug(
             "health-stat probe retry provider={Provider} reason={Reason} received={Received}",
             provider.Host, first.Status, first.Received);
         var retry = await ProbeStatProviderOnceAsync(
-                provider, segmentIds, fallbackDepth, recoveryProbe, cancellationToken)
+                provider, segmentIds, fallbackDepth, recoveryProbe, laneLimit, cancellationToken)
             .ConfigureAwait(false);
+        return MergeRetryProbe(first, retry);
+    }
+
+    private static BulkStatProbe MergeRetryProbe(BulkStatProbe first, BulkStatProbe retry)
+    {
+        if (retry.Success)
+        {
+            return retry with
+            {
+                Status = "ok-after-fresh-socket-retry",
+            };
+        }
+
+        if (first.Received == 0)
+        {
+            return retry with
+            {
+                Status = $"{retry.Status}-after-fresh-socket-retry",
+            };
+        }
+
+        var exists = (bool[])retry.Exists.Clone();
+        var answered = (bool[])retry.Answered.Clone();
+        for (var i = 0; i < answered.Length && i < first.Answered.Length; i++)
+        {
+            if (!answered[i] && first.Answered[i])
+            {
+                answered[i] = true;
+                exists[i] = first.Exists[i];
+            }
+        }
+
+        var received = answered.Count(a => a);
+        var found = exists.Count(e => e);
+        var allAnswered = answered.Length > 0 && received == answered.Length;
         return retry with
         {
-            Status = retry.Success
+            Exists = exists,
+            Answered = answered,
+            Received = received,
+            Found = found,
+            Missing = received - found,
+            Success = allAnswered,
+            Status = allAnswered
                 ? "ok-after-fresh-socket-retry"
                 : $"{retry.Status}-after-fresh-socket-retry",
         };
@@ -2630,12 +3040,13 @@ public class MultiProviderNntpClient(
         IReadOnlyList<string> segmentIds,
         int fallbackDepth,
         bool recoveryProbe,
+        int laneLimit,
         CancellationToken cancellationToken)
     {
         var laneCount = recoveryProbe || provider.ProviderType == ProviderType.BackupOnly
             ? 1
             : Math.Min(
-                BulkStatProbeLaneLimit,
+                laneLimit,
                 Math.Min(segmentIds.Count, Math.Max(1, provider.IdleConnections)));
         if (laneCount == 1)
             return await ProbeStatProviderLaneAsync(
@@ -2657,12 +3068,16 @@ public class MultiProviderNntpClient(
                     cancellationToken)))
             .ConfigureAwait(false);
         var exists = new bool[segmentIds.Count];
+        var answered = new bool[segmentIds.Count];
         for (var laneIndex = 0; laneIndex < lanes.Length; laneIndex++)
         {
             var lane = lanes[laneIndex];
             var indexes = laneIndexes[laneIndex];
             for (var resultIndex = 0; resultIndex < lane.Received; resultIndex++)
+            {
                 exists[indexes[resultIndex]] = lane.Exists[resultIndex];
+                answered[indexes[resultIndex]] = lane.Answered[resultIndex];
+            }
         }
 
         var success = lanes.All(lane => lane.Success);
@@ -2674,6 +3089,7 @@ public class MultiProviderNntpClient(
         return new BulkStatProbe(
             provider,
             exists,
+            answered,
             lanes.Sum(lane => lane.Received),
             lanes.Sum(lane => lane.Found),
             lanes.Sum(lane => lane.Missing),
@@ -2696,6 +3112,7 @@ public class MultiProviderNntpClient(
         CancellationToken cancellationToken)
     {
         var exists = new bool[segmentIds.Count];
+        var answered = new bool[segmentIds.Count];
         var received = 0;
         var found = 0;
         var stopwatch = Stopwatch.StartNew();
@@ -2707,7 +3124,8 @@ public class MultiProviderNntpClient(
         probeCts.SetContext(new ProviderAttemptContext(
             AcquisitionTimeout: BulkProbeTimeout,
             CommandTimeout: DefaultProviderOperationTimeout,
-            ResponseInactivityTimeout: BulkProbeTimeout));
+            ResponseInactivityTimeout: BulkProbeTimeout,
+            CommandTimeoutPerResponse: PipelinedStatCommandTimeoutPerResponse));
         try
         {
             var providerDepth = ResolveHealthDepth(provider, fallbackDepth);
@@ -2723,6 +3141,7 @@ public class MultiProviderNntpClient(
                         $"Provider {provider.Host} returned an invalid pipelined STAT probe response.");
 
                 exists[received] = result.Exists;
+                answered[received] = true;
                 if (result.Exists) found++;
                 var responseMs = stopwatch.ElapsedMilliseconds;
                 if (firstResponseMs < 0) firstResponseMs = responseMs;
@@ -2737,14 +3156,14 @@ public class MultiProviderNntpClient(
                 throw new IOException(
                     $"Provider {provider.Host} ended a STAT probe after {received} of {segmentIds.Count} responses.");
             var elapsedMs = stopwatch.ElapsedMilliseconds;
-            return new BulkStatProbe(provider, exists, received, found,
+            return new BulkStatProbe(provider, exists, answered, received, found,
                 segmentIds.Count - found, elapsedMs, firstResponseMs, maxResponseGapMs,
                 elapsedMs, 1, true, "ok");
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             var elapsedMs = stopwatch.ElapsedMilliseconds;
-            return new BulkStatProbe(provider, exists, received, found,
+            return new BulkStatProbe(provider, exists, answered, received, found,
                 received - found, elapsedMs, firstResponseMs, maxResponseGapMs,
                 elapsedMs, 1, false, "timeout");
         }
@@ -2752,7 +3171,7 @@ public class MultiProviderNntpClient(
         {
             Log.Debug(e, "Bulk STAT provider probe failed for {Provider}.", provider.Host);
             var elapsedMs = stopwatch.ElapsedMilliseconds;
-            return new BulkStatProbe(provider, exists, received, found,
+            return new BulkStatProbe(provider, exists, answered, received, found,
                 received - found, elapsedMs, firstResponseMs, maxResponseGapMs,
                 elapsedMs, 1, false, "failed");
         }
@@ -2920,6 +3339,26 @@ public class MultiProviderNntpClient(
         IProgress<int>? progress,
         CancellationToken cancellationToken)
     {
+        var confirmedMissing = await ResolveIndeterminateCoreAsync(
+                segmentIds, depth, stopAtFirstMissing: true, cancellationToken)
+            .ConfigureAwait(false);
+        if (confirmedMissing.Count > 0)
+            throw new UsenetArticleNotFoundException(confirmedMissing[0]);
+    }
+
+    protected override Task<IReadOnlyList<string>> ResolveIndeterminateCollectMissingAsync(
+        IReadOnlyList<string> segmentIds,
+        int depth,
+        CancellationToken cancellationToken) =>
+        ResolveIndeterminateCoreAsync(
+            segmentIds, depth, stopAtFirstMissing: false, cancellationToken);
+
+    private async Task<IReadOnlyList<string>> ResolveIndeterminateCoreAsync(
+        IReadOnlyList<string> segmentIds,
+        int depth,
+        bool stopAtFirstMissing,
+        CancellationToken cancellationToken)
+    {
         var collector = VerdictCollectorContext.Value;
         if (collector is null || !ReferenceEquals(collector.Owner, this))
             throw new UsenetArticleUnverifiableException(segmentIds, []);
@@ -2952,9 +3391,21 @@ public class MultiProviderNntpClient(
         using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budgetCts.CancelAfter(recoveryBudget);
 
+        // When a background health connection budget is active, bound provider
+        // recovery fan-out to that budget so parallel recovery tasks do not
+        // pile up waiting for permits and burn their own recovery budget.
+        var healthBudget = BackgroundHealthBudget.Current;
+        var maxConcurrentProviders = healthBudget is null
+            ? Math.Max(1, candidates.Count)
+            : Math.Max(1, Math.Min(candidates.Count, healthBudget.Limit));
+        using var providerGate = maxConcurrentProviders < candidates.Count
+            ? new SemaphoreSlim(maxConcurrentProviders, maxConcurrentProviders)
+            : null;
+
         await Task.WhenAll(candidates.Select(async candidate =>
         {
             var (provider, targets) = candidate;
+            var gateEntered = false;
             IDisposable? lease = null;
             var received = 0;
             var found = 0;
@@ -2965,13 +3416,20 @@ public class MultiProviderNntpClient(
             Stopwatch? attemptTimer = null;
             try
             {
+                if (providerGate is not null)
+                {
+                    await providerGate.WaitAsync(budgetCts.Token).ConfigureAwait(false);
+                    gateEntered = true;
+                }
                 if (provider.ProviderType == ProviderType.BackupOnly)
                     lease = await _backupRecovery.EnterAsync(provider, budgetCts.Token)
                         .ConfigureAwait(false);
 
                 var providerDepth = ResolveHealthDepth(provider, depth);
-                var recoveryBatches = PartitionRecoveryTargets(
-                    targets, ResolveRecoveryConcurrency(provider, targets.Length));
+                var recoveryConcurrency = healthBudget is not null
+                    ? 1
+                    : ResolveRecoveryConcurrency(provider, targets.Length);
+                var recoveryBatches = PartitionRecoveryTargets(targets, recoveryConcurrency);
                 recoveryConnections = recoveryBatches.Count;
                 attemptTimer = Stopwatch.StartNew();
                 await Task.WhenAll(recoveryBatches.Select(async batch =>
@@ -3127,6 +3585,7 @@ public class MultiProviderNntpClient(
             finally
             {
                 lease?.Dispose();
+                if (gateEntered) providerGate!.Release();
                 // Bulk checks and background rechecks use separate diagnostics.
                 // Include recovery in both; background checks need its partial
                 // responses even when the caller pauses or cancels the run.
@@ -3146,7 +3605,7 @@ public class MultiProviderNntpClient(
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        string? confirmedMissing = null;
+        var confirmedMissing = new List<string>();
         var stillUnresolved = new List<string>();
         foreach (var segmentId in segmentIds)
         {
@@ -3158,8 +3617,9 @@ public class MultiProviderNntpClient(
 
             if (collector.HasFullCoverage(segmentId))
             {
-                confirmedMissing = segmentId;
-                break;
+                confirmedMissing.Add(segmentId);
+                if (stopAtFirstMissing) break;
+                continue;
             }
 
             stillUnresolved.Add(segmentId);
@@ -3169,23 +3629,18 @@ public class MultiProviderNntpClient(
             "health-stat recovery done segments={Segments} found={Found} " +
             "confirmedMissing={ConfirmedMissing} unresolved={Unresolved} " +
             "unavailable={Unavailable} ms={ElapsedMs}",
-            segmentIds.Count, foundSegments.Count, confirmedMissing is not null,
+            segmentIds.Count, foundSegments.Count, confirmedMissing.Count,
             stillUnresolved.Count,
             string.Join(',', unavailableProviders.Keys), timer.ElapsedMilliseconds);
 
-        if (confirmedMissing is not null)
-        {
-            usageTracker.ReportRecoveryNotice(null);
-            throw new UsenetArticleNotFoundException(confirmedMissing);
-        }
+        usageTracker.ReportRecoveryNotice(null);
+        if (stopAtFirstMissing && confirmedMissing.Count > 0)
+            return confirmedMissing;
         if (stillUnresolved.Count > 0)
-        {
-            usageTracker.ReportRecoveryNotice(null);
             throw new UsenetArticleUnverifiableException(
                 stillUnresolved,
                 unavailableProviders.Keys.OrderBy(host => host).ToArray());
-        }
-        usageTracker.ReportRecoveryNotice(null);
+        return confirmedMissing;
     }
 
     private static int ResolveRecoveryConcurrency(
@@ -3465,11 +3920,36 @@ public class MultiProviderNntpClient(
         return new PipelinedStatPassState(pending, lastAttemptFailed, anyCompletedAttempt, lastException);
     }
 
+    /// <summary>
+    /// Keeps BackupOnly connections reusable across batches within one
+    /// background file check, closing them once the scope ends instead of
+    /// paying a fresh TCP/TLS/AUTH handshake on every 32-segment batch.
+    /// </summary>
+    internal static IDisposable BeginHealthCheckBackupScope() =>
+        BackupRecoveryCoordinator.BeginReuseScope();
+
     private sealed class BackupRecoveryCoordinator(int maxConnections)
     {
+        private static readonly AsyncLocal<ConcurrentDictionary<MultiConnectionNntpClient, byte>?> ReuseScope = new();
         private readonly SemaphoreSlim _slots = new(maxConnections, maxConnections);
         private readonly object _lock = new();
         private readonly Dictionary<MultiConnectionNntpClient, int> _active = [];
+
+        public static IDisposable BeginReuseScope()
+        {
+            var previous = ReuseScope.Value;
+            var providers = new ConcurrentDictionary<MultiConnectionNntpClient, byte>();
+            ReuseScope.Value = providers;
+            return new ScopeReleaser(() =>
+            {
+                ReuseScope.Value = previous;
+                foreach (var provider in providers.Keys)
+                {
+                    try { provider.CloseIdleConnections(); }
+                    catch (ObjectDisposedException) { }
+                }
+            });
+        }
 
         public async ValueTask<IDisposable> EnterAsync(
             MultiConnectionNntpClient provider,
@@ -3526,7 +4006,13 @@ public class MultiProviderNntpClient(
 
             try
             {
-                if (closeIdle) provider.CloseIdleConnections();
+                if (closeIdle)
+                {
+                    if (ReuseScope.Value is { } scopedProviders)
+                        scopedProviders.TryAdd(provider, 0);
+                    else
+                        provider.CloseIdleConnections();
+                }
             }
             finally
             {
@@ -4023,6 +4509,7 @@ public class MultiProviderNntpClient(
     private sealed record BulkStatProbe(
         MultiConnectionNntpClient Provider,
         bool[] Exists,
+        bool[] Answered,
         int Received,
         int Found,
         int Missing,
@@ -4042,7 +4529,7 @@ public class MultiProviderNntpClient(
     private sealed class BulkStatPlan
     {
         private readonly ConcurrentDictionary<MultiConnectionNntpClient, BulkStatProbe> _probes;
-        private readonly Dictionary<MultiConnectionNntpClient, int> _probeRanks;
+        private Dictionary<MultiConnectionNntpClient, int> _probeRanks;
         private readonly HashSet<MultiConnectionNntpClient> _preferred;
         private readonly HashSet<MultiConnectionNntpClient> _quarantined;
         private readonly ConcurrentDictionary<MultiConnectionNntpClient, BulkStatAttemptStats> _attempts = new();
@@ -4052,6 +4539,7 @@ public class MultiProviderNntpClient(
         private TaskCompletionSource _laneAvailabilityChanged = NewLaneAvailabilitySignal();
         private readonly bool _useQualificationMetrics;
         private HealthConnectionAllocation? _connectionAllocation;
+        private BulkStatPlan? _forwardedPlan;
 
         public BulkStatPlan(
             MultiProviderNntpClient owner,
@@ -4072,14 +4560,18 @@ public class MultiProviderNntpClient(
                 .Where(x => !x.Success)
                 .Select(x => x.Provider)
                 .ToHashSet();
-            var ranked = probes
+            _probeRanks = BuildProbeRanks(probes);
+        }
+
+        private static Dictionary<MultiConnectionNntpClient, int> BuildProbeRanks(
+            IEnumerable<BulkStatProbe> probes) =>
+            probes
                 .OrderByDescending(x => x.Success)
                 .ThenByDescending(x => x.Found)
                 .ThenByDescending(x => x.Rate)
                 .ThenBy(x => x.Provider.Priority)
-                .Select((probe, index) => new { probe.Provider, Rank = index });
-            _probeRanks = ranked.ToDictionary(x => x.Provider, x => x.Rank);
-        }
+                .Select((probe, index) => new { probe.Provider, Rank = index })
+                .ToDictionary(x => x.Provider, x => x.Rank);
 
         public bool IsQuarantined(MultiConnectionNntpClient provider)
         {
@@ -4118,11 +4610,17 @@ public class MultiProviderNntpClient(
         public BulkStatPlan CreateReusablePlan()
         {
             lock (_preferred)
-                return new BulkStatPlan(
+            {
+                var reused = new BulkStatPlan(
                     Owner,
                     _probes.Values.ToArray(),
                     new HashSet<MultiConnectionNntpClient>(_preferred),
                     _useQualificationMetrics);
+                // Forward any late probes that finish after handoff so they
+                // update the active full-health plan rather than this snapshot.
+                _forwardedPlan = reused;
+                return reused;
+            }
         }
 
         public IDisposable BeginConnectionAllocation(int connectionDemand)
@@ -4168,16 +4666,21 @@ public class MultiProviderNntpClient(
         private void AddProbe(BulkStatProbe probe)
         {
             _probes[probe.Provider] = probe;
+            BulkStatPlan? forwarded;
             lock (_preferred)
             {
-                var preferred = Owner.SelectPreferredStatProviders(_probes.Values);
+                var allProbes = _probes.Values.ToArray();
+                var preferred = Owner.SelectPreferredStatProviders(allProbes);
                 _preferred.Clear();
                 _preferred.UnionWith(preferred);
+                Volatile.Write(ref _probeRanks, BuildProbeRanks(allProbes));
                 if (probe.Success) _quarantined.Remove(probe.Provider);
                 else _quarantined.Add(probe.Provider);
+                forwarded = _forwardedPlan;
             }
             Volatile.Read(ref _connectionAllocation)?.Reconcile();
             SignalLaneAvailabilityChanged();
+            forwarded?.AddProbe(probe);
         }
 
         public (MultiConnectionNntpClient[] Probed, HashSet<MultiConnectionNntpClient> Preferred)
@@ -4207,7 +4710,7 @@ public class MultiProviderNntpClient(
         }
 
         public int ProbeRank(MultiConnectionNntpClient provider) =>
-            _probeRanks.GetValueOrDefault(provider, int.MaxValue);
+            Volatile.Read(ref _probeRanks).GetValueOrDefault(provider, int.MaxValue);
 
         public double Coverage(MultiConnectionNntpClient provider)
         {

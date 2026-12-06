@@ -2,10 +2,16 @@
 
 namespace NzbWebDAV.Streams;
 
-public class LimitedLengthStream(Stream stream, long length) : FastReadOnlyNonSeekableStream
+public class LimitedLengthStream(Stream stream, long length) : FastReadOnlyNonSeekableStream, IPlaybackRangeHintStream
 {
     private long _position;
     private bool _disposed;
+
+    public void SetReadBudget(long? maxBytes)
+    {
+        if (stream is IPlaybackRangeHintStream hint)
+            hint.SetReadBudget(maxBytes is { } b ? Math.Min(b, Math.Max(0L, length - _position)) : null);
+    }
 
     public override long Length => length;
     public override void Flush() => stream.Flush();

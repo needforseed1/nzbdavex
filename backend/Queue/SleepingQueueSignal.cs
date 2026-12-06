@@ -7,6 +7,10 @@ namespace NzbWebDAV.Queue;
 /// </summary>
 internal sealed class SleepingQueueSignal : IDisposable
 {
+    // Cushion future scheduled wakes slightly past the target timestamp so OS
+    // timer quantization does not wake ProcessQueueAsync a millisecond before
+    // PauseUntil becomes eligible.
+    private static readonly TimeSpan ScheduledWakeBuffer = TimeSpan.FromMilliseconds(25);
     private readonly Lock _lock = new();
     private CancellationTokenSource _cts = new();
     private DateTime? _pendingWakeAt;
@@ -27,7 +31,7 @@ internal sealed class SleepingQueueSignal : IDisposable
             {
                 if (_pendingWakeAt.HasValue && _pendingWakeAt.Value <= dateTime!.Value) return;
                 _pendingWakeAt = dateTime;
-                _cts.CancelAfter(cancelAfter.Value);
+                _cts.CancelAfter(cancelAfter.Value + ScheduledWakeBuffer);
             }
             else
             {

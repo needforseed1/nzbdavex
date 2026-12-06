@@ -7,20 +7,19 @@ import { DndContext, PointerSensor, KeyboardSensor, useSensor, useSensors, close
 import { SortableContext, arrayMove, verticalListSortingStrategy, sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import { LiveTiles } from "./components/live-tiles/live-tiles";
 import { LiveReadsPanel } from "./components/live-reads-panel/live-reads-panel";
-import { ActivityHeatmap } from "./components/activity-heatmap/activity-heatmap";
 import { ThroughputChart } from "./components/throughput-chart/throughput-chart";
 import { LatencyHistogram } from "./components/latency-histogram/latency-histogram";
 import { ErrorDonut } from "./components/error-donut/error-donut";
 import { ProviderScoreboard } from "./components/provider-scoreboard/provider-scoreboard";
 import { IndexerScoreboard } from "./components/indexer-scoreboard/indexer-scoreboard";
-import { IndexerApiUsage } from "./components/indexer-api-usage/indexer-api-usage";
 import { SessionsBlock } from "./components/sessions-block/sessions-block";
 import { CatalogueBlock } from "./components/catalogue-block/catalogue-block";
-import { LifetimeBlock } from "./components/lifetime-block/lifetime-block";
 import { RecordsBlock } from "./components/records-block/records-block";
 import { FailoverSaves } from "./components/failover-saves/failover-saves";
+import { HealthCard, QueueCard } from "./components/system-status/system-status";
 import { SortableRow } from "./components/sortable-row/sortable-row";
 import { useRowOrder } from "./utils/use-row-order";
+import { formatNumber } from "./utils/format";
 
 const topicNames = {
     liveStats: 'ls',
@@ -39,16 +38,14 @@ const WINDOWS: { value: OverviewWindow, label: string }[] = [
 const DEFAULT_ROW_ORDER = [
     "liveTiles",
     "liveReads",
+    "systemStatus",
     "throughput",
-    "activity",
     "latency",
     "errorsSessions",
     "providers",
     "failover",
     "indexers",
-    "indexerApiUsage",
     "recordsCatalogue",
-    "lifetime",
 ] as const;
 
 export async function loader() {
@@ -59,6 +56,7 @@ export async function loader() {
 export default function Overview({ loaderData }: Route.ComponentProps) {
     const [stats, setStats] = useState<OverviewStatsResponse>(loaderData.stats);
     const [window, setWindow] = useState<OverviewWindow>("24h");
+    const [loadingWindow, setLoadingWindow] = useState(false);
     const [editMode, setEditMode] = useState(false);
     const { order, save, reset } = useRowOrder(DEFAULT_ROW_ORDER);
 
@@ -66,24 +64,24 @@ export default function Overview({ loaderData }: Route.ComponentProps) {
     const displayWindow = stats.window;
     const isLongWindow = displayWindow === "7d" || displayWindow === "30d" || displayWindow === "all";
 
-    // Re-fetch on window change + every 30s so chart, heatmap, providers, etc.
-    // stay fresh without manual refresh. Skipped when the tab is hidden so
-    // background tabs don't churn the backend; an immediate refetch fires when
-    // the tab becomes visible again.
     useEffect(() => {
         let cancelled = false;
-        const refetch = async () => {
+        const refetch = async (isWindowSwitch: boolean) => {
             if (typeof document !== "undefined" && document.hidden) return;
+            if (isWindowSwitch) setLoadingWindow(true);
             try {
                 const res = await fetch(`/api/get-overview-stats?window=${window}`);
                 if (!res.ok || cancelled) return;
                 const data: OverviewStatsResponse = await res.json();
                 if (!cancelled) setStats(data);
             } catch { /* network blip, retry next tick */ }
+            finally {
+                if (!cancelled && isWindowSwitch) setLoadingWindow(false);
+            }
         };
-        refetch();
-        const interval = setInterval(refetch, 30_000);
-        const onVisible = () => { if (!document.hidden) refetch(); };
+        refetch(stats.window !== window);
+        const interval = setInterval(() => refetch(false), 30_000);
+        const onVisible = () => { if (!document.hidden) refetch(false); };
         document.addEventListener("visibilitychange", onVisible);
         return () => {
             cancelled = true;
@@ -102,7 +100,9 @@ export default function Overview({ loaderData }: Route.ComponentProps) {
                     activeReads: live.activeReads,
                     articlesPerMinute: live.articlesPerMinute,
                     errorsPerMinute: live.errorsPerMinute,
+                    missingPerMinute: live.missingPerMinute ?? s.tiles.missingPerMinute,
                     bytesServedPerMinute: live.bytesServedPerMinute,
+                    bytesFetchedPerMinute: live.bytesFetchedPerMinute ?? s.tiles.bytesFetchedPerMinute,
                 }
             }));
         } catch { /* ignore */ }
@@ -118,23 +118,22 @@ export default function Overview({ loaderData }: Route.ComponentProps) {
     const rowContent = useMemo<Record<string, ReactNode>>(() => ({
         liveTiles: <LiveTiles tiles={liveTiles} />,
         liveReads: <LiveReadsPanel />,
+        systemStatus: (
+            <div className={styles.twoCol}>
+                <HealthCard health={stats.health} />
+                <QueueCard queue={stats.queue} window={displayWindow} />
+            </div>
+        ),
         throughput: (
             <ThroughputChart
                 points={stats.throughput}
                 totalArticles={stats.totalArticles}
                 totalErrors={stats.totalErrors}
+                totalMissing={stats.totalMissing}
+                totalBytesFetched={stats.totalBytesFetched}
                 totalBytesServed={stats.sessions.totalBytesServed}
                 window={displayWindow}
-            />
-        ),
-        activity: (
-            <ActivityHeatmap
-                maxCell={stats.heatmap.maxCell}
-                mode={stats.heatmap.mode}
-                windowStartMs={stats.heatmap.windowStartMs}
-                windowEndMs={stats.heatmap.windowEndMs}
-                bucketSizeMs={stats.heatmap.bucketSizeMs}
-                cells={stats.heatmap.cells}
+                heatmap={stats.heatmap}
             />
         ),
         latency: !isLongWindow
@@ -148,23 +147,29 @@ export default function Overview({ loaderData }: Route.ComponentProps) {
                 />
             )
             : null,
-        errorsSessions: (
-            <div className={styles.twoCol}>
-                {!isLongWindow && <ErrorDonut errors={stats.errors} />}
-                <SessionsBlock sessions={stats.sessions} window={displayWindow} />
-            </div>
-        ),
+        errorsSessions: isLongWindow
+            ? <SessionsBlock sessions={stats.sessions} window={displayWindow} wide />
+            : (
+                <div className={styles.twoCol}>
+                    <ErrorDonut errors={stats.errors} />
+                    <SessionsBlock sessions={stats.sessions} window={displayWindow} />
+                </div>
+            ),
         providers: <ProviderScoreboard providers={stats.providers} window={displayWindow} />,
         failover: <FailoverSaves failover={stats.failover} window={displayWindow} />,
-        indexers: <IndexerScoreboard indexers={stats.indexers} />,
-        indexerApiUsage: <IndexerApiUsage rows={stats.indexerApiUsage} />,
+        indexers: (
+            <IndexerScoreboard
+                indexers={stats.indexers}
+                apiUsage={stats.indexerApiUsage}
+                window={displayWindow}
+            />
+        ),
         recordsCatalogue: (
             <div className={styles.twoCol}>
-                <RecordsBlock records={stats.records} />
                 <CatalogueBlock catalogue={stats.catalogue} />
+                <RecordsBlock records={stats.records} lifetime={stats.lifetime} />
             </div>
         ),
-        lifetime: <LifetimeBlock lifetime={stats.lifetime} />,
     }), [liveTiles, stats, displayWindow, isLongWindow]);
 
     const sensors = useSensors(
@@ -180,6 +185,8 @@ export default function Overview({ loaderData }: Route.ComponentProps) {
         if (oldIndex < 0 || newIndex < 0) return;
         save(arrayMove(order, oldIndex, newIndex));
     };
+
+    const droppedMetrics = stats.pipeline?.droppedTotal ?? 0;
 
     return (
         <div className={styles.container}>
@@ -203,7 +210,11 @@ export default function Overview({ loaderData }: Route.ComponentProps) {
                         title={editMode ? "Done editing layout" : "Reorder widgets"}>
                         {editMode ? "Done" : "Edit layout"}
                     </button>
-                    <div className={styles.windowToggle} role="tablist">
+                    <div
+                        className={`${styles.windowToggle} ${loadingWindow ? styles.windowLoading : ""}`}
+                        role="tablist"
+                        aria-label="Overview time window"
+                    >
                         {WINDOWS.map(w => (
                             <button
                                 key={w.value}
@@ -215,6 +226,14 @@ export default function Overview({ loaderData }: Route.ComponentProps) {
                     </div>
                 </div>
             </div>
+
+            {droppedMetrics > 0 && (
+                <div className={styles.pipelineWarn} role="status">
+                    <strong>Metrics queue dropped {formatNumber(droppedMetrics)} events</strong> since startup
+                    ({formatNumber(stats.pipeline.droppedFetches)} fetches, {formatNumber(stats.pipeline.droppedSessions)} sessions).
+                    Last flush took {stats.pipeline.lastFlushLagMs} ms.
+                </div>
+            )}
 
             <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
                 <SortableContext items={order} strategy={verticalListSortingStrategy}>

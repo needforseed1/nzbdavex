@@ -97,7 +97,9 @@ internal static class CachedRarHeaderParser
         }
 
         using var rar3 = new Rar3DerivedKeyCache();
-        using var rar5 = new Rar5DerivedKeyCache();
+        // Volume 0 already verified the password; continuation headers are
+        // CRC32- and fingerprint-checked, so defer redundant RAR5 PswCheck KDF.
+        using var rar5 = new Rar5DerivedKeyCache(deferPswCheck: true);
         var evidence = (evidenceCache ?? CachedRarHeaderEvidenceCache.Shared).ForArchive(source);
         var parts = new DavMultipartFile.FilePart[source.PendingParts.Length + 1];
         parts[0] = CopyPart(source.FirstPart);

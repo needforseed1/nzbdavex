@@ -1,4 +1,5 @@
-﻿using NzbWebDAV.Clients.Usenet;
+﻿using System.Runtime.CompilerServices;
+using NzbWebDAV.Clients.Usenet;
 using NzbWebDAV.Clients.Usenet.Concurrency;
 using NzbWebDAV.Clients.Usenet.Models;
 using NzbWebDAV.Exceptions;
@@ -17,17 +18,25 @@ public class NzbFileStream(
     long fileSize,
     INntpClient usenetClient,
     long readAheadBytes
-) : FastReadOnlyStream
+) : FastReadOnlyStream, IPlaybackRangeHintStream
 {
     internal const int MaxBufferedArticles = 512;
+    private static readonly ConditionalWeakTable<string[], StrongBox<long>> UniformPartSizeHints = new();
+    private static readonly ConditionalWeakTable<string[], StrongBox<long>> VerifiedVolumeSizeHints = new();
 
     private long _position;
+    private long? _readBudgetBytes;
     private bool _disposed;
     private Stream? _innerStream;
     // The exposed length can be a historical payload limit. Segment headers
     // describe the complete underlying volume, including archive trailers.
     private long? _verifiedSegmentSize;
-    private long SegmentSearchSize => _verifiedSegmentSize ?? fileSize;
+    private long SegmentSearchSize => _verifiedSegmentSize ?? TryGetVerifiedVolumeSizeHint() ?? fileSize;
+
+    public void SetReadBudget(long? maxBytes)
+    {
+        _readBudgetBytes = maxBytes is >= 0 ? maxBytes : null;
+    }
 
     // Average yEnc-decoded size per segment in this file. Used to (a) zero-fill
     // missing segments mid-stream so the demuxer can resync instead of the
@@ -79,9 +88,17 @@ public class NzbFileStream(
     }
 
     private async Task<InterpolationSearch.Result> SeekSegment(long byteOffset, CancellationToken ct,
-        long? authoritativeSize = null, bool estimateTransientFailures = true)
+        long? authoritativeSize = null, bool estimateTransientFailures = true,
+        LongRange? initialIndexRange = null, LongRange? initialByteRange = null,
+        bool requireMatchingFileSize = true)
     {
         var searchSize = authoritativeSize ?? SegmentSearchSize;
+        var indexBounds = !authoritativeSize.HasValue && initialIndexRange is { Count: > 0 }
+            ? initialIndexRange
+            : new LongRange(0, fileSegmentIds.Length);
+        var byteBounds = !authoritativeSize.HasValue && initialByteRange is { Count: > 0 } && initialByteRange.Contains(byteOffset)
+            ? initialByteRange
+            : new LongRange(0, searchSize);
         HashSet<int>? transientEstimates = null;
         HashSet<int>? missingEstimates = null;
 
@@ -99,17 +116,25 @@ public class NzbFileStream(
 
         var result = await InterpolationSearch.Find(
             byteOffset,
-            new LongRange(0, fileSegmentIds.Length),
-            new LongRange(0, searchSize),
+            indexBounds,
+            byteBounds,
             async (guess, currentIndexRange, currentByteRange) =>
             {
                 try
                 {
                     var header = await usenetClient.GetYencHeadersAsync(fileSegmentIds[guess], ct).ConfigureAwait(false);
                     if (authoritativeSize.HasValue &&
-                        (header.FileSize != searchSize || header.PartOffset < 0 || header.PartSize <= 0 ||
+                        ((requireMatchingFileSize && header.FileSize != searchSize) ||
+                         header.PartOffset < 0 || header.PartSize <= 0 ||
                          header.PartOffset > searchSize || header.PartSize > searchSize - header.PartOffset))
+                    {
+                        Log.Warning(
+                            "Seek recovery rejected probed segment index={Index} offset={Offset} searchSize={SearchSize} " +
+                            "headerFileSize={HeaderFileSize} partOffset={PartOffset} partSize={PartSize} requireMatchingFileSize={RequireMatchingFileSize}",
+                            guess, byteOffset, searchSize, header.FileSize, header.PartOffset, header.PartSize, requireMatchingFileSize);
                         throw new SeekPositionNotFoundException("Inconsistent segment bounds during seek recovery.");
+                    }
+                    RecordUniformPartSizeHint(guess, header);
                     return new LongRange(header.PartOffset, header.PartOffset + header.PartSize);
                 }
                 catch (UsenetArticleNotFoundException e) when (!authoritativeSize.HasValue)
@@ -206,40 +231,96 @@ public class NzbFileStream(
 
     private async Task<Stream> GetFileStream(long rangeStart, CancellationToken cancellationToken)
     {
-        if (rangeStart == 0) return GetMultiSegmentStream(0, failFastOnFirstSegment: true, cancellationToken);
+        if (rangeStart == 0)
+            return GetMultiSegmentStream(0, failFastOnFirstSegment: true, cancellationToken,
+                maxBytesToRead: _readBudgetBytes);
         // The request is blocked until the seek resolves.
         using var urgency = UrgentRead.Scope(true);
-        var fast = await TryGetSeekStreamFast(rangeStart, cancellationToken).ConfigureAwait(false);
+        var (fast, narrowedIndexRange, narrowedByteRange) =
+            await TryGetSeekStreamFast(rangeStart, cancellationToken).ConfigureAwait(false);
         if (fast != null) return fast;
 
         InterpolationSearch.Result foundSegment;
         try
         {
-            foundSegment = await SeekSegment(rangeStart, cancellationToken).ConfigureAwait(false);
+            foundSegment = await SeekSegment(rangeStart, cancellationToken,
+                initialIndexRange: narrowedIndexRange,
+                initialByteRange: narrowedByteRange).ConfigureAwait(false);
         }
         catch (SeekPositionNotFoundException) when (fileSegmentIds.Length > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var last = await usenetClient.GetYencHeadersAsync(fileSegmentIds[^1], cancellationToken)
                 .ConfigureAwait(false);
-            // Only a self-consistent final segment can establish a new search
-            // bound. Never turn unavailable articles into estimated recovery.
-            if (last.FileSize <= 0 || last.PartOffset < 0 || last.PartOffset >= last.FileSize ||
-                last.PartSize != last.FileSize - last.PartOffset ||
-                last.FileSize == SegmentSearchSize || rangeStart >= last.FileSize)
-                throw;
+            var hasValidPartBounds = last.PartOffset >= 0 && last.PartSize > 0 &&
+                                     last.PartOffset <= long.MaxValue - last.PartSize;
+            var partEnd = hasValidPartBounds ? last.PartOffset + last.PartSize : -1L;
 
-            foundSegment = await SeekSegment(rangeStart, cancellationToken, last.FileSize).ConfigureAwait(false);
-            Log.Warning("Recovered seek at {Offset} using segment volume size {ActualSize}; stored size was {StoredSize}.",
-                rangeStart, last.FileSize, SegmentSearchSize);
-            _verifiedSegmentSize = last.FileSize;
+            long recoveredSize;
+            bool requireMatchingFileSize;
+            if (hasValidPartBounds && last.FileSize > 0 && partEnd == last.FileSize)
+            {
+                // Standard self-consistent final segment: PartOffset + PartSize == FileSize.
+                recoveredSize = last.FileSize;
+                requireMatchingFileSize = true;
+            }
+            else if (hasValidPartBounds &&
+                     (last.FileSize <= 0 || partEnd > last.FileSize) &&
+                     (last.PartNumber <= 0 || last.PartNumber == fileSegmentIds.Length) &&
+                     partEnd > SegmentSearchSize)
+            {
+                // Some obfuscated posters emit bogus yEnc FileSize and TotalParts
+                // headers across otherwise valid contiguous segments (matching
+                // RarVolumeBounds). Verify PartNumber matches the segment count
+                // and never accept a truncated final segment (partEnd < last.FileSize).
+                recoveredSize = partEnd;
+                requireMatchingFileSize = false;
+            }
+            else
+            {
+                Log.Warning(
+                    "Seek recovery rejected at offset={Offset} storedSize={StoredSize} segments={SegmentCount} " +
+                    "lastFileSize={LastFileSize} lastPartOffset={LastPartOffset} lastPartSize={LastPartSize} " +
+                    "lastPartEnd={LastPartEnd} lastPart={LastPartNumber}/{LastTotalParts} reason=inconsistent-final-segment",
+                    rangeStart, SegmentSearchSize, fileSegmentIds.Length,
+                    last.FileSize, last.PartOffset, last.PartSize,
+                    partEnd, last.PartNumber, last.TotalParts);
+                throw;
+            }
+
+            if (recoveredSize == SegmentSearchSize || rangeStart >= recoveredSize)
+            {
+                Log.Warning(
+                    "Seek recovery rejected at offset={Offset} storedSize={StoredSize} segments={SegmentCount} " +
+                    "recoveredSize={RecoveredSize} lastFileSize={LastFileSize} lastPartOffset={LastPartOffset} " +
+                    "lastPartSize={LastPartSize} lastPart={LastPartNumber}/{LastTotalParts} reason={Reason}",
+                    rangeStart, SegmentSearchSize, fileSegmentIds.Length,
+                    recoveredSize, last.FileSize, last.PartOffset,
+                    last.PartSize, last.PartNumber, last.TotalParts,
+                    rangeStart >= recoveredSize ? "offset-beyond-volume" : "unchanged-volume-size");
+                throw;
+            }
+
+            foundSegment = await SeekSegment(
+                    rangeStart, cancellationToken, recoveredSize,
+                    requireMatchingFileSize: requireMatchingFileSize)
+                .ConfigureAwait(false);
+            Log.Warning(
+                "Recovered seek at {Offset} using segment volume size {ActualSize} (fileSizeHeader={FileSizeHeader}); stored size was {StoredSize}.",
+                rangeStart, recoveredSize, last.FileSize, SegmentSearchSize);
+            _verifiedSegmentSize = recoveredSize;
+            RecordVerifiedVolumeSizeHint(recoveredSize);
         }
-        var stream = GetMultiSegmentStream(foundSegment.FoundIndex, failFastOnFirstSegment: false, cancellationToken);
+        var rawDiscard = rangeStart - foundSegment.FoundByteRange.StartInclusive;
+        var maxDiscard = Math.Max(0L, foundSegment.FoundByteRange.Count - 1);
+        var discard = Math.Clamp(rawDiscard, 0L, maxDiscard);
+        long? streamBudget = _readBudgetBytes is { } b
+            ? (b > long.MaxValue - discard ? long.MaxValue : b + discard)
+            : null;
+        var stream = GetMultiSegmentStream(foundSegment.FoundIndex, failFastOnFirstSegment: false, cancellationToken,
+            maxBytesToRead: streamBudget);
         try
         {
-            var rawDiscard = rangeStart - foundSegment.FoundByteRange.StartInclusive;
-            var maxDiscard = Math.Max(0L, foundSegment.FoundByteRange.Count - 1);
-            var discard = Math.Clamp(rawDiscard, 0L, maxDiscard);
             if (discard > 0)
                 await stream.DiscardBytesAsync(discard, cancellationToken).ConfigureAwait(false);
             return stream;
@@ -253,15 +334,30 @@ public class NzbFileStream(
 
     private const int MaxSeekGuessCorrection = 3;
 
-    private async Task<Stream?> TryGetSeekStreamFast(long rangeStart, CancellationToken ct)
+    private async Task<(Stream? Stream, LongRange? NarrowedIndexRange, LongRange? NarrowedByteRange)> TryGetSeekStreamFast(
+        long rangeStart, CancellationToken ct)
     {
-        var avg = ExpectedSegmentSize;
-        if (avg <= 0 || fileSegmentIds.Length == 0) return null;
+        var initialStride = TryGetUniformPartSizeHint() ?? ExpectedSegmentSize;
+        if (initialStride <= 0 || fileSegmentIds.Length == 0) return (null, null, null);
 
-        var index = (int)Math.Clamp(rangeStart / avg, 0, fileSegmentIds.Length - 1);
+        var minIndex = 0;
+        var maxIndex = fileSegmentIds.Length;
+        var minByte = 0L;
+        var maxByte = SegmentSearchSize;
+        var narrowed = false;
+        HashSet<int>? visited = null;
+        var index = (int)Math.Clamp(rangeStart / initialStride, 0, fileSegmentIds.Length - 1);
+
+        (Stream?, LongRange?, LongRange?) Fallback()
+        {
+            if (!narrowed || minIndex >= maxIndex || minByte >= maxByte || rangeStart < minByte || rangeStart >= maxByte)
+                return (null, null, null);
+            return (null, new LongRange(minIndex, maxIndex), new LongRange(minByte, maxByte));
+        }
 
         for (var step = 0; step <= MaxSeekGuessCorrection; step++)
         {
+            (visited ??= new HashSet<int>(MaxSeekGuessCorrection + 1)).Add(index);
             UsenetDecodedBodyResponse response;
             try
             {
@@ -269,11 +365,11 @@ public class NzbFileStream(
             }
             catch (Exception e) when (!ct.IsCancellationRequested && !e.IsCancellationException())
             {
-                return null;
+                return Fallback();
             }
 
             var body = response.Stream;
-            if (body is null) return null;
+            if (body is null) return Fallback();
             UsenetYencHeader? header;
             try
             {
@@ -282,7 +378,7 @@ public class NzbFileStream(
             catch (Exception e) when (!ct.IsCancellationRequested && !e.IsCancellationException())
             {
                 await body.DisposeAsync().ConfigureAwait(false);
-                return null;
+                return Fallback();
             }
             catch
             {
@@ -293,17 +389,58 @@ public class NzbFileStream(
             if (header == null)
             {
                 await body.DisposeAsync().ConfigureAwait(false);
-                return null;
+                return Fallback();
             }
 
             var start = header.PartOffset;
             var end = header.PartOffset + header.PartSize;
 
+            // If a probed header extends past SegmentSearchSize, the stored file
+            // size is out of date; let SeekSegment run authoritative size recovery.
+            if (start < 0 || header.PartSize <= 0 || end > SegmentSearchSize)
+            {
+                await body.DisposeAsync().ConfigureAwait(false);
+                return (null, null, null);
+            }
+
+            RecordUniformPartSizeHint(index, header);
+
             if (rangeStart < start || rangeStart >= end)
             {
                 await body.DisposeAsync().ConfigureAwait(false);
-                var next = rangeStart < start ? index - 1 : index + 1;
-                if (next < 0 || next >= fileSegmentIds.Length) return null;
+                if (header.PartSize > 0 && start >= minByte && end <= maxByte)
+                {
+                    if (rangeStart < start)
+                    {
+                        maxIndex = Math.Min(maxIndex, index);
+                        maxByte = Math.Min(maxByte, start);
+                        narrowed = true;
+                    }
+                    else
+                    {
+                        minIndex = Math.Max(minIndex, index + 1);
+                        minByte = Math.Max(minByte, end);
+                        narrowed = true;
+                    }
+                }
+
+                if (minIndex >= maxIndex) return Fallback();
+
+                int next;
+                if (header.PartSize > 0)
+                {
+                    var delta = rangeStart < start
+                        ? -Math.Max(1L, (start - rangeStart + header.PartSize - 1) / header.PartSize)
+                        : Math.Max(1L, (rangeStart - end) / header.PartSize + 1);
+                    next = (int)Math.Clamp(index + delta, minIndex, maxIndex - 1);
+                }
+                else
+                {
+                    next = rangeStart < start ? index - 1 : index + 1;
+                    if (next < minIndex || next >= maxIndex) return Fallback();
+                }
+
+                if (visited.Contains(next)) return Fallback();
                 index = next;
                 continue;
             }
@@ -331,40 +468,83 @@ public class NzbFileStream(
                         fileSegmentIds[index],
                         stalled.TransferredBytes,
                         attempt: 1);
-                return null;
+                return Fallback();
             }
             finally
             {
                 await body.DisposeAsync().ConfigureAwait(false);
             }
 
+            if (index + 1 >= fileSegmentIds.Length
+                || (_readBudgetBytes is { } budget && head.Length >= budget))
+            {
+                return (head, null, null);
+            }
+
             // Start read-ahead for the following segments now. The head is already
             // in memory, so waiting until it drains would add a serial fetch to
             // every seek. The wrapper owns the rest in case playback stops early.
             // The player is not blocked on the rest, so none of it is urgent.
+            long? remainingBudget = _readBudgetBytes is { } b
+                ? Math.Max(0L, b - head.Length)
+                : null;
             var rest = GetMultiSegmentStream(index + 1, failFastOnFirstSegment: false, ct,
-                urgentFirstSegment: false);
-            return new DisposableCallbackStream(
+                urgentFirstSegment: false, maxBytesToRead: remainingBudget);
+            return (new DisposableCallbackStream(
                 new CombinedStream([Task.FromResult<Stream>(head), Task.FromResult(rest)]),
                 onDispose: rest.Dispose,
-                onDisposeAsync: rest.DisposeAsync);
+                onDisposeAsync: rest.DisposeAsync), null, null);
         }
 
-        return null;
+        return Fallback();
+    }
+
+    private long? TryGetVerifiedVolumeSizeHint()
+    {
+        if (fileSegmentIds.Length == 0) return null;
+        return VerifiedVolumeSizeHints.TryGetValue(fileSegmentIds, out var hint) && hint.Value > fileSize
+            ? hint.Value
+            : null;
+    }
+
+    private void RecordVerifiedVolumeSizeHint(long verifiedSize)
+    {
+        if (fileSegmentIds.Length == 0 || verifiedSize <= fileSize) return;
+        VerifiedVolumeSizeHints.AddOrUpdate(fileSegmentIds, new StrongBox<long>(verifiedSize));
+    }
+
+    private long? TryGetUniformPartSizeHint()
+    {
+        if (fileSegmentIds.Length <= 1) return null;
+        return UniformPartSizeHints.TryGetValue(fileSegmentIds, out var hint) && hint.Value > 0
+            ? hint.Value
+            : null;
+    }
+
+    private void RecordUniformPartSizeHint(int index, UsenetYencHeader header)
+    {
+        if (fileSegmentIds.Length <= 1 || index <= 0 || index >= fileSegmentIds.Length - 1) return;
+        if (header.PartSize <= 0 || header.PartOffset != (long)index * header.PartSize) return;
+        UniformPartSizeHints.AddOrUpdate(fileSegmentIds, new StrongBox<long>(header.PartSize));
     }
 
     private Stream GetMultiSegmentStream(int firstSegmentIndex, bool failFastOnFirstSegment,
-        CancellationToken cancellationToken, bool urgentFirstSegment = true)
+        CancellationToken cancellationToken, bool urgentFirstSegment = true, long? maxBytesToRead = null)
     {
+        if (maxBytesToRead is <= 0 || firstSegmentIndex >= fileSegmentIds.Length)
+            return Stream.Null;
         var segmentIds = fileSegmentIds.AsMemory()[firstSegmentIndex..];
-        var bufferedArticleCapacity = CalculateBufferedArticleCapacity(readAheadBytes, ExpectedSegmentSize);
+        var effectiveReadAheadBytes = maxBytesToRead is { } limit
+            ? Math.Min(readAheadBytes, limit)
+            : readAheadBytes;
+        var bufferedArticleCapacity = CalculateBufferedArticleCapacity(effectiveReadAheadBytes, ExpectedSegmentSize);
         var effectiveArticleCapacity = Math.Min(bufferedArticleCapacity, segmentIds.Length);
         var capacityBytes = ExpectedSegmentSize > long.MaxValue / Math.Max(1, effectiveArticleCapacity)
             ? long.MaxValue
             : ExpectedSegmentSize * effectiveArticleCapacity;
-        var effectiveTargetBytes = Math.Min(readAheadBytes, capacityBytes);
+        var effectiveTargetBytes = Math.Min(effectiveReadAheadBytes, capacityBytes);
         return MultiSegmentStream.Create(segmentIds, usenetClient, bufferedArticleCapacity, effectiveTargetBytes,
-            ExpectedSegmentSize, failFastOnFirstSegment, cancellationToken, urgentFirstSegment);
+            ExpectedSegmentSize, failFastOnFirstSegment, cancellationToken, urgentFirstSegment, maxBytesToRead);
     }
 
     internal static int CalculateBufferedArticleCapacity(long targetBytes, long expectedSegmentSize)

@@ -13,8 +13,11 @@ internal sealed class PrepFallbackContext : IDisposable
     internal const int MaxConcurrentRequestsPerHost = 12;
     private static readonly TimeSpan CapacityRefreshInterval = TimeSpan.FromMilliseconds(25);
 
+    private const int UnresponsiveTimeoutThreshold = 2;
     private readonly ConcurrentDictionary<string, HostAdmissionGate> _hosts =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<MultiConnectionNntpClient, int> _providerTimeouts = new();
+    private readonly ConcurrentDictionary<MultiConnectionNntpClient, byte> _responsiveProviders = new();
     private int _disposed;
 
     public async ValueTask<PrepFallbackLease?> EnterAsync(
@@ -22,13 +25,33 @@ internal sealed class PrepFallbackContext : IDisposable
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (_providerTimeouts.TryGetValue(provider, out var timeouts) &&
+            timeouts >= UnresponsiveTimeoutThreshold)
+            return null;
         return await GetHost(provider)
             .EnterAsync(cancellationToken)
             .ConfigureAwait(false);
     }
 
-    public void MarkResponsive(MultiConnectionNntpClient provider) =>
+    public void MarkResponsive(MultiConnectionNntpClient provider)
+    {
+        _responsiveProviders.TryAdd(provider, 0);
+        _providerTimeouts.TryRemove(provider, out _);
         GetHost(provider).MarkResponsive();
+    }
+
+    /// <summary>
+    /// Tracks consecutive timeouts for a fallback provider that has never
+    /// responded during this prep run. A single stalled socket does not poison
+    /// sibling accounts on the same host, while a blackholed provider stops
+    /// consuming probation windows for every remaining file after repeated
+    /// timeouts.
+    /// </summary>
+    public void RecordTimeout(MultiConnectionNntpClient provider)
+    {
+        if (_responsiveProviders.ContainsKey(provider)) return;
+        _providerTimeouts.AddOrUpdate(provider, 1, static (_, count) => count + 1);
+    }
 
     /// <summary>
     /// Marks every configured account using this hostname unavailable for the
@@ -158,7 +181,18 @@ internal sealed class PrepFallbackContext : IDisposable
             return true;
         }
 
-        public void Exit() => _slots.Release();
+        public void Exit()
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            try
+            {
+                _slots.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The prep context already ended while a stream finished unwinding.
+            }
+        }
 
         public void Dispose()
         {

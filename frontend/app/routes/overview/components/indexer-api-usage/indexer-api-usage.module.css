@@ -7,6 +7,11 @@
     min-width: 0;
 }
 
+.embedded {
+    overflow: hidden;
+    min-width: 0;
+}
+
 .tableWrap {
     overflow-x: auto;
     margin: 0 -20px;

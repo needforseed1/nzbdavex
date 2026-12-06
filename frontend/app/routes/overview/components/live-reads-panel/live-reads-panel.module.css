@@ -44,6 +44,11 @@
     font-weight: 500;
     font-variant-numeric: tabular-nums;
     margin-left: auto;
+    text-decoration: none;
+}
+
+.count:hover {
+    color: var(--text-primary);
 }
 
 .grid {
@@ -62,6 +67,54 @@
     flex-direction: column;
     gap: 8px;
     min-width: 0;
+    text-decoration: none;
+    color: inherit;
+    transition: border-color 120ms ease;
+}
+
+.card:hover {
+    border-color: var(--text-muted);
+}
+
+.cardTop {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+}
+
+.badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.badgePlayback,
+.badgeWarn,
+.badgeDanger {
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.badgePlayback {
+    background: rgba(52, 211, 153, 0.14);
+    color: var(--success);
+}
+
+.badgeWarn {
+    background: rgba(202, 138, 4, 0.18);
+    color: #eab308;
+}
+
+.badgeDanger {
+    background: rgba(220, 38, 38, 0.18);
+    color: var(--danger-muted);
 }
 
 .fileName {

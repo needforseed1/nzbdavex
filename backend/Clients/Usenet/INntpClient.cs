@@ -80,6 +80,9 @@ public interface INntpClient : IDisposable
         IReadOnlyList<string> segmentIds, int depth, int fallbackConcurrency, IProgress<int>? progress,
         CancellationToken cancellationToken, bool qualifyProviders = true);
 
+    Task<IReadOnlyList<string>> CheckSegmentsCollectMissingPipelinedAsync(
+        IReadOnlyList<string> segmentIds, int depth, CancellationToken cancellationToken);
+
     // pipelining config (0 = disabled). Resolved from ConfigManager at the downloading layer.
     int PipeliningDepth { get; }
 }

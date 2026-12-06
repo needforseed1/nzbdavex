@@ -60,10 +60,11 @@ public class HealthCheckQueueTests : IAsyncLifetime
     [InlineData(new HealthResult[0], 7, 1)]
     [InlineData(new[] { HealthResult.Healthy }, 7, 1)]
     [InlineData(new[] { HealthResult.Healthy, HealthResult.Unhealthy }, 7, 3)]
-    [InlineData(new[] { HealthResult.Unhealthy, HealthResult.Unverified, HealthResult.Unhealthy }, 7, 7)]
+    [InlineData(new[] { HealthResult.Unhealthy, HealthResult.Unverified, HealthResult.Unhealthy }, 7, 30)]
+    [InlineData(new[] { HealthResult.Unhealthy, HealthResult.Unhealthy }, 45, 45)]
     [InlineData(new[] { HealthResult.Unhealthy, HealthResult.Unhealthy, HealthResult.Healthy }, 7, 1)]
-    [InlineData(new[] { HealthResult.Unhealthy }, 2, 2)]
-    public async Task RepeatedFailuresBackOffToTheNormalInterval(HealthResult[] history, int intervalDays, int expectedDays)
+    [InlineData(new[] { HealthResult.Unhealthy }, 2, 3)]
+    public async Task RepeatedFailuresBackOffToThirtyDaysOrLongerInterval(HealthResult[] history, int intervalDays, int expectedDays)
     {
         var file = File("file", Guid.NewGuid(), Now);
         for (var i = 0; i < history.Length; i++)
@@ -73,6 +74,27 @@ public class HealthCheckQueueTests : IAsyncLifetime
 
         Assert.Equal(TimeSpan.FromDays(expectedDays),
             await HealthCheckService.UnhealthyRetryDelayAsync(_db, file.Id, intervalDays, default));
+    }
+
+    [Theory]
+    [InlineData(new HealthResult[0], false, 1)]
+    [InlineData(new[] { HealthResult.Healthy }, false, 1)]
+    [InlineData(new[] { HealthResult.Unverified }, false, 6)]
+    [InlineData(new[] { HealthResult.Unverified, HealthResult.Unverified }, false, 24)]
+    [InlineData(new[] { HealthResult.Unverified, HealthResult.Healthy }, false, 1)]
+    [InlineData(new HealthResult[0], true, 24)]
+    public async Task RepeatedUnverifiedChecksBackOffAndUnusableMetadataSkipsTo24Hours(
+        HealthResult[] history, bool invalidMetadata, int expectedHours)
+    {
+        var file = File("unverified", Guid.NewGuid(), Now);
+        for (var i = 0; i < history.Length; i++)
+            _db.HealthCheckResults.Add(new HealthCheckResult { Id = Guid.NewGuid(), DavItemId = file.Id, Path = file.Path,
+                CreatedAt = Now.AddHours(i - history.Length), Result = history[i] });
+        await _db.SaveChangesAsync();
+
+        Exception error = invalidMetadata ? new InvalidDataException("File has no usable article metadata.") : new TimeoutException("timeout");
+        Assert.Equal(TimeSpan.FromHours(expectedHours),
+            await HealthCheckSchedule.UnverifiedRetryDelayAsync(_db, file.Id, error, default));
     }
 
     [Fact]

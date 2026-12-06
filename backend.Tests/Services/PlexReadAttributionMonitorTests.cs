@@ -467,35 +467,65 @@ public class PlexReadAttributionMonitorTests
     }
 
     [Fact]
-    public void TwoPlexSessionsForTheSameMediaRemainUnattributed()
+    public void MultipleExactPathSessionsPreservePlaybackWithoutConflictingPlayerAttribution()
     {
         var davItemId = Guid.NewGuid();
         using var client = new PlexClient();
         var monitor = CreateMonitor(client);
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var session = new PlexSessionObservation
+        var server = new PlexServerInfo("Plex", "1", "server");
+        var firstViewer = new PlexSessionObservation
         {
             SessionKey = "session-one",
+            PlayerMachineIdentifier = "player-one",
+            Product = "Plex for Apple TV",
+            PlayerTitle = "Living Room",
+            Platform = "tvOS",
+            RatingKey = "42",
+            Title = "Example",
             State = "playing",
             MediaPartPath = $"/mount/.ids/{davItemId}",
         };
-        monitor.RecordSessions(
-            [
-                session,
-                session with { SessionKey = "session-two" },
-            ],
-            new PlexServerInfo("Plex", "1", "server"),
-            now);
+        var secondViewer = firstViewer with
+        {
+            SessionKey = "session-two",
+            PlayerMachineIdentifier = "player-two",
+            Product = "Plex Web",
+            PlayerTitle = "Chrome",
+            Platform = "Chrome",
+        };
+        monitor.RecordSessions([firstViewer, secondViewer], server, now);
 
-        Assert.Null(monitor.Match(
-            now - 500,
-            now + 500,
-            davItemId,
-            "rclone/v1.70"));
+        var shared = monitor.Match(now - 500, now + 500, davItemId, "rclone/v1.70");
+        Assert.NotNull(shared);
+        Assert.Equal("playback", shared.Purpose);
+        Assert.Equal("exact-path", shared.Confidence);
+        Assert.Null(shared.Product);
+        Assert.Null(shared.Player);
+        Assert.Null(shared.Platform);
+        Assert.Null(shared.PlaybackImpact);
+        Assert.Equal("42", shared.RatingKey);
+
+        // Same player switching SessionKey (e.g., audio/subtitle/transcode change)
+        // keeps its player identity.
+        var switchedAt = now + 60_000;
+        monitor.RecordSessions([firstViewer], server, switchedAt);
+        monitor.RecordSessions(
+            [firstViewer with { SessionKey = "session-three", IsTranscode = true }],
+            server,
+            switchedAt + 2_000);
+        var switched = monitor.Match(switchedAt, switchedAt + 2_000, davItemId, "rclone/v1.70");
+        Assert.NotNull(switched);
+        Assert.Equal("playback", switched.Purpose);
+        Assert.Equal("exact-path", switched.Confidence);
+        Assert.Equal("Plex for Apple TV", switched.Product);
+        Assert.Equal("Living Room", switched.Player);
+        Assert.True(switched.IsTranscode);
+        Assert.Null(switched.PlaybackImpact);
     }
 
     [Fact]
-    public void LiveAttributionRequiresFreshUniqueExactPlaybackAndTracksStateChanges()
+    public void LiveAttributionRequiresFreshExactPlaybackAndTracksStateChanges()
     {
         using var client = new PlexClient();
         var monitor = CreateMonitor(client);
@@ -504,7 +534,11 @@ public class PlexReadAttributionMonitorTests
         var server = new PlexServerInfo("Plex", "1", "server");
         var session = new PlexSessionObservation
         {
-            SessionKey = "one", State = "playing", MediaPartPath = $"/mount/.ids/{id}",
+            SessionKey = "one",
+            PlayerMachineIdentifier = "player-one",
+            Product = "Plex Web",
+            State = "playing",
+            MediaPartPath = $"/mount/.ids/{id}",
         };
         monitor.RecordSessions([session], server, now);
         Assert.NotNull(monitor.MatchLive(id, "rclone/v1.75", now));
@@ -514,8 +548,14 @@ public class PlexReadAttributionMonitorTests
         Assert.Null(monitor.MatchLive(id, "rclone/v1.75", now + 1_000));
         monitor.RecordSessions([session with { State = "buffering" }], server, now + 2_000);
         Assert.NotNull(monitor.MatchLive(id, "rclone/v1.75", now + 2_000));
-        monitor.RecordSessions([session, session with { SessionKey = "two" }], server, now + 3_000);
-        Assert.Null(monitor.MatchLive(id, "rclone/v1.75", now + 3_000));
+        monitor.RecordSessions(
+            [session, session with { SessionKey = "two", PlayerMachineIdentifier = "player-two" }],
+            server,
+            now + 3_000);
+        var multiLive = monitor.MatchLive(id, "rclone/v1.75", now + 3_000);
+        Assert.NotNull(multiLive);
+        Assert.Equal("playback", multiLive.Purpose);
+        Assert.Null(multiLive.Product);
     }
 
     private static PlexReadAttributionMonitor CreateMonitor(PlexClient client)

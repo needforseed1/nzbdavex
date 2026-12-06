@@ -4,26 +4,167 @@
     padding: 32px 32px;
     color: var(--text-secondary);
     font-size: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
 }
 
-.alert {
-    margin-bottom: 35px;
-
-    .list {
-        margin-bottom: 0;
-    }
-
-    .listItem {
-        margin-top: 5px
-    }
+.pageHeader {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
 }
 
-.section {
-    margin-bottom: 35px;
+.pageTitle {
+    margin: 0;
+    color: var(--text-primary);
+    font-size: 24px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
 }
 
-.section:last-child {
-    margin-bottom: 0;
+.card {
+    width: 100%;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+    padding: 20px 22px;
+}
+
+.cardHeader {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    margin-bottom: 14px;
+}
+
+.cardTitle {
+    margin: 0;
+    color: var(--text-primary);
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+}
+
+.statusPill {
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 500;
+    background: var(--bg-surface);
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    white-space: nowrap;
+}
+
+.mutedText {
+    margin: 0;
+    color: var(--text-muted);
+}
+
+.activeHeader {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+}
+
+.activeFile {
+    color: var(--text-primary);
+    font-weight: 500;
+    overflow-wrap: anywhere;
+}
+
+.activePause {
+    color: var(--text-muted);
+    font-size: 0.85rem;
+    margin-top: 2px;
+}
+
+.activeMeta {
+    margin: 8px 0 0;
+    color: var(--text-muted);
+    font-size: 0.85rem;
+}
+
+.queueDivider {
+    margin-top: 16px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.upcomingSummary {
+    cursor: pointer;
+    line-height: 1.5;
+    color: var(--text-primary);
+    font-weight: 500;
+}
+
+.upcomingCounts {
+    color: var(--text-muted);
+    font-weight: 400;
+}
+
+.upcomingControls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.upcomingMeta {
+    white-space: nowrap;
+}
+
+.disclosureCard > summary {
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+}
+
+.disclosureCard > summary::-webkit-details-marker {
+    display: none;
+}
+
+.disclosureTitle {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-primary);
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+}
+
+.disclosureChevron {
+    width: 16px;
+    height: 16px;
+    color: var(--text-muted);
+    transition: transform 150ms ease;
+    flex-shrink: 0;
+}
+
+.disclosureCard[open] .disclosureChevron {
+    transform: rotate(180deg);
+}
+
+.disclosureBody {
+    margin-top: 14px;
+}
+
+.pager {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+    margin-top: 12px;
 }
 
 .reasonSummary {
@@ -87,16 +228,15 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .detailsChevron { transition: none; }
+    .detailsChevron,
+    .disclosureChevron {
+        transition: none;
+    }
 }
 
 .issueName,
-.queueName {
+.upcomingName {
     overflow-wrap: anywhere;
-}
-
-.mobileLabel {
-    display: none;
 }
 
 /* Phones: each issue becomes a card. The NZB name gets the full width, since
@@ -104,22 +244,29 @@
 @media not (min-width: 720px) {
     .container {
         padding: 14px 10px;
+        gap: 14px;
     }
 
-    .issueTable > thead {
+    .card {
+        padding: 16px 14px;
+    }
+
+    .issueTable > thead,
+    .upcomingTable > thead {
         display: none;
     }
 
     .issueTable,
     .issueTable > tbody,
     .issueTable > tbody > tr,
-    .queueTable,
-    .queueTable > thead,
-    .queueTable > tbody {
+    .upcomingTable,
+    .upcomingTable > tbody,
+    .upcomingTable > tbody > tr {
         display: block;
     }
 
-    .issueTable > tbody > tr > td {
+    .issueTable > tbody > tr > td,
+    .upcomingTable > tbody > tr > td {
         display: block;
         padding: 0;
         border: 0;
@@ -130,7 +277,8 @@
         border-bottom: 1px solid var(--border-subtle);
     }
 
-    .issueName {
+    .issueName,
+    .upcomingName {
         color: var(--text-primary);
         font-weight: 500;
         line-height: 1.35;
@@ -175,40 +323,15 @@
         border-bottom: 0;
     }
 
-    .queueTable > thead > tr,
-    .queueTable > tbody > tr {
-        display: grid;
-        grid-template-columns: 2.25rem minmax(0, 1fr);
+    .upcomingTable > tbody > tr {
+        padding: 10px 2px;
         border-bottom: 1px solid var(--border-subtle);
     }
 
-    .queueTable > thead > tr > th,
-    .queueTable > tbody > tr > td {
-        padding: 10px 4px;
-        border: 0;
-    }
-
-    .queueTable > thead > tr > th:last-child {
-        display: none;
-    }
-
-    .queueTable > tbody > tr > td:first-child {
-        grid-row: span 2;
-    }
-
-    .queueName {
-        padding-bottom: 2px !important;
-        color: var(--text-primary);
-    }
-
-    .queueDate {
-        grid-column: 2;
-        padding-top: 0 !important;
+    .upcomingMeta {
+        white-space: normal;
+        margin-top: 4px;
         color: var(--text-muted);
-        font-size: 0.8rem;
-    }
-
-    .mobileLabel {
-        display: inline;
+        font-size: 0.85rem;
     }
 }

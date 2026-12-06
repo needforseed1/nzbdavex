@@ -80,9 +80,10 @@ public class CachedRarImportTests
         Assert.Equal(mount.HistoryItemId, item.HistoryItemId);
         Assert.Equal(mount.HistoryItemId, item.NzbBlobId);
         Assert.Equal(imported.Id, item.FileBlobId);
-        // Adopting a cached map does not change lazy-import health bookkeeping.
-        Assert.Null(item.LastHealthCheck);
-        Assert.Null(item.NextHealthCheck);
+        // Full import verification covers every RAR volume (including pending parts),
+        // so verified imports record their initial health check and schedule.
+        Assert.NotNull(item.LastHealthCheck);
+        Assert.NotNull(item.NextHealthCheck);
 
         var reloaded = MemoryPackSerializer.Deserialize<DavMultipartFile>(
             MemoryPackSerializer.Serialize(imported));

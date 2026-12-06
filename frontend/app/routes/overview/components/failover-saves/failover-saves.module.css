@@ -403,6 +403,14 @@
     stroke-linejoin: round;
 }
 
+.trendBar {
+    fill: rgba(52, 211, 153, 0.55);
+}
+
+.trendBarActive {
+    fill: var(--success);
+}
+
 .trendCrosshair {
     position: absolute;
     top: 0;

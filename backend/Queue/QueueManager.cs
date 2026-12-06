@@ -18,6 +18,7 @@ public class QueueManager : IDisposable
 
     private readonly ConcurrentDictionary<Guid, int> _retryAttempts = new();
     private readonly ConcurrentDictionary<Guid, int> _unverifiableAttempts = new();
+    private readonly ItemSettlementSignal _itemSettlement = new();
 
     private readonly UsenetStreamingClient _usenetClient;
     private readonly CancellationTokenSource? _cancellationTokenSource;
@@ -165,8 +166,66 @@ public class QueueManager : IDisposable
                 _unverifiableAttempts.TryRemove(id, out _);
                 _providerUsageTracker.Clear(id);
                 _sourceTracker.ConsumeIsProfileFlow(id);
+                NotifyItemSettled(id);
             }
         }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Wakes immediately when the given queue item finishes processing or is
+    /// removed, falling back after <paramref name="maxWait"/> so callers can
+    /// still check stall progress or handle items settled before registration.
+    /// </summary>
+    public Task WaitForItemSettledAsync(Guid queueItemId, TimeSpan maxWait, CancellationToken ct) =>
+        _itemSettlement.WaitAsync(queueItemId, maxWait, ct);
+
+    internal void NotifyItemSettled(Guid queueItemId) =>
+        _itemSettlement.Notify(queueItemId);
+
+    internal sealed class ItemSettlementSignal
+    {
+        private readonly ConcurrentDictionary<Guid, TaskCompletionSource> _waiters = new();
+
+        public async Task WaitAsync(Guid queueItemId, TimeSpan maxWait, CancellationToken ct)
+        {
+            var tcs = _waiters.GetOrAdd(
+                queueItemId,
+                static _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            if (tcs.Task.IsCompleted)
+            {
+                _waiters.TryRemove(new KeyValuePair<Guid, TaskCompletionSource>(queueItemId, tcs));
+                return;
+            }
+
+            using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var delay = Task.Delay(maxWait, delayCts.Token);
+            var winner = await Task.WhenAny(tcs.Task, delay).ConfigureAwait(false);
+            if (ReferenceEquals(winner, tcs.Task))
+            {
+                delayCts.Cancel();
+                _waiters.TryRemove(new KeyValuePair<Guid, TaskCompletionSource>(queueItemId, tcs));
+                return;
+            }
+
+            await delay.ConfigureAwait(false);
+            if (tcs.Task.IsCompleted)
+                _waiters.TryRemove(new KeyValuePair<Guid, TaskCompletionSource>(queueItemId, tcs));
+        }
+
+        public void Notify(Guid queueItemId)
+        {
+            if (_waiters.TryRemove(queueItemId, out var tcs))
+                tcs.TrySetResult();
+        }
+
+        public void ReleaseAll()
+        {
+            foreach (var kv in _waiters)
+            {
+                if (_waiters.TryRemove(kv))
+                    kv.Value.TrySetResult();
+            }
+        }
     }
 
     private async Task ProcessQueueAsync(CancellationToken ct)
@@ -192,12 +251,15 @@ public class QueueManager : IDisposable
                 ArticleCachingNntpClient? cachingUsenetClient = null;
                 CancellationTokenSource? queueItemCancellationTokenSource = null;
                 Stream? queueNzbStream = null;
+                Guid? processedItemId = null;
                 try
                 {
+                    var queueCheckTime = DateTime.Now;
                     var topItem = await GetAndStartQueueItemAsync(_semaphore,
-                        () => dbClient.GetTopQueueItem(ct),
+                        () => dbClient.GetTopQueueItem(ct, queueCheckTime),
                         (item, stream) =>
                         {
+                            processedItemId = item.Id;
                             queueNzbStream = stream;
                             // Cache and cancellation remain scoped to this job.
                             cachingUsenetClient = new ArticleCachingNntpClient(_usenetClient);
@@ -207,9 +269,11 @@ public class QueueManager : IDisposable
                         }, ct).ConfigureAwait(false);
                     if (topItem.queueItem is null)
                     {
-                        // Wake at the advertised retry deadline, or when new work arrives.
+                        // Use the same timestamp snapshot as GetTopQueueItem so a
+                        // PauseUntil boundary cannot slip between the two queries
+                        // and drop into a full 1-minute idle sleep.
                         var nextPauseUntil = await dbClient
-                            .GetNextQueueItemPauseUntilAsync(ct).ConfigureAwait(false);
+                            .GetNextQueueItemPauseUntilAsync(ct, queueCheckTime).ConfigureAwait(false);
                         if (nextPauseUntil.HasValue) AwakenQueue(nextPauseUntil);
                         await _sleepingQueueSignal
                             .WaitAsync(TimeSpan.FromMinutes(1), ct).ConfigureAwait(false);
@@ -223,6 +287,7 @@ public class QueueManager : IDisposable
                     // Unpublish under the removal lock before disposing the CTS;
                     // a concurrent removal must never cancel a disposed job.
                     await LockAsync(() => { _inProgressQueueItem = null; }).ConfigureAwait(false);
+                    if (processedItemId is { } settledId) NotifyItemSettled(settledId);
                     queueItemCancellationTokenSource?.Dispose();
                     cachingUsenetClient?.Dispose();
                     if (queueNzbStream is not null)
@@ -396,6 +461,7 @@ public class QueueManager : IDisposable
         _cancellationTokenSource?.Cancel();
         _cancellationTokenSource?.Dispose();
         _sleepingQueueSignal.Dispose();
+        _itemSettlement.ReleaseAll();
     }
 
     private class InProgressQueueItem

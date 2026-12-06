@@ -145,7 +145,11 @@ public class HealthRecheckTests
     {
         var error = new TimeoutException("Article availability check timed out.");
         Assert.Equal(HealthCheckResult.HealthResult.Unhealthy, HealthCheckService.IncompleteVerdict(1383, error).Result);
-        Assert.Equal(HealthCheckResult.HealthResult.Unverified, HealthCheckService.IncompleteVerdict(0, error).Result);
+        var unverified = HealthCheckService.IncompleteVerdict(0, error);
+        Assert.Equal(HealthCheckResult.HealthResult.Unverified, unverified.Result);
+        Assert.EndsWith("Retry due in one hour.", unverified.Message);
+        Assert.EndsWith("Retry due in 6 hours.", HealthCheckService.IncompleteVerdict(0, error, TimeSpan.FromHours(6)).Message);
+        Assert.EndsWith("Retry due in 24 hours.", HealthCheckService.IncompleteVerdict(0, error, TimeSpan.FromHours(24)).Message);
     }
 
     [Fact]

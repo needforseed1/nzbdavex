@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { filesFolderLink, healthRecheckLink, historyItemLink, logsLink, mountedNzbName } from "./deep-links";
+import { filesFolderLink, historyItemLink, logsLink, mountedNzbName } from "./deep-links";
 
 test("logs links use the Logs page's own filter parameters", () => {
     assert.equal(logsLink("Show.S01E01 & more"), "/logs?q=Show.S01E01+%26+more");
@@ -24,11 +24,6 @@ test("history links only accept item ids the history API can parse", () => {
         "/queue?hid=0b3c6d2e-1f4a-4c1b-9a77-5e2f3d4c5b6a#history");
     assert.equal(historyItemLink("not-a-guid"), null);
     assert.equal(historyItemLink(undefined), null);
-});
-
-test("health links need something to search for", () => {
-    assert.equal(healthRecheckLink("Movie 2024"), "/health?q=Movie%202024");
-    assert.equal(healthRecheckLink(""), null);
 });
 
 test("mounted paths name the NZB folder, not the file inside it", () => {

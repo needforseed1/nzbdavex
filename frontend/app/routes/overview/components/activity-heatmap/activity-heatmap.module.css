@@ -6,6 +6,10 @@
     overflow: hidden;
 }
 
+.embedded {
+    overflow: hidden;
+}
+
 .header {
     display: flex;
     justify-content: space-between;

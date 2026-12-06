@@ -611,11 +611,16 @@ public class PipelinedFallbackTests
 
         static void AssertQualificationUsedFourLanes(CoveragePipelineClient client)
         {
-            var qualificationBatches = client.Batches
-                .Where(batch => batch.Length == 32)
+            var wave1Batches = client.Batches
+                .Take(4)
                 .ToArray();
-            Assert.Equal(4, qualificationBatches.Length);
-            Assert.Equal(128, qualificationBatches.SelectMany(batch => batch).Distinct().Count());
+            var wave2Batches = client.Batches
+                .Where(batch => batch.Length == 30)
+                .ToArray();
+            Assert.Equal(4, wave1Batches.Length);
+            Assert.All(wave1Batches, batch => Assert.Equal(2, batch.Length));
+            Assert.Equal(4, wave2Batches.Length);
+            Assert.Equal(128, wave1Batches.Concat(wave2Batches).SelectMany(batch => batch).Distinct().Count());
         }
     }
 
@@ -638,8 +643,10 @@ public class PipelinedFallbackTests
             qualification, segments, depth: 8, fallbackConcurrency: 8,
             progress, CancellationToken.None);
 
-        Assert.Single(firstClient.Batches, batch => batch.Length == 128);
-        Assert.Single(secondClient.Batches, batch => batch.Length == 128);
+        Assert.Equal(8, firstClient.Batches.First().Length);
+        Assert.Single(firstClient.Batches, batch => batch.Length == 120);
+        Assert.Equal(8, secondClient.Batches.First().Length);
+        Assert.Single(secondClient.Batches, batch => batch.Length == 120);
         Assert.Equal(segments.Length, progress.Maximum);
     }
 
@@ -665,8 +672,10 @@ public class PipelinedFallbackTests
                 progress, CancellationToken.None)
             .WaitAsync(TimeSpan.FromSeconds(2));
 
-        Assert.Single(evenClient.Batches, batch => batch.Length == 128);
-        Assert.Single(oddClient.Batches, batch => batch.Length == 128);
+        Assert.Equal(8, evenClient.Batches.First().Length);
+        Assert.Single(evenClient.Batches, batch => batch.Length == 120);
+        Assert.Equal(8, oddClient.Batches.First().Length);
+        Assert.Single(oddClient.Batches, batch => batch.Length == 120);
         Assert.Equal(segments.Length, progress.Maximum);
     }
 
@@ -749,8 +758,8 @@ public class PipelinedFallbackTests
 
         Assert.Single(firstMissing.Batches);
         Assert.Single(secondMissing.Batches);
-        Assert.Equal(128, firstMissing.Batches.Single().Length);
-        Assert.Equal(128, secondMissing.Batches.Single().Length);
+        Assert.Equal(8, firstMissing.Batches.Single().Length);
+        Assert.Equal(8, secondMissing.Batches.Single().Length);
     }
 
     [Fact]
@@ -773,12 +782,12 @@ public class PipelinedFallbackTests
                 segments, depth: 8, fallbackConcurrency: 8,
                 progress: null, CancellationToken.None));
 
-        Assert.Equal(128, exception.SampleSize);
-        Assert.InRange(exception.AggregateCoverage, 1, 127);
+        Assert.Equal(8, exception.SampleSize);
+        Assert.InRange(exception.AggregateCoverage, 1, 7);
         Assert.Single(firstPartial.Batches);
         Assert.Single(secondPartial.Batches);
-        Assert.Equal(128, firstPartial.Batches.Single().Length);
-        Assert.Equal(128, secondPartial.Batches.Single().Length);
+        Assert.Equal(8, firstPartial.Batches.Single().Length);
+        Assert.Equal(8, secondPartial.Batches.Single().Length);
     }
 
     [Fact]
@@ -802,7 +811,8 @@ public class PipelinedFallbackTests
                 progress: null, CancellationToken.None)
             .WaitAsync(TimeSpan.FromSeconds(2));
 
-        Assert.Contains(rescue.Batches, batch => batch.Length == 128);
+        Assert.Contains(rescue.Batches, batch => batch.Length == 8);
+        Assert.Contains(rescue.Batches, batch => batch.Length > 100 && batch.Length < 128);
         Assert.Contains(rescue.Batches, batch => batch.Length > 128);
     }
 
@@ -824,7 +834,8 @@ public class PipelinedFallbackTests
                 progress: null, CancellationToken.None)
             .WaitAsync(TimeSpan.FromSeconds(2));
 
-        Assert.Contains(rescue.Batches, batch => batch.Length == 128);
+        Assert.Contains(rescue.Batches, batch => batch.Length == 8);
+        Assert.Contains(rescue.Batches, batch => batch.Length == 120);
     }
 
     [Fact]
@@ -930,7 +941,7 @@ public class PipelinedFallbackTests
             _ => true,
             async (batch, cancellationToken) =>
             {
-                if (batch <= 4) return;
+                if (batch <= 8) return; // Wave 1 (4 lanes) + Wave 2 (4 lanes) qualification
                 bulkStarted.TrySetResult();
                 await releaseBulk.Task.WaitAsync(cancellationToken);
             });
@@ -1181,11 +1192,11 @@ public class PipelinedFallbackTests
         Assert.True(firstFarm.Batches.Count > 1);
         Assert.True(secondFarm.Batches.Count > 1);
 
-        // After qualification, partial peers receive disjoint primary work.
-        // A miss on one goes directly to the complete provider rather than
-        // repeating through the other account with identical coverage.
-        var firstFarmBulkSegments = firstFarm.Batches.Skip(1).SelectMany(x => x).ToHashSet();
-        var secondFarmBulkSegments = secondFarm.Batches.Skip(1).SelectMany(x => x).ToHashSet();
+        // After qualification (Wave 1 + Wave 2), partial peers receive disjoint
+        // primary work. A miss on one goes directly to the complete provider
+        // rather than repeating through the other account with identical coverage.
+        var firstFarmBulkSegments = firstFarm.Batches.Skip(2).SelectMany(x => x).ToHashSet();
+        var secondFarmBulkSegments = secondFarm.Batches.Skip(2).SelectMany(x => x).ToHashSet();
         Assert.Empty(firstFarmBulkSegments.Intersect(secondFarmBulkSegments));
     }
 
@@ -1245,7 +1256,7 @@ public class PipelinedFallbackTests
         var activeBulkLanes = 0;
         async Task HoldBulkLane(int batch, CancellationToken cancellationToken)
         {
-            if (batch == 1) return; // qualification probe
+            if (batch <= 2) return; // Wave 1 + Wave 2 qualification probes
             if (Interlocked.Increment(ref activeBulkLanes) == lanes)
                 allBulkLanesStarted.TrySetResult();
             try

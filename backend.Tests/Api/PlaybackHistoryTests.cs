@@ -721,6 +721,68 @@ public class PlaybackHistoryTests
     }
 
     [Fact]
+    public void PlexPlaybackFragmentBeatsLargerPausedFragmentAndExactPrebufferingCountsAsPlayback()
+    {
+        var davItemId = Guid.NewGuid();
+        var playingFragment = CreateRow(
+            startedAt: 1_000_000,
+            endedAt: 1_060_000,
+            davItemId: davItemId,
+            clientUserAgent: "rclone/v1.75",
+            bytesServed: 40_000_000);
+        playingFragment.PlexPurpose = "playback";
+        playingFragment.PlexConfidence = "exact-path";
+        playingFragment.PlexProduct = "Plex for Apple TV";
+
+        var largerPausedFragment = CreateRow(
+            startedAt: 1_120_000,
+            endedAt: 1_240_000,
+            davItemId: davItemId,
+            clientUserAgent: "rclone/v1.75",
+            bytesServed: 200_000_000);
+        largerPausedFragment.PlexPurpose = "paused";
+        largerPausedFragment.PlexConfidence = "exact-path";
+        largerPausedFragment.PlexProduct = "Plex for Apple TV";
+
+        var grouped = Assert.Single(PlaybackHistory.GroupIntoPlays(
+        [
+            PlaybackHistory.BuildSession(playingFragment, Providers()),
+            PlaybackHistory.BuildSession(largerPausedFragment, Providers()),
+        ]));
+
+        Assert.Equal("playback", grouped.PlexPurpose);
+        Assert.True(grouped.IsPlexPlayback);
+        Assert.True(PlaybackHistory.MatchesFilter(grouped, "playback"));
+
+        var bufferingRow = CreateRow(
+            davItemId: Guid.NewGuid(),
+            clientUserAgent: "rclone/v1.75",
+            bytesServed: 15_000_000);
+        bufferingRow.PlexPurpose = "prebuffering";
+        bufferingRow.PlexConfidence = "exact-path";
+        var bufferingPlay = Assert.Single(PlaybackHistory.GroupIntoPlays(
+        [
+            PlaybackHistory.BuildSession(bufferingRow, Providers()),
+        ]));
+        Assert.Equal("prebuffering", bufferingPlay.PlexPurpose);
+        Assert.True(bufferingPlay.IsPlexPlayback);
+        Assert.True(PlaybackHistory.MatchesFilter(bufferingPlay, "playback"));
+
+        var pausedOnlyRow = CreateRow(
+            davItemId: Guid.NewGuid(),
+            clientUserAgent: "rclone/v1.75",
+            bytesServed: 15_000_000);
+        pausedOnlyRow.PlexPurpose = "paused";
+        pausedOnlyRow.PlexConfidence = "exact-path";
+        var pausedOnly = Assert.Single(PlaybackHistory.GroupIntoPlays(
+        [
+            PlaybackHistory.BuildSession(pausedOnlyRow, Providers()),
+        ]));
+        Assert.False(pausedOnly.IsPlexPlayback);
+        Assert.False(PlaybackHistory.MatchesFilter(pausedOnly, "playback"));
+    }
+
+    [Fact]
     public void MountPurpose_IdentifiesSymlinkResolutionAndDropsCoincidentalPlexPlayback()
     {
         var row = CreateRow(

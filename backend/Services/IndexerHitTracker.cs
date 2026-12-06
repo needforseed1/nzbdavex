@@ -28,7 +28,8 @@ public class IndexerHitTracker
     public record HitCheckResult(bool Allowed, int CurrentCount, int Limit, DateTimeOffset ResetAt);
 
     // Per-indexer snapshot of current hit counts in the active reset window. Limits are
-    // included as nullable for the unlimited case; ResetAt is the next reset boundary.
+    // included as nullable for the unlimited case; ResetAt is the next reset boundary
+    // (for rolling windows, the moment the oldest hit expires, or null when unused).
     public record UsageSnapshot(
         string IndexerId,
         string IndexerName,
@@ -36,7 +37,8 @@ public class IndexerHitTracker
         int? ApiHitLimit,
         int DownloadHits,
         int? DownloadHitLimit,
-        DateTimeOffset ResetAt);
+        DateTimeOffset? ResetAt,
+        bool IsRolling);
 
     // Returns null when no limit is configured (always allowed). Otherwise returns the
     // current count and the moment the window next clears so the caller can show a reason.
@@ -126,10 +128,14 @@ public class IndexerHitTracker
         var result = new List<UsageSnapshot>(indexers.Count);
         foreach (var i in indexers)
         {
+            var isRolling = i.ResetHourUtc is not int hour || hour < 0 || hour > 23;
             var (windowStart, nextResetAt) = ComputeWindow(now, i.ResetHourUtc);
-            var indexerHits = hits.Where(h => h.IndexerName == i.Id && h.AccessedAt >= windowStart);
+            var indexerHits = hits.Where(h => h.IndexerName == i.Id && h.AccessedAt >= windowStart).ToList();
             var apiCount = indexerHits.Count(h => h.Type == IndexerApiHit.HitType.Search);
             var downloadCount = indexerHits.Count(h => h.Type == IndexerApiHit.HitType.Download);
+            DateTimeOffset? effectiveResetAt = isRolling
+                ? (indexerHits.Count > 0 ? indexerHits.Min(h => h.AccessedAt).AddHours(24) : null)
+                : nextResetAt;
             result.Add(new UsageSnapshot(
                 IndexerId: i.Id,
                 IndexerName: i.Name,
@@ -137,7 +143,8 @@ public class IndexerHitTracker
                 ApiHitLimit: i.HitLimit > 0 ? i.HitLimit : null,
                 DownloadHits: downloadCount,
                 DownloadHitLimit: i.DownloadLimit > 0 ? i.DownloadLimit : null,
-                ResetAt: nextResetAt));
+                ResetAt: effectiveResetAt,
+                IsRolling: isRolling));
         }
         return result;
     }

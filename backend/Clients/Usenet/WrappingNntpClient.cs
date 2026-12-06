@@ -91,6 +91,13 @@ public class WrappingNntpClient(INntpClient usenetClient) : NntpClient, IQueueCo
         _usenetClient.CheckAllSegmentsPipelinedAsync(
             segmentIds, depth, fallbackConcurrency, progress, cancellationToken, qualifyProviders);
 
+    public override Task<IReadOnlyList<string>> CheckSegmentsCollectMissingPipelinedAsync(
+        IReadOnlyList<string> segmentIds,
+        int depth,
+        CancellationToken cancellationToken) =>
+        _usenetClient.CheckSegmentsCollectMissingPipelinedAsync(
+            segmentIds, depth, cancellationToken);
+
     public Task PrewarmQueueAsync(int targetConnections, CancellationToken cancellationToken) =>
         _usenetClient is IQueueConnectionWarmer warmer
             ? warmer.PrewarmQueueAsync(targetConnections, cancellationToken)
@@ -124,10 +131,11 @@ public class WrappingNntpClient(INntpClient usenetClient) : NntpClient, IQueueCo
         IReadOnlyList<string> segmentIds,
         int depth,
         int fallbackConcurrency,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken,
+        Action? onCanaryPassed = null) =>
         _usenetClient is IQueueConnectionWarmer warmer
             ? warmer.QualifyHealthCheckAsync(
-                segmentIds, depth, fallbackConcurrency, cancellationToken)
+                segmentIds, depth, fallbackConcurrency, cancellationToken, onCanaryPassed)
             : Task.FromResult(QueueHealthQualification.None);
 
     public Task CheckAllSegmentsPipelinedAfterQualificationAsync(

@@ -17,7 +17,7 @@ public partial class UsenetClient
         var operationToken = operationCts.Token;
         try
         {
-            var tcpClient = new TcpClient();
+            var tcpClient = new TcpClient { NoDelay = true };
             _tcpClient = tcpClient;
             ConfigureTcpKeepAlive(tcpClient);
 
@@ -49,13 +49,13 @@ public partial class UsenetClient
                     TargetHost = host,
                     EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls12 |
                                           System.Security.Authentication.SslProtocols.Tls13,
-                    CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.Online,
+                    CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
                 }, operationToken);
                 _stream = sslStream;
             }
 
             // Use Latin1 encoding to preserve exact byte values 0-255 for yEnc-encoded content
-            _reader = new StreamReader(_stream, Encoding.Latin1);
+            _reader = new StreamReader(_stream, Encoding.Latin1, detectEncodingFromByteOrderMarks: false, bufferSize: 32 * 1024);
             _writer = new StreamWriter(_stream, Encoding.Latin1) { AutoFlush = true };
 
             // Read the server response

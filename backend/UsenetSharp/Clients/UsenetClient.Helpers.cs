@@ -5,6 +5,8 @@ namespace UsenetSharp.Clients;
 
 public partial class UsenetClient
 {
+    private static readonly TimeSpan DefaultIoTimeout = TimeSpan.FromSeconds(10);
+
     private void CleanupConnection(bool reinitialize = true)
     {
         try { _cts?.Cancel(); } catch (ObjectDisposedException) { }
@@ -76,7 +78,7 @@ public partial class UsenetClient
     private CancellationTokenSource CreateCtsWithTimeout(CancellationToken cancellationToken)
     {
         var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(TimeSpan.FromSeconds(10));
+        cts.CancelAfter(DefaultIoTimeout);
         return cts;
     }
 

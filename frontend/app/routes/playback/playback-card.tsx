@@ -4,7 +4,7 @@ import styles from "./playback-card.module.css";
 import { PlaybackSessionRow } from "./playback-session-row";
 import { PlaybackStat } from "./playback-stat";
 import { RelatedLinks } from "~/components/related-links/related-links";
-import { filesFolderLink, healthRecheckLink, historyItemLink, logsLink } from "~/utils/deep-links";
+import { filesFolderLink, historyItemLink, logsLink } from "~/utils/deep-links";
 import {
     describeClient,
     formatAge,
@@ -222,7 +222,7 @@ function PlaybackDetail({
             <RelatedLinks className={styles.relatedLinks} links={[
                 { label: "History", to: historyItemLink(play.historyItemId), title: "The download this file came from" },
                 { label: "Files", to: filesFolderLink(play.path), title: "Open the folder in Files" },
-                { label: "Health", to: healthRecheckLink(nzbName), title: "Find this NZB to recheck its articles" },
+                { label: "Health", to: "/health", title: "Open Health checks" },
                 { label: "Logs", to: logsLink(nzbName), title: "Log entries that mention this NZB" },
             ]} />
             {!play.hasDiagnostics && (

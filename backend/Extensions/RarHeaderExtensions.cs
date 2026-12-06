@@ -108,15 +108,21 @@ public static class RarHeaderExtensions
         object rar5CryptoInfo, string password, long decodedSize, CancellationToken cancellationToken)
     {
         var info = (Rar5CryptoInfo)rar5CryptoInfo;
-        var salt = info.Salt.Concat(new byte[] { 0, 0, 0, 1 }).ToArray();
-        var derived = CryptKey5.GenerateRarPBKDF2Key(
-            password, salt, 1 << info.LG2Count, 16, cancellationToken);
+        var iterations = 1 << info.LG2Count;
+        var derived = iterations <= CryptKey5.NativePbkdf2MaxIterations
+            ? CryptKey5.DeriveNativeKeys(password, info.Salt, iterations, info.UsePswCheck, cancellationToken)
+            : CryptKey5.GenerateRarPBKDF2Key(
+                password, info.Salt.Concat(new byte[] { 0, 0, 0, 1 }).ToArray(), iterations, 16, cancellationToken);
         var check = new byte[8];
         try
         {
-            for (var i = 0; i < derived[2].Length; i++) check[i % check.Length] ^= derived[2][i];
-            if (info.UsePswCheck && !info.PswCheck.SequenceEqual(check))
-                throw new CryptographicException("The password did not match.");
+            if (info.UsePswCheck)
+            {
+                var pswSource = derived[2];
+                for (var i = 0; i < pswSource.Length; i++) check[i % check.Length] ^= pswSource[i];
+                if (!info.PswCheck.SequenceEqual(check))
+                    throw new CryptographicException("The password did not match.");
+            }
             cancellationToken.ThrowIfCancellationRequested();
             return new AesParams
             {
@@ -127,7 +133,9 @@ public static class RarHeaderExtensions
         }
         finally
         {
-            foreach (var bytes in derived) CryptographicOperations.ZeroMemory(bytes);
+            foreach (var bytes in derived)
+                if (bytes is not null)
+                    CryptographicOperations.ZeroMemory(bytes);
             CryptographicOperations.ZeroMemory(check);
         }
     }

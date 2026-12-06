@@ -241,6 +241,11 @@ public class GetAndHeadHandlerPatch : IRequestHandler
                     diagnostics?.MarkStreamOpened(playbackFileName, streamLength, effectiveRangeStart);
                     if (!isHeadRequest && diagnostics is not null && sessionId.HasValue)
                     {
+                        if (stream is NzbWebDAV.Streams.IPlaybackRangeHintStream rangeHint
+                            && response.ContentLength is { } expectedContentLength)
+                        {
+                            rangeHint.SetReadBudget(expectedContentLength);
+                        }
                         await PlaybackTransferPump.CopyAsync(
                                 stream,
                                 response.Body,

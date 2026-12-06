@@ -569,20 +569,34 @@ public class MultiConnectionNntpClient(
                     ? attempt!.CommandTimeout + (attempt.CommandTimeoutPerResponse ?? TimeSpan.Zero) * expectedCount
                     : TimeSpan.Zero;
                 commandCts?.CancelAfter(commandWindow);
-                using var inactivityCts = attempt?.ResponseInactivityTimeout is null
+                // BaseNntpClient buffers an entire pipelined STAT depth window
+                // before yielding, and UsenetClient enforces per-line response
+                // inactivity natively on every line. Arming an outer per-yield
+                // timer here would cap the whole 32-64 article batch to a
+                // single-response timeout. Forward the attempt context to the
+                // transport token instead, and retain the outer timer for
+                // streaming transports (and mock test clients).
+                var transportOwnsStatInactivity =
+                    typeof(T) == typeof(PipelinedStatResult) &&
+                    connectionLock.Connection is BaseNntpClient;
+                using var inactivityCts = attempt?.ResponseInactivityTimeout is null || transportOwnsStatInactivity
                     ? null
                     : CancellationTokenSource.CreateLinkedTokenSource(
                         commandCts?.Token ?? cancellationToken);
                 var commandToken = inactivityCts?.Token ?? commandCts?.Token ?? cancellationToken;
                 // CancellationTokenSource linking preserves cancellation but not
                 // our out-of-band token context. Forward the playback BODY silence
-                // policy to the transport token that batchFactory actually sees.
+                // policy and transport STAT inactivity timeout to commandToken.
                 var bodyReadContext =
                     cancellationToken.GetContext<BodyReadInactivityContext>();
                 using var forwardedBodyReadContext =
                     bodyReadContext is null || commandToken == cancellationToken
                     ? null
                     : CancellationTokenContext.SetContext(commandToken, bodyReadContext);
+                using var forwardedAttemptContext =
+                    !transportOwnsStatInactivity || attempt is null || commandToken == cancellationToken
+                    ? null
+                    : CancellationTokenContext.SetContext(commandToken, attempt);
                 inactivityCts?.CancelAfter(attempt!.ResponseInactivityTimeout!.Value);
 
                 await using var enumerator = batchFactory(connectionLock.Connection, commandToken)
@@ -729,85 +743,104 @@ public class MultiConnectionNntpClient(
         var maxPeerCheckMs = 0L;
         try
         {
-            var playback = priority == SemaphorePriority.High
-                ? cancellationToken.GetContext<PlaybackAcquisitionContext>()
+            // Wait for the local background-health connection budget BEFORE
+            // arming the provider's acquisition timeout so waiting behind
+            // sibling lanes does not look like an unresponsive provider pool.
+            var healthPermit = !BackgroundHealthBudget.IsPermitHeldByCaller &&
+                               BackgroundHealthBudget.Current is { } healthBudget
+                ? await healthBudget.AcquireAsync(cancellationToken).ConfigureAwait(false)
                 : null;
-            if (attempt is null && playback is null)
-            {
-                var connection = await connectionPool
-                    .GetConnectionLockAsync(priority, cancellationToken)
-                    .ConfigureAwait(false);
-                outcome = "acquired";
-                return connection;
-            }
-
-            using var acquisitionCts =
-                CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            if (attempt is not null) acquisitionCts.CancelAfter(attempt.AcquisitionTimeout);
-            var rerouted = false;
-            var acquisition = connectionPool.GetConnectionLockAsync(priority, acquisitionCts.Token);
+            using var suppressNestedBudget = healthPermit is null
+                ? null
+                : BackgroundHealthBudget.SuppressNestedAcquisition();
             try
             {
-                if (playback is not null)
+                ConnectionLock<INntpClient> acquiredConnection;
+                var playback = priority == SemaphorePriority.High
+                    ? cancellationToken.GetContext<PlaybackAcquisitionContext>()
+                    : null;
+                if (attempt is null && playback is null)
                 {
-                    while (!acquisition.IsCompleted)
+                    acquiredConnection = await connectionPool
+                        .GetConnectionLockAsync(priority, cancellationToken)
+                        .ConfigureAwait(false);
+                    outcome = "acquired";
+                    return WrapWithHealthPermit(acquiredConnection, healthPermit);
+                }
+
+                using var acquisitionCts =
+                    CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                if (attempt is not null) acquisitionCts.CancelAfter(attempt.AcquisitionTimeout);
+                var rerouted = false;
+                var acquisition = connectionPool.GetConnectionLockAsync(priority, acquisitionCts.Token);
+                try
+                {
+                    if (playback is not null)
                     {
-                        var remainingGrace = playback.Grace - timer.Elapsed;
-                        var delay = remainingGrace > TimeSpan.Zero ? remainingGrace : playback.Poll;
-                        if (delay <= TimeSpan.Zero) delay = TimeSpan.FromMilliseconds(1);
-                        await Task.WhenAny(acquisition, Task.Delay(delay, acquisitionCts.Token))
-                            .ConfigureAwait(false);
-                        if (acquisition.IsCompleted) break;
-                        acquisitionCts.Token.ThrowIfCancellationRequested();
-                        if (timer.Elapsed < playback.Grace) continue;
-                        var checkStartedAt = timer.ElapsedMilliseconds;
-                        peerChecks++;
-                        var peerReady = playback.HasReadyAlternative();
-                        maxPeerCheckMs = Math.Max(maxPeerCheckMs,
-                            timer.ElapsedMilliseconds - checkStartedAt);
-                        if (peerReady)
+                        while (!acquisition.IsCompleted)
                         {
-                            // Cancel only acquisition, then observe its actual result.
-                            // A socket that wins this race is still returned for use.
-                            rerouted = true;
-                            peerReadyAtMs = timer.ElapsedMilliseconds;
-                            acquisitionCts.Cancel();
-                            break;
+                            var remainingGrace = playback.Grace - timer.Elapsed;
+                            var delay = remainingGrace > TimeSpan.Zero ? remainingGrace : playback.Poll;
+                            if (delay <= TimeSpan.Zero) delay = TimeSpan.FromMilliseconds(1);
+                            await Task.WhenAny(acquisition, Task.Delay(delay, acquisitionCts.Token))
+                                .ConfigureAwait(false);
+                            if (acquisition.IsCompleted) break;
+                            acquisitionCts.Token.ThrowIfCancellationRequested();
+                            if (timer.Elapsed < playback.Grace) continue;
+                            var checkStartedAt = timer.ElapsedMilliseconds;
+                            peerChecks++;
+                            var peerReady = playback.HasReadyAlternative();
+                            maxPeerCheckMs = Math.Max(maxPeerCheckMs,
+                                timer.ElapsedMilliseconds - checkStartedAt);
+                            if (peerReady)
+                            {
+                                // Cancel only acquisition, then observe its actual result.
+                                // A socket that wins this race is still returned for use.
+                                rerouted = true;
+                                peerReadyAtMs = timer.ElapsedMilliseconds;
+                                acquisitionCts.Cancel();
+                                break;
+                            }
                         }
                     }
+                    acquiredConnection = await acquisition.ConfigureAwait(false);
+                    outcome = "acquired";
+                    return WrapWithHealthPermit(acquiredConnection, healthPermit);
                 }
-                var connection = await acquisition.ConfigureAwait(false);
-                outcome = "acquired";
-                return connection;
-            }
-            catch (OperationCanceledException e) when (
-                acquisitionCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-            {
-                await ObserveAbandonedAcquisitionAsync().ConfigureAwait(false);
-                outcome = rerouted ? "reroute" : "timeout";
-                throw new ConnectionAcquisitionTimeoutException(
-                    (rerouted
-                        ? $"Provider {Host} acquisition yielded to another ready playback provider; "
-                        : $"Provider {Host} had no usable connection within {attempt!.AcquisitionTimeout.TotalSeconds:0.#} seconds; ") +
-                    $"poolLive={connectionPool.LiveConnections}, " +
-                    $"poolActive={connectionPool.ActiveConnections}, " +
-                    $"poolIdle={connectionPool.IdleConnections}, " +
-                    $"poolPending={connectionPool.PendingAcquisitions}.", e,
-                    isPlaybackReroute: rerouted);
+                catch (OperationCanceledException e) when (
+                    acquisitionCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                {
+                    await ObserveAbandonedAcquisitionAsync().ConfigureAwait(false);
+                    outcome = rerouted ? "reroute" : "timeout";
+                    throw new ConnectionAcquisitionTimeoutException(
+                        (rerouted
+                            ? $"Provider {Host} acquisition yielded to another ready playback provider; "
+                            : $"Provider {Host} had no usable connection within {attempt!.AcquisitionTimeout.TotalSeconds:0.#} seconds; ") +
+                        $"poolLive={connectionPool.LiveConnections}, " +
+                        $"poolActive={connectionPool.ActiveConnections}, " +
+                        $"poolIdle={connectionPool.IdleConnections}, " +
+                        $"poolPending={connectionPool.PendingAcquisitions}.", e,
+                        isPlaybackReroute: rerouted);
+                }
+                catch
+                {
+                    await ObserveAbandonedAcquisitionAsync().ConfigureAwait(false);
+                    throw;
+                }
+
+                async Task ObserveAbandonedAcquisitionAsync()
+                {
+                    // This also covers cancellation or an unexpected callback failure
+                    // racing with a successful acquisition, so no lease is abandoned.
+                    acquisitionCts.Cancel();
+                    try { (await acquisition.ConfigureAwait(false)).Dispose(); }
+                    catch { /* The acquisition fault is observed; retain the outer cause. */ }
+                }
             }
             catch
             {
-                await ObserveAbandonedAcquisitionAsync().ConfigureAwait(false);
+                healthPermit?.Dispose();
                 throw;
-            }
-
-            async Task ObserveAbandonedAcquisitionAsync()
-            {
-                // This also covers cancellation or an unexpected callback failure
-                // racing with a successful acquisition, so no lease is abandoned.
-                acquisitionCts.Cancel();
-                try { (await acquisition.ConfigureAwait(false)).Dispose(); }
-                catch { /* The acquisition fault is observed; retain the outer cause. */ }
             }
         }
         finally
@@ -847,6 +880,17 @@ public class MultiConnectionNntpClient(
         bool isPlaybackReroute = false) : TimeoutException(message, innerException)
     {
         internal bool IsPlaybackReroute { get; } = isPlaybackReroute;
+    }
+
+    private static ConnectionLock<INntpClient> WrapWithHealthPermit(
+        ConnectionLock<INntpClient> connection,
+        IDisposable? healthPermit)
+    {
+        if (healthPermit is null) return connection;
+        return new ConnectionLock<INntpClient>(
+            connection.Connection,
+            _ => { try { connection.Dispose(); } finally { healthPermit.Dispose(); } },
+            (_, reason) => { try { connection.Replace(reason); connection.Dispose(); } finally { healthPermit.Dispose(); } });
     }
 
     private static SemaphorePriority GetDownloadPriority(CancellationToken ct)

@@ -149,6 +149,32 @@ public class SharpCompressCryptKey5Tests
         }
     }
 
+    [Fact]
+    public void NativePbkdf2RejectsWrongPasswordAndDeferredCheckMatchesAesKey()
+    {
+        var salt = Enumerable.Range(0, 16).Select(i => (byte)(i + 3)).ToArray();
+        var iv = Enumerable.Range(0, 16).Select(i => (byte)(i + 19)).ToArray();
+        var expected = Reference("correct-password", salt, 10);
+        var info = (Rar5CryptoInfo)Activator.CreateInstance(typeof(Rar5CryptoInfo), nonPublic: true)!;
+        info.LG2Count = 10;
+        info.InitV = iv;
+        info.Salt = salt;
+        info.UsePswCheck = true;
+        info.PswCheck = PasswordCheck(expected[2]);
+
+        Assert.Throws<SharpCompress.Common.CryptographicException>(() => new CryptKey5("wrong-password", info).Transformer(salt));
+
+        using var deferredCache = new Rar5DerivedKeyCache(deferPswCheck: true);
+        var deferredKey = new CryptKey5("correct-password", info, deferredCache);
+        using var deferredTransform = deferredKey.Transformer(salt);
+        using var standardTransform = new CryptKey5("correct-password", info).Transformer(salt);
+        var plaintext = Enumerable.Range(0, 32).Select(i => (byte)i).ToArray();
+        Assert.Equal(
+            standardTransform.TransformFinalBlock(plaintext, 0, plaintext.Length),
+            deferredTransform.TransformFinalBlock(plaintext, 0, plaintext.Length));
+        Assert.Equal(1, deferredCache.DerivationCount);
+    }
+
     private static List<byte[]> Reference(string password, byte[] salt, int lg2Count)
     {
         var passwordBytes = Encoding.UTF8.GetBytes(password);

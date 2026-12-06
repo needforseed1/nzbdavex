@@ -55,6 +55,7 @@
 .headline {
     display: flex;
     align-items: baseline;
+    flex-wrap: wrap;
     gap: 8px;
     margin-bottom: 12px;
 }
@@ -68,12 +69,22 @@
     font-variant-numeric: tabular-nums;
 }
 
+.headlineDanger {
+    color: var(--danger-muted);
+}
+
 .headlineLabel {
     font-size: 11px;
     color: var(--text-muted);
     text-transform: uppercase;
     letter-spacing: 0.06em;
     font-weight: 500;
+}
+
+.headlineMuted {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
 }
 
 .stack {

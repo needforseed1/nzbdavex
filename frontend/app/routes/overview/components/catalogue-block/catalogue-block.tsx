@@ -1,3 +1,4 @@
+import { Link } from "react-router";
 import styles from "./catalogue-block.module.css";
 import { formatBytes, formatNumber } from "../../utils/format";
 
@@ -14,8 +15,11 @@ export function CatalogueBlock({ catalogue }: CatalogueBlockProps) {
     return (
         <div className={styles.container}>
             <div className={styles.header}>
-                <h3 className={styles.title}>Catalogue</h3>
-                <div className={styles.sub}>Your mounted library</div>
+                <div>
+                    <h3 className={styles.title}>Catalogue</h3>
+                    <div className={styles.sub}>Current mounted library snapshot</div>
+                </div>
+                <Link to="/explore" className={styles.link}>Browse files →</Link>
             </div>
 
             <div className={styles.grid}>

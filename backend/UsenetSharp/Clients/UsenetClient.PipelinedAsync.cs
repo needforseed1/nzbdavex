@@ -9,23 +9,36 @@ namespace UsenetSharp.Clients;
 
 public partial class UsenetClient
 {
-    private static readonly TimeSpan BulkStatResponseInactivityTimeout =
-        TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan DefaultBulkStatResponseInactivityTimeout =
+        TimeSpan.FromSeconds(3);
 
     public IAsyncEnumerable<UsenetStatResponse> StatPipelinedAsync
     (
         IReadOnlyList<SegmentId> segmentIds,
         int depth,
         CancellationToken cancellationToken
+    ) => StatPipelinedAsync(segmentIds, depth, responseInactivityTimeout: null, cancellationToken);
+
+    public IAsyncEnumerable<UsenetStatResponse> StatPipelinedAsync
+    (
+        IReadOnlyList<SegmentId> segmentIds,
+        int depth,
+        TimeSpan? responseInactivityTimeout,
+        CancellationToken cancellationToken
     )
     {
-        return RunBulkStatPipelinedAsync(segmentIds, depth, cancellationToken);
+        return RunBulkStatPipelinedAsync(
+            segmentIds,
+            depth,
+            responseInactivityTimeout ?? DefaultBulkStatResponseInactivityTimeout,
+            cancellationToken);
     }
 
     private async IAsyncEnumerable<UsenetStatResponse> RunBulkStatPipelinedAsync
     (
         IReadOnlyList<SegmentId> segmentIds,
         int depth,
+        TimeSpan responseInactivityTimeout,
         [EnumeratorCancellation] CancellationToken cancellationToken
     )
     {
@@ -48,7 +61,7 @@ public partial class UsenetClient
                 try
                 {
                     batch = await ExecuteBulkStatBatchAsync(
-                            segmentIds, offset, count, operationToken)
+                            segmentIds, offset, count, responseInactivityTimeout, operationToken)
                         .ConfigureAwait(false);
                 }
                 catch (Exception e)
@@ -82,6 +95,7 @@ public partial class UsenetClient
         IReadOnlyList<SegmentId> segmentIds,
         int offset,
         int count,
+        TimeSpan responseInactivityTimeout,
         CancellationToken cancellationToken
     )
     {
@@ -90,7 +104,7 @@ public partial class UsenetClient
             payload.Append("STAT <").Append((string)segmentIds[offset + i]).Append(">\r\n");
 
         using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        idleCts.CancelAfter(BulkStatResponseInactivityTimeout);
+        idleCts.CancelAfter(responseInactivityTimeout);
         var token = idleCts.Token;
         var responses = new UsenetStatResponse[count];
         var received = 0;
@@ -110,10 +124,11 @@ public partial class UsenetClient
                 ArrayPool<byte>.Shared.Return(buffer);
             }
 
+            idleCts.CancelAfter(responseInactivityTimeout);
             for (; received < count; received++)
             {
                 var response = await _reader!.ReadLineAsync(token).ConfigureAwait(false);
-                idleCts.CancelAfter(BulkStatResponseInactivityTimeout);
+                idleCts.CancelAfter(responseInactivityTimeout);
                 if (response is null)
                     throw new UsenetProtocolException(
                         "Connection closed while reading pipelined STAT responses.");
@@ -144,7 +159,7 @@ public partial class UsenetClient
         {
             var failure = new UsenetPipelinedStatStalledException(
                 $"Pipelined STAT batch stopped producing responses for " +
-                $"{BulkStatResponseInactivityTimeout.TotalSeconds:0.###} seconds " +
+                $"{responseInactivityTimeout.TotalSeconds:0.###} seconds " +
                 $"after {received} of {count} responses.",
                 received,
                 e);
@@ -286,11 +301,42 @@ public partial class UsenetClient
                 ThrowIfUnhealthy();
                 ThrowIfNotConnected();
 
-                while (sent < segmentIds.Count && sent - received < depth)
+                var initialCount = Math.Min(segmentIds.Count, depth);
+                if (initialCount == 1)
                 {
                     operationToken.ThrowIfCancellationRequested();
                     await WriteLineAsync($"{command} <{segmentIds[sent]}>".AsMemory(), operationToken);
                     sent++;
+                }
+                else
+                {
+                    operationToken.ThrowIfCancellationRequested();
+                    var payload = new StringBuilder(initialCount * 56);
+                    for (var i = 0; i < initialCount; i++)
+                        payload.Append(command).Append(" <").Append((string)segmentIds[i]).Append(">\r\n");
+                    var commandText = payload.ToString();
+                    var byteCount = Encoding.Latin1.GetByteCount(commandText);
+                    var buffer = ArrayPool<byte>.Shared.Rent(byteCount);
+                    try
+                    {
+                        var written = Encoding.Latin1.GetBytes(commandText.AsSpan(), buffer.AsSpan());
+                        using var writeCts = CreateCtsWithTimeout(operationToken);
+                        try
+                        {
+                            await _stream!.WriteAsync(buffer.AsMemory(0, written), writeCts.Token).ConfigureAwait(false);
+                            await _stream.FlushAsync(writeCts.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException e) when (
+                            writeCts.Token.IsCancellationRequested && !operationToken.IsCancellationRequested)
+                        {
+                            throw new TimeoutException("Timeout writing to NNTP stream.", e);
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(buffer);
+                    }
+                    sent = initialCount;
                 }
             }
             catch (Exception e)
@@ -342,16 +388,52 @@ public partial class UsenetClient
         CancellationToken cancellationToken,
         TimeSpan? bodyReadInactivityTimeout)
     {
-        var buffer = new MemoryStream();
+        var buffer = new MemoryStream(64 * 1024);
         var scratch = ArrayPool<byte>.Shared.Rent(8192);
+        var readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var lineTimeout = bodyReadInactivityTimeout ?? DefaultIoTimeout;
         try
         {
             while (true)
             {
-                var line = bodyReadInactivityTimeout is null
-                    ? await ReadLineAsync(cancellationToken)
-                    : await ReadLineWithInactivityDeadlineAsync(
-                        bodyReadInactivityTimeout.Value, buffer.Length, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (readCts.IsCancellationRequested)
+                {
+                    readCts.Dispose();
+                    readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                }
+
+                string? line;
+                var lineTask = _reader!.ReadLineAsync(readCts.Token);
+                if (lineTask.IsCompleted)
+                {
+                    line = lineTask.GetAwaiter().GetResult();
+                }
+                else
+                {
+                    readCts.CancelAfter(lineTimeout);
+                    try
+                    {
+                        line = await lineTask.ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException e) when (
+                        readCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                    {
+                        if (bodyReadInactivityTimeout is not null)
+                        {
+                            throw new ReadInactivityTimeoutException(
+                                $"The pipelined article body delivered no bytes for " +
+                                $"{bodyReadInactivityTimeout.Value.TotalSeconds:0.###} seconds.",
+                                e,
+                                buffer.Length);
+                        }
+                        throw new TimeoutException("Timeout reading from NNTP stream.", e);
+                    }
+                    finally
+                    {
+                        readCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                    }
+                }
                 if (line == null)
                     throw new UsenetProtocolException(
                         "The connection ended before the article body was complete.");
@@ -381,32 +463,11 @@ public partial class UsenetClient
         }
         finally
         {
+            readCts.Dispose();
             ArrayPool<byte>.Shared.Return(scratch);
         }
 
         buffer.Position = 0;
         return buffer;
-    }
-
-    private async ValueTask<string?> ReadLineWithInactivityDeadlineAsync(
-        TimeSpan inactivityTimeout,
-        long transferredBytes,
-        CancellationToken cancellationToken)
-    {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(inactivityTimeout);
-        try
-        {
-            return await _reader!.ReadLineAsync(deadline.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException e) when (
-            deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-        {
-            throw new ReadInactivityTimeoutException(
-                $"The pipelined article body delivered no bytes for " +
-                $"{inactivityTimeout.TotalSeconds:0.###} seconds.",
-                e,
-                transferredBytes);
-        }
     }
 }

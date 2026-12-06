@@ -68,6 +68,25 @@
     border-radius: var(--radius-md);
     padding: 3px;
     gap: 2px;
+    transition: opacity 150ms ease;
+}
+
+.windowLoading {
+    opacity: 0.65;
+}
+
+.pipelineWarn {
+    background: rgba(202, 138, 4, 0.12);
+    border: 1px solid rgba(202, 138, 4, 0.35);
+    border-radius: var(--radius-md);
+    padding: 10px 14px;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.pipelineWarn strong {
+    color: #eab308;
+    font-weight: 600;
 }
 
 .windowOption,

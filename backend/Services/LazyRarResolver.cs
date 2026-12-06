@@ -51,6 +51,8 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
     {
         var meta = mpf.Metadata;
         if (!meta.IsLazy) return meta;
+        if ((meta.PendingParts?.Length ?? 0) > 0)
+            CachedRarHeaderWarmup.CancelActivePostHealthTail();
 
         // Reuse derived keys when consecutive header parameters match. Each walk
         // owns its keys until all of its shared resolution work has drained.
@@ -59,7 +61,7 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
             : new Rar3DerivedKeyCache();
         var rar5DerivedKeyCache = meta.ArchivePassword is null
             ? null
-            : new Rar5DerivedKeyCache();
+            : new Rar5DerivedKeyCache(deferPswCheck: (meta.FileParts?.Length ?? 0) > 0);
 
         var metrics = new LazyRarResolutionMetrics(mpf.Id, rar3DerivedKeyCache, rar5DerivedKeyCache);
         var outcome = "failed";
@@ -186,13 +188,14 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
         var meta = mpf.Metadata;
         var pending = meta.PendingParts ?? [];
         if (!meta.IsLazy || pending.Length == 0) return meta;
+        CachedRarHeaderWarmup.CancelActivePostHealthTail();
 
         var rar3DerivedKeyCache = meta.ArchivePassword is null
             ? null
             : new Rar3DerivedKeyCache();
         var rar5DerivedKeyCache = meta.ArchivePassword is null
             ? null
-            : new Rar5DerivedKeyCache();
+            : new Rar5DerivedKeyCache(deferPswCheck: (meta.FileParts?.Length ?? 0) > 0);
         var metrics = new LazyRarResolutionMetrics(mpf.Id, rar3DerivedKeyCache, rar5DerivedKeyCache);
         var outcome = "failed";
         try
