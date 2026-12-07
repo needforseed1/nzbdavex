@@ -2,13 +2,15 @@ namespace NzbWebDAV.Clients.Usenet;
 
 public sealed class QueueHealthQualification
 {
-    public static QueueHealthQualification None { get; } = new(null);
+    public static QueueHealthQualification None { get; } = new(null, []);
 
     internal object? State { get; }
+    internal IReadOnlyList<string> VerifiedSegmentIds { get; }
 
-    internal QueueHealthQualification(object? state)
+    internal QueueHealthQualification(object? state, IReadOnlyList<string>? verifiedSegmentIds = null)
     {
         State = state;
+        VerifiedSegmentIds = verifiedSegmentIds ?? [];
     }
 }
 

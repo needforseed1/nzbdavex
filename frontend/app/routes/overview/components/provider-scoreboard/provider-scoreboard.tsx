@@ -92,13 +92,23 @@ export function ProviderScoreboard({ providers, window }: ProviderScoreboardProp
                                 <tr key={p.provider}>
                                     <td>
                                         <div className={styles.providerCell} title={hostLabel}>
-                                            <span className={`${styles.dot} ${p.overLimit ? styles.dotDanger : ""}`} />
+                                            <span className={`${styles.dot} ${p.overLimit || p.statUntrusted ? styles.dotDanger : ""}`} />
                                             <Link to={settingsLink("usenet")} className={`${styles.providerName} ${styles.cellLink}`}
                                                 title={`${hostLabel} — open provider settings`}>
                                                 {displayName}
                                             </Link>
                                             {roleLabel && <span className={styles.role}>{roleLabel}</span>}
                                             {p.overLimit && <span className={styles.overLimit}>Cap reached</span>}
+                                            {p.statUntrusted && (
+                                                <span
+                                                    className={styles.overLimit}
+                                                    title={p.statLieRate != null && p.statCorrelatedSamples != null
+                                                        ? `STAT answered present but BODY returned 430 on ${formatPercent(p.statLieRate * 100, 0)} of ${p.statCorrelatedSamples} correlated articles. Demoted from STAT-only routing until recovery.`
+                                                        : "STAT responses frequently disagreed with BODY fetches; demoted from STAT-only routing until recovery."}
+                                                >
+                                                    STAT untrusted
+                                                </span>
+                                            )}
                                         </div>
                                     </td>
                                     <td className={styles.sparkCol}>

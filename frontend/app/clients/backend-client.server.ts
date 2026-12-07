@@ -1174,6 +1174,9 @@ export type ProviderRow = {
     overLimit?: boolean,
     daysRemaining?: number | null,
     maxConnections?: number | null,
+    statUntrusted?: boolean,
+    statLieRate?: number | null,
+    statCorrelatedSamples?: number | null,
 }
 
 export type HeatmapMode = "day" | "week" | "month" | "year";

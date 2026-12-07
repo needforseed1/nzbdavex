@@ -13,14 +13,19 @@ public class PlaybackFastVerifier
     private static readonly TimeSpan DefaultSegmentTimeout = TimeSpan.FromSeconds(15);
 
     private readonly INntpClient _usenetClient;
+    private readonly StatTrustTracker? _statTrustTracker;
 
-    public PlaybackFastVerifier(UsenetStreamingClient usenetClient) : this((INntpClient)usenetClient)
+    public PlaybackFastVerifier(
+        UsenetStreamingClient usenetClient,
+        StatTrustTracker? statTrustTracker = null)
+        : this((INntpClient)usenetClient, statTrustTracker)
     {
     }
 
-    internal PlaybackFastVerifier(INntpClient usenetClient)
+    internal PlaybackFastVerifier(INntpClient usenetClient, StatTrustTracker? statTrustTracker = null)
     {
         _usenetClient = usenetClient;
+        _statTrustTracker = statTrustTracker;
     }
 
     public async Task<VerifyOutcome> VerifyAsync(
@@ -145,9 +150,25 @@ public class PlaybackFastVerifier
         }
 
         var stat = await _usenetClient.StatAsync(messageId, ct).ConfigureAwait(false);
-        return stat.ResponseType == UsenetResponseType.ArticleExists
-            ? Verdict.Available
-            : Verdict.Dead;
+        if (stat.ResponseType != UsenetResponseType.ArticleExists)
+            return Verdict.Dead;
+
+        // If the provider that answered STAT=223 is currently marked STAT-untrusted,
+        // verify this sample segment with a real BODY fetch before trusting it.
+        var responderHost = MultiProviderNntpClient.AttributionContext.Value?.Host;
+        if (_statTrustTracker is not null &&
+            responderHost is not null &&
+            _statTrustTracker.IsStatUntrusted(responderHost))
+        {
+            var resp = await _usenetClient.DecodedBodyAsync(messageId, ct).ConfigureAwait(false);
+            if (resp.ResponseType != UsenetResponseType.ArticleRetrievedBodyFollows)
+                return Verdict.Dead;
+
+            await using var body = resp.Stream;
+            await body.CopyToAsync(Stream.Null, ct).ConfigureAwait(false);
+        }
+
+        return Verdict.Available;
     }
 
     public readonly record struct VerifyOutcome(Verdict Verdict, string? ResponderHost);

@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using NzbWebDAV.Api.Controllers.GetPlaybackSessions;
+using NzbWebDAV.Clients.Usenet;
 using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
@@ -22,7 +23,8 @@ public class GetOverviewStatsController(
     IndexerHitTracker hitTracker,
     ProviderBytesTracker bytesTracker,
     MetricsWriter metricsWriter,
-    QueueManager queueManager
+    QueueManager queueManager,
+    StatTrustTracker? statTrustTracker = null
 ) : BaseApiController
 {
     private const long OneMinute = 60_000;
@@ -615,7 +617,11 @@ public class GetOverviewStatsController(
         foreach (var (id, cfg) in providerMap.ConfigById)
         {
             if (cfg.Type == ProviderType.Disabled) continue;
-            if (!ProviderUsageHelper.IsOverLimit(bytesTracker, cfg)) continue;
+            var overLimit = ProviderUsageHelper.IsOverLimit(bytesTracker, cfg);
+            var statUntrusted = statTrustTracker is not null &&
+                                statTrustTracker.TryGetHostStatus(cfg.Host, out var trust) &&
+                                trust.Untrusted;
+            if (!overLimit && !statUntrusted) continue;
             if (!byProvider.ContainsKey(id))
                 byProvider[id] = new ProviderAccumulator(sparkBuckets);
         }
@@ -652,10 +658,15 @@ public class GetOverviewStatsController(
                     ? (acc.OkArticles > 0 ? (double)acc.SumOkDurationMs / acc.OkArticles : 0)
                     : (acc.Articles > 0 ? (double)acc.SumDurationMs / acc.Articles : 0);
 
+                var resolvedHost = providerMap.ResolveHost(key);
+                StatTrustSnapshot trustSnapshot = default;
+                var hasTrust = statTrustTracker is not null &&
+                               statTrustTracker.TryGetHostStatus(resolvedHost ?? key, out trustSnapshot);
+
                 return new GetOverviewStatsResponse.ProviderRow
                 {
                     Provider = key,
-                    Host = providerMap.ResolveHost(key),
+                    Host = resolvedHost,
                     Nickname = providerMap.ResolveNickname(key),
                     Role = providerMap.ResolveRole(key),
                     Articles = acc.Articles,
@@ -672,6 +683,9 @@ public class GetOverviewStatsController(
                     OverLimit = overLimit,
                     DaysRemaining = daysRemaining,
                     MaxConnections = cfg?.MaxConnections,
+                    StatUntrusted = hasTrust && trustSnapshot.Untrusted,
+                    StatLieRate = hasTrust && trustSnapshot.CorrelatedSamples > 0 ? trustSnapshot.LieRate : null,
+                    StatCorrelatedSamples = hasTrust && trustSnapshot.CorrelatedSamples > 0 ? trustSnapshot.CorrelatedSamples : null,
                 };
             })
             .OrderByDescending(r => r.Articles)

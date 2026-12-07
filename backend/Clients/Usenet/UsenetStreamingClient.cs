@@ -58,12 +58,14 @@ public class UsenetStreamingClient : WrappingNntpClient
         WebsocketManager websocketManager,
         ProviderUsageTracker usageTracker,
         MetricsWriter metricsWriter,
-        ProviderBytesTracker bytesTracker)
+        ProviderBytesTracker bytesTracker,
+        StatTrustTracker? statTrustTracker = null)
         : this(
             new DrainingNntpClient(CreateDownloadingNntpClient(
                 configManager, websocketManager, usageTracker, metricsWriter, bytesTracker,
+                statTrustTracker ??= new StatTrustTracker(),
                 activateIdlePrewarming: true)),
-            configManager, websocketManager, usageTracker, metricsWriter, bytesTracker)
+            configManager, websocketManager, usageTracker, metricsWriter, bytesTracker, statTrustTracker)
     {
     }
 
@@ -73,7 +75,8 @@ public class UsenetStreamingClient : WrappingNntpClient
         WebsocketManager websocketManager,
         ProviderUsageTracker usageTracker,
         MetricsWriter metricsWriter,
-        ProviderBytesTracker bytesTracker)
+        ProviderBytesTracker bytesTracker,
+        StatTrustTracker statTrustTracker)
         : base(drainingClient)
     {
         _drainingClient = drainingClient;
@@ -90,8 +93,10 @@ public class UsenetStreamingClient : WrappingNntpClient
                 if (_disposed) return;
                 var nextFingerprint = GetPoolConfigFingerprint(configManager);
                 if (string.Equals(_providerConfigFingerprint, nextFingerprint, StringComparison.Ordinal)) return;
+                statTrustTracker.ResetAll();
                 var newUsenetClient = CreateDownloadingNntpClient(
                     configManager, websocketManager, usageTracker, metricsWriter, bytesTracker,
+                    statTrustTracker,
                     activateIdlePrewarming: false);
                 _drainingClient.Replace(newUsenetClient);
                 _providerConfigFingerprint = nextFingerprint;
@@ -132,6 +137,7 @@ public class UsenetStreamingClient : WrappingNntpClient
         ProviderUsageTracker usageTracker,
         MetricsWriter metricsWriter,
         ProviderBytesTracker bytesTracker,
+        StatTrustTracker statTrustTracker,
         bool activateIdlePrewarming
     )
     {
@@ -176,6 +182,7 @@ public class UsenetStreamingClient : WrappingNntpClient
                 warmConnectionTimings.RefreshInterval.TotalSeconds);
         var multiProviderClient = CreateMultiProviderClient(
             configManager, websocketManager, usageTracker, metricsWriter, bytesTracker,
+            statTrustTracker,
             persistentIdleFloorOverride, persistentWarmFloorOverride,
             roleReadyFloorTargets,
             warmConnectionTimings);
@@ -225,6 +232,7 @@ public class UsenetStreamingClient : WrappingNntpClient
         ProviderUsageTracker usageTracker,
         MetricsWriter metricsWriter,
         ProviderBytesTracker bytesTracker,
+        StatTrustTracker statTrustTracker,
         int? persistentIdleFloorOverride,
         int? persistentWarmFloorOverride,
         PersistentReadyFloorTargets roleReadyFloorTargets,
@@ -271,7 +279,8 @@ public class UsenetStreamingClient : WrappingNntpClient
             cascadeEnabled: configManager.IsCascadeEnabled,
             warmValidationConnectionBudget: configManager.GetWarmValidationConnectionBudget,
             connectionBudget: ConnectionBudget,
-            validationCoordinator: warmValidationCoordinator);
+            validationCoordinator: warmValidationCoordinator,
+            statTrustTracker: statTrustTracker);
     }
 
     private static MultiConnectionNntpClient CreateProviderClient

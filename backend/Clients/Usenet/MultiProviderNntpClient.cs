@@ -37,7 +37,8 @@ public class MultiProviderNntpClient(
     TimeSpan? pipelinedStatResponseInactivityTimeout = null,
     TimeSpan? bodyProgressInactivityTimeout = null,
     WarmValidationCoordinator? validationCoordinator = null,
-    TimeSpan? abandonedBodyDrainGrace = null
+    TimeSpan? abandonedBodyDrainGrace = null,
+    StatTrustTracker? statTrustTracker = null
 ) : NntpClient, IQueueConnectionWarmer
 {
     private enum HealthConnectionAllocationMode
@@ -113,6 +114,8 @@ public class MultiProviderNntpClient(
         HealthRecoveryConnectionReserve);
     private readonly StatCoverageTracker _statCoverage = new();
     internal StatCoverageTracker StatCoverage => _statCoverage;
+    private readonly StatTrustTracker _statTrust = statTrustTracker ?? new StatTrustTracker();
+    internal StatTrustTracker StatTrust => _statTrust;
     private readonly WarmValidationCoordinator _warmValidationCoordinator =
         validationCoordinator ?? new WarmValidationCoordinator(() => Math.Max(
             1,
@@ -612,7 +615,8 @@ public class MultiProviderNntpClient(
         return RunFromPoolWithBackup(
             (x, attemptToken) => x.DecodedBodyAsync(segmentId, attemptToken),
             cancellationToken,
-            playbackSegmentId: (string)segmentId);
+            playbackSegmentId: (string)segmentId,
+            bodyOrArticleOperation: true);
     }
 
     public override Task<UsenetDecodedArticleResponse> DecodedArticleAsync
@@ -626,7 +630,8 @@ public class MultiProviderNntpClient(
             cancellationToken,
             prepFallbackProbe: (x, attemptToken) =>
                 VerifyArticleExistsAsync(x, segmentId, attemptToken),
-            playbackSegmentId: (string)segmentId);
+            playbackSegmentId: (string)segmentId,
+            bodyOrArticleOperation: true);
     }
 
     public override Task<UsenetDateResponse> DateAsync(CancellationToken cancellationToken)
@@ -654,7 +659,8 @@ public class MultiProviderNntpClient(
             result = await RunFromPoolWithBackup(
                 (x, attemptToken) => x.DecodedBodyAsync(segmentId, OnConnectionReadyAgain, attemptToken),
                 cancellationToken,
-                playbackSegmentId: (string)segmentId
+                playbackSegmentId: (string)segmentId,
+                bodyOrArticleOperation: true
             ).ConfigureAwait(false);
         }
         catch
@@ -690,7 +696,8 @@ public class MultiProviderNntpClient(
                 cancellationToken,
                 prepFallbackProbe: (x, attemptToken) =>
                     VerifyArticleExistsAsync(x, segmentId, attemptToken),
-                playbackSegmentId: (string)segmentId
+                playbackSegmentId: (string)segmentId,
+                bodyOrArticleOperation: true
             ).ConfigureAwait(false);
         }
         catch
@@ -717,7 +724,8 @@ public class MultiProviderNntpClient(
         CancellationToken cancellationToken,
         bool statOperation = false,
         Func<INntpClient, CancellationToken, Task>? prepFallbackProbe = null,
-        string? playbackSegmentId = null
+        string? playbackSegmentId = null,
+        bool bodyOrArticleOperation = false
     ) where T : UsenetResponse
     {
         var playback = PlaybackDiagnosticContext.Current;
@@ -975,10 +983,18 @@ public class MultiProviderNntpClient(
                     continue;
                 }
 
+                if (statOperation && result.ResponseType == UsenetResponseType.ArticleExists &&
+                    playbackSegmentId is not null)
+                {
+                    _statTrust.RecordStatFound(provider.Host, playbackSegmentId);
+                }
+
                 // if no article with that message-id is found, try again with the next provider.
                 if ((!isLastProvider || (statOperation && providerCheckIncomplete)) &&
                     result.ResponseType == UsenetResponseType.NoArticleWithThatMessageId)
                 {
+                    if (bodyOrArticleOperation && playbackSegmentId is not null)
+                        _statTrust.RecordBodyOutcome(provider.Host, playbackSegmentId, found: false);
                     if (isPlaybackBackupAttempt)
                         playback?.RecordBackupOutcome(
                             provider.Id, provider.Host, playbackSegmentId,
@@ -1000,6 +1016,13 @@ public class MultiProviderNntpClient(
                     result is UsenetDecodedBodyResponse or UsenetDecodedArticleResponse &&
                     result.ResponseType is UsenetResponseType.ArticleRetrievedBodyFollows
                         or UsenetResponseType.ArticleRetrievedHeadAndBodyFollow;
+                if (bodyOrArticleOperation && playbackSegmentId is not null)
+                {
+                    if (streamingResponse)
+                        _statTrust.RecordBodyOutcome(provider.Host, playbackSegmentId, found: true);
+                    else if (result.ResponseType == UsenetResponseType.NoArticleWithThatMessageId)
+                        _statTrust.RecordBodyOutcome(provider.Host, playbackSegmentId, found: false);
+                }
                 var priorFailureCount = priorMisses?.Count ?? 0;
                 Action? onBodyCompleted = null;
                 Action<Exception, long>? onBodyFailure = null;
@@ -1185,6 +1208,8 @@ public class MultiProviderNntpClient(
                 var reason = ClassifyException(e);
                 if (reason == SegmentFetch.FetchStatus.Missing)
                 {
+                    if (bodyOrArticleOperation && !checkingPrepAvailability && playbackSegmentId is not null)
+                        _statTrust.RecordBodyOutcome(provider.Host, playbackSegmentId, found: false);
                     if (phaseSplitFallback)
                         prepFallback!.MarkResponsive(provider);
                 }
@@ -1247,15 +1272,70 @@ public class MultiProviderNntpClient(
             .Where(provider => !provider.PrepOnly)
             .All(asked.Contains);
 
-    private static async Task VerifyArticleExistsAsync(
+    private async Task VerifyArticleExistsAsync(
         INntpClient provider,
         SegmentId segmentId,
         CancellationToken cancellationToken)
     {
+        if (provider is MultiConnectionNntpClient conn && _statTrust.IsStatUntrusted(conn.Host))
+            return;
+
         var response = await provider.StatAsync(segmentId, cancellationToken)
             .ConfigureAwait(false);
         if (!response.ArticleExists)
             throw new UsenetArticleNotFoundException(segmentId);
+
+        if (provider is MultiConnectionNntpClient trustedConn)
+            _statTrust.RecordStatFound(trustedConn.Host, (string)segmentId);
+    }
+
+    private async Task VerifyCanaryWithBodyAsync(
+        IReadOnlyList<string> canarySegmentIds,
+        CancellationToken cancellationToken)
+    {
+        if (canarySegmentIds.Count == 0) return;
+
+        // Do not burn paid block-account quota on active BODY canary probes.
+        var hasUnmeteredBodyProvider = providers.Any(p =>
+            p.ProviderType is not (ProviderType.Disabled or ProviderType.HealthChecksOnly) &&
+            p.ByteLimit <= 0 &&
+            !IsOverLimit(p));
+        if (!hasUnmeteredBodyProvider) return;
+
+        using var canaryCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var gate = new SemaphoreSlim(Math.Min(4, canarySegmentIds.Count));
+        var tasks = canarySegmentIds.Select(async segmentId =>
+        {
+            await gate.WaitAsync(canaryCts.Token).ConfigureAwait(false);
+            try
+            {
+                var response = await DecodedBodyAsync(segmentId, canaryCts.Token).ConfigureAwait(false);
+                if (response.ResponseType != UsenetResponseType.ArticleRetrievedBodyFollows)
+                {
+                    await canaryCts.CancelAsync().ConfigureAwait(false);
+                    throw new UsenetArticleNotFoundException(segmentId);
+                }
+
+                await using var stream = response.Stream;
+                _ = await stream.GetYencHeadersAsync(canaryCts.Token).ConfigureAwait(false);
+            }
+            catch (UsenetArticleNotFoundException)
+            {
+                await canaryCts.CancelAsync().ConfigureAwait(false);
+                throw;
+            }
+            catch (Exception e) when (!e.IsCancellationException())
+            {
+                // Transient transport errors do not confirm the release is dead.
+                Log.Debug("BODY canary probe inconclusive for {Segment}: {Error}", segmentId, e.Message);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }).ToList();
+
+        await Task.WhenAll(tasks).ConfigureAwait(false);
     }
 
     private void RecordFetch(string host, SegmentFetch.FetchStatus status, long durationMs, int retries)
@@ -1554,6 +1634,10 @@ public class MultiProviderNntpClient(
                     .Where(IsPrimaryStatProvider)
                     .Where(plan.IsPreferred)
                     .ToList();
+                var trustedPreferred = preferredCandidates
+                    .Where(x => !_statTrust.IsStatUntrusted(x.Host))
+                    .ToList();
+                if (trustedPreferred.Count > 0) preferredCandidates = trustedPreferred;
                 var preferred = PreferLiveStatProviders(preferredCandidates)
                     .OrderBy(plan.SelectionScore)
                     .ThenBy(plan.ProbeRank)
@@ -1591,7 +1675,8 @@ public class MultiProviderNntpClient(
                         .ThenBy(provider => EffectivePriority(provider, priority));
                     var plannedFallback = routablePool
                         .Where(x => !preferredSet.Contains(x))
-                        .OrderBy(plan.ProbeRank)
+                        .OrderBy(x => _statTrust.IsStatUntrusted(x.Host))
+                        .ThenBy(plan.ProbeRank)
                         .ThenBy(x => x.ProviderType)
                         .ThenBy(provider => EffectivePriority(provider, priority))
                         .ThenByDescending(GetRemainingBytes);
@@ -1621,6 +1706,10 @@ public class MultiProviderNntpClient(
             // rest follow as fallbacks, best coverage first.
             var primaryCandidates = _statCoverage.FirstTryTier(
                 SelectPrimaryStatTier(pool).ToList(), provider => provider.Host);
+            var trustedPrimaryCandidates = primaryCandidates
+                .Where(x => !_statTrust.IsStatUntrusted(x.Host))
+                .ToList();
+            if (trustedPrimaryCandidates.Count > 0) primaryCandidates = trustedPrimaryCandidates;
             var primary = PreferLiveStatProviders(primaryCandidates)
                 .OrderBy(provider => StatSpreadScore(provider, priority))
                 .ThenBy(provider => EffectivePriority(provider, priority))
@@ -1632,6 +1721,7 @@ public class MultiProviderNntpClient(
             var fallback = pool
                 .Where(x => primary.Count == 0 || !ReferenceEquals(x, primary[0]))
                 .OrderBy(x => x.ProviderType == ProviderType.BackupOnly)
+                .ThenBy(x => _statTrust.IsStatUntrusted(x.Host))
                 .ThenBy(x => _statCoverage.FallbackRank(x.Host))
                 .ThenBy(x => x.ProviderType)
                 .ThenBy(provider => EffectivePriority(provider, priority))
@@ -2186,7 +2276,7 @@ public class MultiProviderNntpClient(
         // Qualification can fail before the tracked bulk pass begins. Open the
         // snapshot here so its provider probe summaries still reach Watchdog.
         usageTracker.BeginHealthCheck(segmentIds.Count);
-        var plan = await CheckAllSegmentsPipelinedCoreAsync(
+        var (plan, verifiedSegments) = await CheckAllSegmentsPipelinedCoreAsync(
                 segmentIds,
                 depth,
                 fallbackConcurrency,
@@ -2197,9 +2287,9 @@ public class MultiProviderNntpClient(
                 connectionAllocationMode: HealthConnectionAllocationMode.PreserveWarmup,
                 onCanaryPassed: onCanaryPassed)
             .ConfigureAwait(false);
-        return plan is null
+        return plan is null && verifiedSegments.Count == 0
             ? QueueHealthQualification.None
-            : new QueueHealthQualification(plan);
+            : new QueueHealthQualification(plan, verifiedSegments);
     }
 
     public Task CheckAllSegmentsPipelinedAfterQualificationAsync(
@@ -2211,17 +2301,21 @@ public class MultiProviderNntpClient(
         CancellationToken cancellationToken) =>
         RunTrackedHealthCheckAsync(
             segmentIds.Count,
-            () => CheckAllSegmentsPipelinedCoreAsync(
-                segmentIds,
-                depth,
-                fallbackConcurrency,
-                progress,
-                cancellationToken,
-                qualifyProviders: true,
-                reusablePlan: qualification.State as BulkStatPlan,
-                connectionAllocationMode: HealthConnectionAllocationMode.ManageBulkHealth));
+            async () =>
+            {
+                await CheckAllSegmentsPipelinedCoreAsync(
+                    segmentIds,
+                    depth,
+                    fallbackConcurrency,
+                    progress,
+                    cancellationToken,
+                    qualifyProviders: true,
+                    reusablePlan: qualification.State as BulkStatPlan,
+                    connectionAllocationMode: HealthConnectionAllocationMode.ManageBulkHealth)
+                    .ConfigureAwait(false);
+            });
 
-    private async Task<BulkStatPlan?> CheckAllSegmentsPipelinedCoreAsync(
+    private async Task<(BulkStatPlan? Plan, IReadOnlyList<string> VerifiedSegments)> CheckAllSegmentsPipelinedCoreAsync(
         IReadOnlyList<string> segmentIds,
         int depth,
         int fallbackConcurrency,
@@ -2249,7 +2343,7 @@ public class MultiProviderNntpClient(
         }
     }
 
-    private async Task<BulkStatPlan?> CheckAllSegmentsPipelinedWithCollectorAsync(
+    private async Task<(BulkStatPlan? Plan, IReadOnlyList<string> VerifiedSegments)> CheckAllSegmentsPipelinedWithCollectorAsync(
         IReadOnlyList<string> segmentIds,
         int depth,
         int fallbackConcurrency,
@@ -2264,7 +2358,7 @@ public class MultiProviderNntpClient(
         {
             await base.CheckAllSegmentsPipelinedAsync(
                 segmentIds, depth, fallbackConcurrency, progress, cancellationToken).ConfigureAwait(false);
-            return null;
+            return (null, segmentIds);
         }
 
         var connectionPeaks = new HealthConnectionPeakTracker(this);
@@ -2288,15 +2382,24 @@ public class MultiProviderNntpClient(
             {
                 qualification = qualifyProviders
                     ? await QualifyBulkStatProvidersAsync(
-                            segmentIds, depth, fallbackConcurrency, cancellationToken, onCanaryPassed)
+                            segmentIds, depth, fallbackConcurrency, cancellationToken, onCanaryPassed,
+                            allowSingleProviderCanary: connectionAllocationMode == HealthConnectionAllocationMode.PreserveWarmup)
                         .ConfigureAwait(false)
                     : CreateUnqualifiedBulkStatPlan(segmentIds.Count, cancellationToken);
+            }
+            if (qualification.CanaryOnly)
+            {
+                var verifiedCanary = qualification.VerifiedIndexes
+                    .OrderBy(index => index)
+                    .Select(index => segmentIds[index])
+                    .ToArray();
+                return (null, verifiedCanary);
             }
             if (qualification.Plan is null)
             {
                 await base.CheckAllSegmentsPipelinedAsync(
                     segmentIds, depth, fallbackConcurrency, progress, cancellationToken).ConfigureAwait(false);
-                return null;
+                return (null, segmentIds);
             }
 
             var remaining = segmentIds
@@ -2313,7 +2416,7 @@ public class MultiProviderNntpClient(
                 : null;
             try
             {
-                if (remaining.Length == 0) return qualification.Plan;
+                if (remaining.Length == 0) return (qualification.Plan, segmentIds);
                 var laneAdmission = qualification.Plan.GetLaneAdmission(fallbackConcurrency);
                 Log.Information(
                     "health-stat lane-admission requested={Requested} initial={Initial} " +
@@ -2325,7 +2428,7 @@ public class MultiProviderNntpClient(
                 var remainingProgress = progress is null ? null : new OffsetProgress(progress, verifiedCount);
                 await base.CheckAllSegmentsPipelinedAsync(
                     remaining, depth, fallbackConcurrency, remainingProgress, cancellationToken).ConfigureAwait(false);
-                return qualification.Plan;
+                return (qualification.Plan, segmentIds);
             }
             finally
             {
@@ -2400,7 +2503,8 @@ public class MultiProviderNntpClient(
         int depth,
         int connectionDemand,
         CancellationToken cancellationToken,
-        Action? onCanaryPassed = null)
+        Action? onCanaryPassed = null,
+        bool allowSingleProviderCanary = false)
     {
         List<MultiConnectionNntpClient> candidates;
         lock (_selectLock)
@@ -2419,9 +2523,48 @@ public class MultiProviderNntpClient(
         }
 
         var probeCandidates = SelectPrimaryStatTier(candidates).ToList();
-        if (probeCandidates.Count == 0 ||
-            (probeCandidates.Count == 1 && !probeCandidates[0].IsTripped))
+        var trustedProbeCandidates = probeCandidates
+            .Where(x => !_statTrust.IsStatUntrusted(x.Host))
+            .ToList();
+        if (trustedProbeCandidates.Count > 0)
+        {
+            probeCandidates = trustedProbeCandidates;
+        }
+        else if (probeCandidates.Count > 0)
+        {
+            // All primary STAT providers are currently marked STAT-untrusted.
+            // Verify a bounded 8-article canary via real BODY fetches (skipping
+            // metered accounts) before trusting STAT on the rest.
+            var bodyCanaryIndexes = SelectProbeIndexes(segmentIds.Count, BulkStatCanarySize);
+            var bodyCanarySample = bodyCanaryIndexes.Select(index => segmentIds[index]).ToArray();
+            await VerifyCanaryWithBodyAsync(bodyCanarySample, cancellationToken).ConfigureAwait(false);
+            onCanaryPassed?.Invoke();
             return BulkStatQualification.None;
+        }
+        if (probeCandidates.Count == 0)
+            return BulkStatQualification.None;
+        if (probeCandidates.Count == 1 && !probeCandidates[0].IsTripped)
+        {
+            if (!allowSingleProviderCanary)
+                return BulkStatQualification.None;
+
+            // With a single healthy primary provider there is nothing for a
+            // 128-article probe to rank. Run only the 8-article canary so dead
+            // NZBs still fail fast before prep, then hand off immediately.
+            var singleCanaryTimer = Stopwatch.StartNew();
+            var singleCanaryIndexes = SelectProbeIndexes(segmentIds.Count, BulkStatCanarySize);
+            var singleCanarySample = singleCanaryIndexes.Select(index => segmentIds[index]).ToArray();
+            var singleCanaryLanes = Math.Min(Math.Max(1, connectionDemand), BulkStatCanaryLaneLimit);
+            await base.CheckAllSegmentsPipelinedAsync(
+                    singleCanarySample, depth, singleCanaryLanes, progress: null, cancellationToken)
+                .ConfigureAwait(false);
+            Log.Information(
+                "health-stat qualification action=single-provider-canary provider={Provider} " +
+                "sample={Sample} ms={ElapsedMs}",
+                probeCandidates[0].Host, singleCanarySample.Length, singleCanaryTimer.ElapsedMilliseconds);
+            onCanaryPassed?.Invoke();
+            return new BulkStatQualification(null, [.. singleCanaryIndexes], CanaryOnly: true);
+        }
 
         var sampleIndexes = SelectProbeIndexes(segmentIds.Count, BulkStatProbeSize);
         var sample = sampleIndexes.Select(index => segmentIds[index]).ToArray();
@@ -3152,6 +3295,16 @@ public class MultiProviderNntpClient(
                 received++;
             }
 
+            if (found > 0)
+            {
+                var foundIds = new List<string>(found);
+                for (var idx = 0; idx < received; idx++)
+                {
+                    if (exists[idx]) foundIds.Add(segmentIds[idx]);
+                }
+                _statTrust.RecordStatFoundBatch(provider.Host, foundIds);
+            }
+
             if (received != segmentIds.Count)
                 throw new IOException(
                     $"Provider {provider.Host} ended a STAT probe after {received} of {segmentIds.Count} responses.");
@@ -3502,6 +3655,7 @@ public class MultiProviderNntpClient(
                             : provider.StatsPipelinedAsync(
                                 batch, providerDepth, budgetCts.Token);
                         var batchReceived = 0;
+                        List<string>? batchFoundIds = null;
                         await foreach (var result in results
                                            .WithCancellation(budgetCts.Token).ConfigureAwait(false))
                         {
@@ -3514,6 +3668,7 @@ public class MultiProviderNntpClient(
                             if (result.Exists)
                             {
                                 foundSegments.TryAdd(result.SegmentId, 0);
+                                (batchFoundIds ??= new()).Add(result.SegmentId);
                                 Interlocked.Increment(ref found);
                             }
                             else
@@ -3524,6 +3679,8 @@ public class MultiProviderNntpClient(
                             batchReceived++;
                             Interlocked.Increment(ref received);
                         }
+                        if (batchFoundIds is not null)
+                            _statTrust.RecordStatFoundBatch(provider.Host, batchFoundIds);
 
                         if (batchReceived != batch.Length)
                             throw new IOException(
@@ -3533,6 +3690,7 @@ public class MultiProviderNntpClient(
 
                     async Task ExecuteSequentialRecoveryBatchAsync()
                     {
+                        List<string>? seqFoundIds = null;
                         foreach (var segmentId in batch)
                         {
                             var response = await provider
@@ -3541,6 +3699,7 @@ public class MultiProviderNntpClient(
                             if (GetStatArticleExists(response))
                             {
                                 foundSegments.TryAdd(segmentId, 0);
+                                (seqFoundIds ??= new()).Add(segmentId);
                                 Interlocked.Increment(ref found);
                             }
                             else
@@ -3550,6 +3709,8 @@ public class MultiProviderNntpClient(
                             }
                             Interlocked.Increment(ref received);
                         }
+                        if (seqFoundIds is not null)
+                            _statTrust.RecordStatFoundBatch(provider.Host, seqFoundIds);
                     }
                 })).ConfigureAwait(false);
 
@@ -3805,6 +3966,7 @@ public class MultiProviderNntpClient(
                 }
 
                 var providerDepth = ResolveHealthDepth(provider, fallbackDepth);
+                List<string>? batchFoundIds = null;
                 await foreach (var result in provider.StatsPipelinedAsync(
                                        batch, providerDepth, attemptCts.Token)
                                    .WithCancellation(attemptCts.Token).ConfigureAwait(false))
@@ -3821,7 +3983,10 @@ public class MultiProviderNntpClient(
 
                     resolved[resultIndex] = result;
                     if (result.Exists)
+                    {
                         found++;
+                        (batchFoundIds ??= new()).Add(expectedSegmentId);
+                    }
                     else
                     {
                         missing++;
@@ -3830,6 +3995,8 @@ public class MultiProviderNntpClient(
                     }
                     received++;
                 }
+                if (batchFoundIds is not null)
+                    _statTrust.RecordStatFoundBatch(provider.Host, batchFoundIds);
 
                 if (received != attempted.Count)
                     throw new IOException(
@@ -4153,6 +4320,7 @@ public class MultiProviderNntpClient(
                     if (result.Found)
                     {
                         nextIndex++;
+                        _statTrust.RecordBodyOutcome(primary.Host, result.SegmentId, found: true);
                         usageTracker.RecordSuccess(primary.Id);
                         // The pipeline answers many segments on one connection, so
                         // time each response from the previous one rather than from
@@ -4168,6 +4336,7 @@ public class MultiProviderNntpClient(
                         continue;
                     }
 
+                    _statTrust.RecordBodyOutcome(primary.Host, result.SegmentId, found: false);
                     RecordFetch(
                         primary.Id, SegmentFetch.FetchStatus.Missing,
                         TakeResponseElapsedMs(chunkTimer, ref lastResponseAtMs), retries: 0);
@@ -4325,6 +4494,7 @@ public class MultiProviderNntpClient(
                     if (result.Found)
                     {
                         nextIndex++;
+                        _statTrust.RecordBodyOutcome(primary.Host, result.SegmentId, found: true);
                         usageTracker.RecordSuccess(primary.Id);
                         if (primaryIsPlaybackBackup)
                             playback!.RecordBackupOutcome(
@@ -4334,6 +4504,7 @@ public class MultiProviderNntpClient(
                         continue;
                     }
 
+                    _statTrust.RecordBodyOutcome(primary.Host, result.SegmentId, found: false);
                     if (primaryIsPlaybackBackup)
                         playback!.RecordBackupOutcome(
                             primary.Id, primary.Host, result.SegmentId,
@@ -4501,7 +4672,10 @@ public class MultiProviderNntpClient(
         int Found,
         bool Success);
 
-    private sealed record BulkStatQualification(BulkStatPlan? Plan, HashSet<int> VerifiedIndexes)
+    private sealed record BulkStatQualification(
+        BulkStatPlan? Plan,
+        HashSet<int> VerifiedIndexes,
+        bool CanaryOnly = false)
     {
         public static readonly BulkStatQualification None = new(null, []);
     }

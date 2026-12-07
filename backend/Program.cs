@@ -159,6 +159,7 @@ class Program
             .AddSingleton<PlexReadAttributionMonitor>()
             .AddHostedService(sp => sp.GetRequiredService<PlexReadAttributionMonitor>())
             .AddSingleton<ProviderBytesTracker>()
+            .AddSingleton<StatTrustTracker>()
             .AddHostedService<MetricsRollupService>()
             .AddHostedService<MetricsRetentionService>()
             .AddSingleton<LiveStatsBroadcaster>()

@@ -779,6 +779,48 @@ public class HealthStatVerdictTests
         Assert.Equal(1, healthyCalls);
     }
 
+    [Fact]
+    public async Task SingleProviderQualifyHealthCheckAsyncRunsOnlyEightArticleCanary()
+    {
+        var segments = Enumerable.Range(0, 128).Select(i => $"s{i}").ToArray();
+
+        // Healthy single provider: verifies only the 8-article canary and fires onCanaryPassed.
+        var healthyTransport = new VerdictStatClient((_, _) => StatAnswer.Found);
+        var healthyCalls = 0;
+        QueueHealthQualification qualification;
+        using (var healthyClient = CreateClient([
+                   Provider(healthyTransport, "solo-ok", maxConnections: 8),
+               ]))
+        {
+            qualification = await healthyClient.QualifyHealthCheckAsync(
+                    segments, depth: 32, fallbackConcurrency: 8, CancellationToken.None,
+                    onCanaryPassed: () => Interlocked.Increment(ref healthyCalls))
+                .WaitAsync(TestTimeout);
+        }
+
+        Assert.Equal(1, healthyCalls);
+        Assert.Null(qualification.State);
+        Assert.Equal(8, qualification.VerifiedSegmentIds.Count);
+        Assert.Equal(8, healthyTransport.BatchSizes.Sum());
+
+        // Dead single provider: fails fast on the 8-article canary without firing onCanaryPassed.
+        var deadTransport = new VerdictStatClient((_, _) => StatAnswer.Missing);
+        var deadCalls = 0;
+        using (var deadClient = CreateClient([
+                   Provider(deadTransport, "solo-dead", maxConnections: 8),
+               ]))
+        {
+            await Assert.ThrowsAsync<UsenetArticleNotFoundException>(() =>
+                deadClient.QualifyHealthCheckAsync(
+                        segments, depth: 32, fallbackConcurrency: 8, CancellationToken.None,
+                        onCanaryPassed: () => Interlocked.Increment(ref deadCalls))
+                    .WaitAsync(TestTimeout));
+        }
+
+        Assert.Equal(0, deadCalls);
+        Assert.InRange(deadTransport.BatchSizes.Sum(), 1, 8);
+    }
+
     private static MultiProviderNntpClient CreateClient(
         List<MultiConnectionNntpClient> providers,
         TimeSpan? recoveryBudget = null,

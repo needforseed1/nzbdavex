@@ -72,6 +72,9 @@ public class GetOverviewStatsResponse
         public bool OverLimit { get; init; }
         public double? DaysRemaining { get; init; }
         public int? MaxConnections { get; init; }
+        public bool StatUntrusted { get; init; }
+        public double? StatLieRate { get; init; }
+        public int? StatCorrelatedSamples { get; init; }
     }
 
     public class CatalogueBlock
