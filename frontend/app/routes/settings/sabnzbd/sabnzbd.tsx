@@ -186,6 +186,41 @@ export function SabnzbdSettings({ config, setNewConfig }: SabnzbdSettingsProps) 
                     onChange={value => setNewConfig({ ...config, "api.ensure-article-existence-categories": value })}
                 />
             </Form.Group>
+            {!ensureArticleExistanceSetting.areNoneSelected &&
+                <Form.Group className={styles.subGroup}>
+                    <Form.Label htmlFor="ensure-article-existence-mode-input">Verification depth — Library / Arr imports</Form.Label>
+                    <Form.Select
+                        className={styles.input}
+                        id="ensure-article-existence-mode-input"
+                        aria-describedby="ensure-article-existence-mode-help"
+                        value={config["api.ensure-article-existence-mode"] === "sampled" ? "sampled" : "full"}
+                        onChange={e => setNewConfig({ ...config, "api.ensure-article-existence-mode": e.target.value })}
+                    >
+                        <option value="full">Full — verify every required article</option>
+                        <option value="sampled">Sampled — verify spaced articles, defer full scan to background</option>
+                    </Form.Select>
+                    <Form.Label htmlFor="ensure-article-existence-streaming-mode-input" style={{ marginTop: '15px' }}>
+                        Verification depth — Direct streams
+                    </Form.Label>
+                    <Form.Select
+                        className={styles.input}
+                        id="ensure-article-existence-streaming-mode-input"
+                        aria-describedby="ensure-article-existence-mode-help"
+                        value={config["api.ensure-article-existence-streaming-mode"] === "sampled" ? "sampled" : "full"}
+                        onChange={e => setNewConfig({ ...config, "api.ensure-article-existence-streaming-mode": e.target.value })}
+                    >
+                        <option value="full">Full — verify every required article</option>
+                        <option value="sampled">Sampled — verify spaced articles, defer full scan to background</option>
+                    </Form.Select>
+                    <Form.Text id="ensure-article-existence-mode-help" muted>
+                        <strong>Library / Arr imports</strong> applies to Sonarr, Radarr, and manual queue items.{" "}
+                        <strong>Direct streams</strong> applies to jobs submitted with the <code>streaming:</code> API key
+                        (such as AIOStreams / Nuvio) and Search Profile playback. Sampled mode verifies 1,024 evenly spaced
+                        articles (plus each episode's tail in season packs) and leaves full verification to
+                        background health checks. Automatic and manual Arr repairs always run a full check.
+                    </Form.Text>
+                </Form.Group>
+            }
             <hr />
             <Form.Group>
                 <Form.Check

@@ -7,7 +7,7 @@ public static class SettingsRegistry
     private const string DefaultsJson = """
     {
       "general.base-url":"","api.key":"","api.categories":"","api.manual-category":"uncategorized",
-      "api.ensure-importable-video":"true","api.ensure-article-existence-categories":"","api.ignore-history-limit":"true",
+      "api.ensure-importable-video":"true","api.ensure-article-existence-categories":"","api.ensure-article-existence-mode":"full","api.ensure-article-existence-streaming-mode":"full","api.ensure-article-existence-sample-count":"1024","api.ignore-history-limit":"true",
       "api.download-file-blocklist":"*.nfo, *.par2, *.sfv, *sample.mkv","api.duplicate-nzb-behavior":"increment",
       "api.import-strategy":"symlinks","api.completed-downloads-dir":"/data/completed-downloads","api.user-agent":"","api.search-user-agent":"",
       "usenet.providers":"","usenet.max-download-connections":"15","usenet.playback-reserved-connections":"",
@@ -89,12 +89,15 @@ public static class SettingsRegistry
         ["preflight.indexer-max-wait-seconds"] = (0, 120),
         ["maintenance.remove-orphaned-schedule-time"] = (0, 1439),
         ["api.nzb-backup-retention-count"] = (1, int.MaxValue),
+        ["api.ensure-article-existence-sample-count"] = (128, 4096),
     };
 
     internal static readonly IReadOnlyDictionary<string, string[]> Choices =
         new Dictionary<string, string[]>
     {
         ["api.duplicate-nzb-behavior"] = ["increment", "mark-failed"],
+        ["api.ensure-article-existence-mode"] = ["full", "sampled"],
+        ["api.ensure-article-existence-streaming-mode"] = ["full", "sampled"],
         ["api.import-strategy"] = ["symlinks", "strm"],
         ["play.verify-mode"] = ["none", "stat", "body"],
         ["variants.mode"] = ["off", "smart", "collect-all"],

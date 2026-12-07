@@ -319,6 +319,56 @@ public class ConfigManagerTests
             UsenetStreamingClient.GetPoolConfigFingerprint(changedPlaybackReserve));
     }
 
+    [Theory]
+    [InlineData(null, "full", false)]
+    [InlineData("", "full", false)]
+    [InlineData("full", "full", false)]
+    [InlineData("sampled", "sampled", true)]
+    [InlineData(" SAMPLED ", "sampled", true)]
+    [InlineData("invalid", "full", false)]
+    public void EnsureArticleExistenceModeDefaultsToFullAndAcceptsSampled(
+        string? configuredValue,
+        string expectedMode,
+        bool expectedSampled)
+    {
+        var config = configuredValue is null
+            ? new ConfigManager()
+            : WithValues(("api.ensure-article-existence-mode", configuredValue));
+
+        Assert.Equal(expectedMode, config.GetEnsureArticleExistenceMode());
+        Assert.Equal(expectedSampled, config.IsSampledArticleExistenceEnabled());
+    }
+
+    [Fact]
+    public void EnsureArticleExistenceStreamingModeResolvesIndependentlyFromLibraryImports()
+    {
+        var config = WithValues(
+            ("api.ensure-article-existence-mode", "full"),
+            ("api.ensure-article-existence-streaming-mode", "sampled"));
+
+        Assert.Equal("full", config.GetEnsureArticleExistenceMode());
+        Assert.Equal("sampled", config.GetEnsureArticleExistenceStreamingMode());
+        Assert.False(config.IsSampledArticleExistenceEnabled(isDirectStream: false));
+        Assert.True(config.IsSampledArticleExistenceEnabled(isDirectStream: true));
+    }
+
+    [Theory]
+    [InlineData(null, 1024)]
+    [InlineData("", 1024)]
+    [InlineData("50", 128)]
+    [InlineData("512", 512)]
+    [InlineData("1000", 1000)]
+    [InlineData("9999", 4096)]
+    [InlineData("abc", 1024)]
+    public void EnsureArticleExistenceSampleCountDefaultsAndClamps(string? raw, int expected)
+    {
+        var config = raw is null
+            ? new ConfigManager()
+            : WithValues(("api.ensure-article-existence-sample-count", raw));
+
+        Assert.Equal(expected, config.GetEnsureArticleExistenceSampleCount());
+    }
+
     private static ConfigManager WithValues(params (string Key, string Value)[] values)
     {
         var config = new ConfigManager();

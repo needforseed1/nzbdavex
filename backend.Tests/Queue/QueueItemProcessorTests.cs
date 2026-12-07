@@ -120,6 +120,115 @@ public class QueueItemProcessorTests
     }
 
     [Fact]
+    public void SampledHealthPlanReusesNamedPrePrepProbeWithZeroRemainingWork()
+    {
+        var files = new[]
+        {
+            NzbFile("\"movie.part01.rar\"", 0, 500),
+            NzbFile("\"movie.part02.rar\"", 500, 500),
+        };
+        var prePrepVerified = QueueItemProcessor.SelectHealthPrimeSegmentIds(files, 128)
+            .ToHashSet(StringComparer.Ordinal);
+        var required = files.SelectMany(f => f.Segments.Select(s => s.MessageId)).ToList();
+
+        var plan = QueueItemProcessor.SelectSampledHealthSegmentIds(required, 128, prePrepVerified);
+
+        Assert.Equal(128, plan.SampleCount);
+        Assert.Empty(plan.RemainingToCheck);
+        Assert.False(plan.CoversAllRequired);
+    }
+
+    [Fact]
+    public void AlignedAdmissionProbeDrawsAll128SegmentsFromLargerSampleGrid()
+    {
+        var files = new[]
+        {
+            NzbFile("\"movie.part01.rar\"", 0, 5000),
+            NzbFile("\"movie.part02.rar\"", 5000, 5000),
+        };
+        var prePrepGrid = QueueItemProcessor.SelectHealthPrimeSegmentIds(files, 1024);
+        var alignedAdmission = QueueItemProcessor.SelectAlignedHealthAdmissionSegmentIds(prePrepGrid, 128);
+        var required = files.SelectMany(f => f.Segments.Select(s => s.MessageId)).ToList();
+
+        Assert.Equal(1024, prePrepGrid.Count);
+        Assert.Equal(128, alignedAdmission.Count);
+        Assert.Equal(prePrepGrid[0], alignedAdmission[0]);
+        Assert.Equal(prePrepGrid[^1], alignedAdmission[^1]);
+
+        // All 128 admission segments belong to the 1,024 grid, leaving exactly 896 remaining.
+        var afterAdmission = QueueItemProcessor.SelectSampledHealthSegmentIds(
+            required, 1024, alignedAdmission.ToHashSet(StringComparer.Ordinal));
+        Assert.Equal(1024, afterAdmission.SampleCount);
+        Assert.Equal(896, afterAdmission.RemainingToCheck.Count);
+
+        // Once the overlapped pass covers the full pre-prep grid, zero post-prep segments remain.
+        var afterOverlap = QueueItemProcessor.SelectSampledHealthSegmentIds(
+            required, 1024, prePrepGrid.ToHashSet(StringComparer.Ordinal));
+        Assert.Equal(1024, afterOverlap.SampleCount);
+        Assert.Empty(afterOverlap.RemainingToCheck);
+    }
+
+    [Fact]
+    public void SampledHealthPlanSamplesPostPrepForObfuscatedReleases()
+    {
+        var required = Enumerable.Range(0, 1000).Select(i => $"segment-{i}").ToList();
+
+        var plan = QueueItemProcessor.SelectSampledHealthSegmentIds(required, 128, alreadyVerifiedIds: null);
+
+        Assert.Equal(128, plan.SampleCount);
+        Assert.Equal(128, plan.RemainingToCheck.Count);
+        Assert.Equal("segment-0", plan.RemainingToCheck[0]);
+        Assert.Equal("segment-999", plan.RemainingToCheck[^1]);
+        Assert.False(plan.CoversAllRequired);
+    }
+
+    [Fact]
+    public void SampledHealthPlanMarksSmallReleasesFullyCovered()
+    {
+        var required = Enumerable.Range(0, 40).Select(i => $"segment-{i}").ToList();
+
+        var plan = QueueItemProcessor.SelectSampledHealthSegmentIds(required, 128, alreadyVerifiedIds: null);
+
+        Assert.Equal(40, plan.SampleCount);
+        Assert.Equal(required, plan.RemainingToCheck);
+        Assert.True(plan.CoversAllRequired);
+    }
+
+    [Fact]
+    public void SampledHealthPlanChecksOnlyUnverifiedSegmentsWhenPrepRevealsMoreFiles()
+    {
+        var namedFile = NzbFile("\"known.mkv\"", 0, 200);
+        var obfuscatedFile = NzbFile("obfuscated", 200, 200);
+        var prePrepVerified = QueueItemProcessor.SelectHealthPrimeSegmentIds([namedFile, obfuscatedFile], 128)
+            .ToHashSet(StringComparer.Ordinal);
+        var required = Enumerable.Range(0, 400).Select(i => $"segment-{i}").ToList();
+
+        var plan = QueueItemProcessor.SelectSampledHealthSegmentIds(required, 128, prePrepVerified);
+
+        Assert.Equal(128, plan.SampleCount);
+        Assert.NotEmpty(plan.RemainingToCheck);
+        Assert.DoesNotContain(plan.RemainingToCheck, id => prePrepVerified.Contains(id));
+        Assert.Contains("segment-399", plan.RemainingToCheck);
+        Assert.False(plan.CoversAllRequired);
+    }
+
+    [Theory]
+    [InlineData("Movies", "streaming", true)]
+    [InlineData("uncategorized", "streaming", true)]
+    [InlineData("streaming-movie", null, true)]
+    [InlineData("streaming-series", "manual", true)]
+    [InlineData("Movies", "radarr", false)]
+    [InlineData("TV", "sonarr", false)]
+    [InlineData("uncategorized", null, false)]
+    public void ClassifiesDirectStreamsSeparatelyFromLibraryImports(
+        string? category,
+        string? submissionSource,
+        bool expectedDirectStream)
+    {
+        Assert.Equal(expectedDirectStream, QueueItemProcessor.IsDirectStreamQueueItem(category, submissionSource));
+    }
+
+    [Fact]
     public async Task HealthStartsImmediatelyWhenWarmupAlreadyCompleted()
     {
         using var warmupCancellation = new CancellationTokenSource();

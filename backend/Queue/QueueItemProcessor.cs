@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
+using NzbWebDAV.Api.SabControllers;
 using NzbWebDAV.Api.SabControllers.GetHistory;
 using NzbWebDAV.Clients.RadarrSonarr;
 using NzbWebDAV.Clients.Usenet;
@@ -230,12 +231,16 @@ public class QueueItemProcessor(
         }
 
         var healthCheckCategories = configManager.GetEnsureArticleExistenceCategories();
-        var shouldCheckHealth = healthCheckCategories.Contains(queueItem.Category.ToLower())
-            || HealthRecoveryService.TryGetRunId(queueItem.SubmissionSource, out _);
+        var isRecoveryJob = HealthRecoveryService.TryGetRunId(queueItem.SubmissionSource, out _);
+        var isDirectStream = !isRecoveryJob && IsDirectStreamQueueItem(queueItem.Category, queueItem.SubmissionSource);
+        var shouldCheckHealth = healthCheckCategories.Contains(queueItem.Category.ToLower()) || isRecoveryJob;
+        var useSampledHealthCheck = shouldCheckHealth && !isRecoveryJob &&
+            configManager.IsSampledArticleExistenceEnabled(isDirectStream);
         if (shouldCheckHealth)
             Log.Information(
-                "queue-stage nzo={NzoId} job={JobName} stage=health-scheduling mode={Mode} graceMs={GraceMs}",
-                queueItem.Id, queueItem.JobName, "default",
+                "queue-stage nzo={NzoId} job={JobName} stage=health-scheduling mode={Mode} source={Source} graceMs={GraceMs}",
+                queueItem.Id, queueItem.JobName, useSampledHealthCheck ? "sampled" : "full",
+                isRecoveryJob ? "recovery" : isDirectStream ? "stream" : "import",
                 DefaultHealthWarmupHandoffGrace.TotalMilliseconds);
         var connectionWarmer = shouldCheckHealth ? usenetClient as IQueueConnectionWarmer : null;
         var healthConnectionDemand = configManager.IsHealthPipeliningEnabled()
@@ -248,7 +253,7 @@ public class QueueItemProcessor(
         var healthPrewarmStarted = 0;
         void StartHealthPrewarm()
         {
-            if (connectionWarmer is null || Interlocked.Exchange(ref healthPrewarmStarted, 1) != 0)
+            if (useSampledHealthCheck || connectionWarmer is null || Interlocked.Exchange(ref healthPrewarmStarted, 1) != 0)
                 return;
             healthConnectionWarmupTask = PrewarmHealthConnectionsDuringPrepAsync(
                 connectionWarmer, healthConnectionDemand, queueItem,
@@ -269,118 +274,80 @@ public class QueueItemProcessor(
         var archivePassword = FilenameUtil.GetNzbPassword(queueItem.FileName) ??
             nzb.Metadata.GetValueOrDefault("password");
 
+        var blocklistedFiles = configManager.GetBlocklistedFiles();
+        var sampledTargetCount = useSampledHealthCheck
+            ? configManager.GetEnsureArticleExistenceSampleCount()
+            : 0;
+        IReadOnlyList<string> prePrepSampleSegmentIds = shouldCheckHealth &&
+                                                        useSampledHealthCheck &&
+                                                        configManager.IsHealthPipeliningEnabled() &&
+                                                        configManager.IsHealthProviderQualificationEnabled()
+            ? SelectHealthPrimeSegmentIds(nzbFiles, sampledTargetCount, blocklistedFiles)
+            : [];
         IReadOnlyList<string> healthAdmissionSegmentIds = shouldCheckHealth &&
-                                                            configManager.IsHealthPipeliningEnabled() &&
-                                                            configManager.IsHealthProviderQualificationEnabled()
-            ? SelectHealthPrimeSegmentIds(nzbFiles, HealthAdmissionSegmentCount, configManager.GetBlocklistedFiles())
+                                                          configManager.IsHealthPipeliningEnabled() &&
+                                                          configManager.IsHealthProviderQualificationEnabled()
+            ? (useSampledHealthCheck
+                ? SelectAlignedHealthAdmissionSegmentIds(prePrepSampleSegmentIds, HealthAdmissionSegmentCount)
+                : SelectHealthPrimeSegmentIds(nzbFiles, HealthAdmissionSegmentCount, blocklistedFiles))
             : [];
         QueueHealthQualification? healthQualification = null;
-        // Only run pre-prep qualification when the NZB has at least one full
-        // qualification sample (128 segments); smaller NZBs bypass BulkStatPlan
-        // and would otherwise get fully STAT-checked twice (before and after prep).
-        if (connectionWarmer is not null && healthAdmissionSegmentIds.Count >= HealthAdmissionSegmentCount)
-        {
-            // Qualification has no meaningful percentage: every provider probes
-            // the same bounded sample and completion order is intentionally
-            // dynamic. Publish a sentinel so the queue can show an indeterminate
-            // "Probing" phase instead of sitting at an unexplained 0%.
-            healthProgress.Report(HealthQualificationProgress);
-            var qualificationTimer = Stopwatch.StartNew();
-            try
-            {
-                Log.Information(
-                    "queue-stage nzo={NzoId} job={JobName} stage=health-qualification start " +
-                    "sample={Sample} order=before-prep",
-                    queueItem.Id, queueItem.JobName, healthAdmissionSegmentIds.Count);
-
-                var healthPipelineDepth = configManager.GetHealthPipeliningDepth();
-                var healthPipelineLanes = Math.Min(
-                    configManager.GetHealthCheckConnections(),
-                    configManager.GetHealthPipeliningLanes());
-                healthQualification = await connectionWarmer.QualifyHealthCheckAsync(
-                        healthAdmissionSegmentIds,
-                        healthPipelineDepth,
-                        healthPipelineLanes,
-                        ct,
-                        onCanaryPassed: StartHealthPrewarm)
-                    .ConfigureAwait(false);
-                // If qualification bypassed probing (e.g., single healthy provider),
-                // start prewarm now before prep begins.
-                StartHealthPrewarm();
-                Log.Information(
-                    "queue-stage nzo={NzoId} job={JobName} stage=health-qualification done " +
-                    "sample={Sample} ms={ElapsedMs}",
-                    queueItem.Id, queueItem.JobName, healthAdmissionSegmentIds.Count,
-                    qualificationTimer.ElapsedMilliseconds);
-            }
-            finally
-            {
-                _healthQualificationDurationMs = ToDurationMs(qualificationTimer.ElapsedMilliseconds);
-                // Establish a snapshot before prep begins so qualification
-                // failures still retain their exact probe time in Watchdog.
-                // Normal prep progress replaces this baseline moments later.
-                providerUsageTracker.RecordPrepStats(new PrepUsageSnapshot(
-                    FileCount: 0,
-                    Connections: 0,
-                    QueueWaitMs: 0,
-                    FirstSegmentsMs: 0,
-                    Par2Ms: 0,
-                    RarMs: 0,
-                    ProcessorsMs: 0,
-                    LazyRarMounted: false,
-                    FirstSegmentFallbacks: 0,
-                    Providers: [],
-                    LastStage: "probing",
-                    HealthQualificationMs: _healthQualificationDurationMs.Value));
-                healthProgress.Report(null);
-            }
-        }
-        else
-        {
-            StartHealthPrewarm();
-        }
+        HashSet<string>? verifiedPrePrepSegmentIds = null;
+        HashSet<string>? overlappedPrePrepSampleIds = null;
+        Task? pendingQualificationTask = null;
+        using var qualificationCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var firstSegmentsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var firstSegmentsStarted = 0;
+        var qualificationFailed = 0;
+        var overlappedHealthFailed = 0;
 
         List<string> articlesToCheck = [];
         var checkedFullHealth = false;
+        var completedHealthCheck = false;
         var healthArticleCount = 0;
         Task? healthCheckTask = null;
         Stopwatch? healthTimer = null;
         using var healthCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         await using var healthCheckLifetime = new HealthCheckLifetime(
             healthCts,
-            () => healthCheckTask);
+            () => Volatile.Read(ref healthCheckTask));
 
-        void StartHealthCheck(string overlap)
+        void StartHealthCheck(string overlap, Task? priorHealthTask = null)
         {
-            healthArticleCount = articlesToCheck.Count;
+            var batchCount = articlesToCheck.Count;
+            healthArticleCount += batchCount;
             if (overlap == "none")
             {
                 Log.Information(
                     "queue-stage nzo={NzoId} job={JobName} stage=health start articles={Articles} " +
                     "overlap=none reason=processor-backlog",
-                    queueItem.Id, queueItem.JobName, articlesToCheck.Count);
+                    queueItem.Id, queueItem.JobName, batchCount);
             }
             else
             {
                 Log.Information(
                     "queue-stage nzo={NzoId} job={JobName} stage=health start articles={Articles} overlap={Overlap}",
-                    queueItem.Id, queueItem.JobName, articlesToCheck.Count, overlap);
+                    queueItem.Id, queueItem.JobName, batchCount, overlap);
             }
             healthProgress.Report(0);
             var currentHealthProgress = new QueueHealthProgress(
-                articlesToCheck.Count, healthProgress, progressActivity);
+                batchCount, healthProgress, progressActivity);
             var healthCheckConcurrency = configManager.GetHealthCheckConnections();
             var healthPipelineDepth = configManager.GetHealthPipeliningDepth();
             var healthPipelineLanes = Math.Min(
                 healthCheckConcurrency, configManager.GetHealthPipeliningLanes());
+            var statMode = configManager.IsHealthPipeliningEnabled() ? "pipelined-stat" : "parallel-stat";
             Log.Information(
                 "queue-stage nzo={NzoId} job={JobName} stage=health mode={Mode} depth={Depth} lanes={Lanes}",
                 queueItem.Id, queueItem.JobName,
-                configManager.IsHealthPipeliningEnabled() ? "pipelined-stat" : "parallel-stat",
+                useSampledHealthCheck ? $"sampled-{statMode}" : statMode,
                 configManager.IsHealthPipeliningEnabled() ? healthPipelineDepth : 1,
                 configManager.IsHealthPipeliningEnabled() ? healthPipelineLanes : healthCheckConcurrency);
-            healthTimer = Stopwatch.StartNew();
-            if (connectionWarmer is not null && healthQualification?.State is null)
+            if (healthTimer is null)
+                healthTimer = Stopwatch.StartNew();
+            else
+                healthTimer.Start();
+            if (!useSampledHealthCheck && connectionWarmer is not null && healthQualification?.State is null)
             {
                 // Pre-prep qualification did not run (for example, obfuscated
                 // filenames). Establish primary sockets without issuing a
@@ -394,38 +361,194 @@ public class QueueItemProcessor(
                         connectionWarmer, healthConnectionDemand,
                         queueItem, healthConnectionWarmupCts.Token));
             }
+            var batchArticles = articlesToCheck.ToList();
+            var cancelFirstSegmentsOnError = overlap == "prep";
             var healthWorkTask = RunHealthCheckAfterWarmupAsync(
                 healthConnectionWarmupTask,
                 healthConnectionWarmupCts,
                 ct,
-                () => configManager.IsHealthPipeliningEnabled()
-                    ? healthQualification?.State is not null && connectionWarmer is not null
-                        ? connectionWarmer.CheckAllSegmentsPipelinedAfterQualificationAsync(
-                            healthQualification,
-                            articlesToCheck,
-                            healthPipelineDepth,
-                            healthPipelineLanes,
-                            currentHealthProgress,
-                            healthCts.Token)
-                        : usenetClient.CheckAllSegmentsPipelinedAsync(
-                            articlesToCheck, healthPipelineDepth,
-                            healthPipelineLanes, currentHealthProgress, healthCts.Token,
-                            configManager.IsHealthProviderQualificationEnabled())
-                    : usenetClient.CheckAllSegmentsAsync(articlesToCheck, healthCheckConcurrency,
-                        currentHealthProgress, healthCts.Token),
+                async () =>
+                {
+                    try
+                    {
+                        if (priorHealthTask is not null)
+                        {
+                            await priorHealthTask.ConfigureAwait(false);
+                            healthTimer.Start();
+                        }
+                        if (configManager.IsHealthPipeliningEnabled())
+                        {
+                            if (healthQualification?.State is not null && connectionWarmer is not null)
+                            {
+                                await connectionWarmer.CheckAllSegmentsPipelinedAfterQualificationAsync(
+                                        healthQualification,
+                                        batchArticles,
+                                        healthPipelineDepth,
+                                        healthPipelineLanes,
+                                        currentHealthProgress,
+                                        healthCts.Token)
+                                    .ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                await usenetClient.CheckAllSegmentsPipelinedAsync(
+                                        batchArticles, healthPipelineDepth,
+                                        healthPipelineLanes, currentHealthProgress, healthCts.Token,
+                                        configManager.IsHealthProviderQualificationEnabled())
+                                    .ConfigureAwait(false);
+                            }
+                        }
+                        else
+                        {
+                            await usenetClient.CheckAllSegmentsAsync(
+                                    batchArticles, healthCheckConcurrency,
+                                    currentHealthProgress, healthCts.Token)
+                                .ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception ex) when (cancelFirstSegmentsOnError && !ex.IsCancellationException())
+                    {
+                        Volatile.Write(ref overlappedHealthFailed, 1);
+                        await firstSegmentsCts.CancelAsync().ConfigureAwait(false);
+                        throw;
+                    }
+                },
                 () => Log.Information(
                     "queue-stage nzo={NzoId} job={JobName} stage=health-warmup " +
                     "handoff=concurrent graceMs={GraceMs}",
                     queueItem.Id, queueItem.JobName,
                     DefaultHealthWarmupHandoffGrace.TotalMilliseconds),
                 DefaultHealthWarmupHandoffGrace);
-            healthCheckTask = StopTimerWhenCompleted(healthWorkTask, healthTimer);
+            Volatile.Write(ref healthCheckTask, StopTimerWhenCompleted(healthWorkTask, healthTimer));
+        }
+
+        // Only run pre-prep qualification when the NZB has at least one full
+        // qualification sample (128 segments); smaller NZBs bypass BulkStatPlan
+        // and would otherwise get fully STAT-checked twice (before and after prep).
+        if (connectionWarmer is not null && healthAdmissionSegmentIds.Count >= HealthAdmissionSegmentCount)
+        {
+            var canaryPassedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            async Task RunQualificationAsync()
+            {
+                // Qualification has no meaningful percentage: every provider probes
+                // the same bounded sample and completion order is intentionally
+                // dynamic. Publish a sentinel so the queue can show an indeterminate
+                // "Probing" phase instead of sitting at an unexplained 0%.
+                healthProgress.Report(HealthQualificationProgress);
+                var qualificationTimer = Stopwatch.StartNew();
+                var startedOverlappedSample = false;
+                try
+                {
+                    Log.Information(
+                        "queue-stage nzo={NzoId} job={JobName} stage=health-qualification start " +
+                        "sample={Sample} order=before-prep",
+                        queueItem.Id, queueItem.JobName, healthAdmissionSegmentIds.Count);
+
+                    var healthPipelineDepth = configManager.GetHealthPipeliningDepth();
+                    var healthPipelineLanes = Math.Min(
+                        configManager.GetHealthCheckConnections(),
+                        configManager.GetHealthPipeliningLanes());
+                    healthQualification = await connectionWarmer.QualifyHealthCheckAsync(
+                            healthAdmissionSegmentIds,
+                            healthPipelineDepth,
+                            healthPipelineLanes,
+                            qualificationCts.Token,
+                            onCanaryPassed: () =>
+                            {
+                                if (!useSampledHealthCheck) StartHealthPrewarm();
+                                canaryPassedTcs.TrySetResult();
+                            })
+                        .ConfigureAwait(false);
+                    verifiedPrePrepSegmentIds = healthQualification.VerifiedSegmentIds.Count > 0
+                        ? healthQualification.VerifiedSegmentIds.ToHashSet(StringComparer.Ordinal)
+                        : healthAdmissionSegmentIds.ToHashSet(StringComparer.Ordinal);
+                    // For full checks, if qualification bypassed probing (e.g., single
+                    // healthy provider), start prewarm now before prep begins.
+                    if (!useSampledHealthCheck) StartHealthPrewarm();
+                    Log.Information(
+                        "queue-stage nzo={NzoId} job={JobName} stage=health-qualification done " +
+                        "sample={Sample} verified={Verified} ms={ElapsedMs}",
+                        queueItem.Id, queueItem.JobName, healthAdmissionSegmentIds.Count,
+                        verifiedPrePrepSegmentIds.Count,
+                        qualificationTimer.ElapsedMilliseconds);
+
+                    // In sampled mode, launch the rest of the aligned sample grid in
+                    // parallel with prep immediately after the canary/qualification pass
+                    // instead of waiting until prep finishes.
+                    if (useSampledHealthCheck && prePrepSampleSegmentIds.Count > 0)
+                    {
+                        var remainingPrePrepSample = prePrepSampleSegmentIds
+                            .Where(id => !verifiedPrePrepSegmentIds.Contains(id))
+                            .ToList();
+                        if (remainingPrePrepSample.Count > 0)
+                        {
+                            overlappedPrePrepSampleIds = prePrepSampleSegmentIds.ToHashSet(StringComparer.Ordinal);
+                            articlesToCheck = remainingPrePrepSample;
+                            StartHealthCheck("prep");
+                            startedOverlappedSample = true;
+                        }
+                    }
+                }
+                catch
+                {
+                    Volatile.Write(ref qualificationFailed, 1);
+                    await firstSegmentsCts.CancelAsync().ConfigureAwait(false);
+                    throw;
+                }
+                finally
+                {
+                    _healthQualificationDurationMs = ToDurationMs(qualificationTimer.ElapsedMilliseconds);
+                    // Establish a snapshot before prep begins so qualification
+                    // failures still retain their exact probe time in Watchdog.
+                    // Normal prep progress replaces this baseline moments later.
+                    if (Volatile.Read(ref firstSegmentsStarted) == 0)
+                    {
+                        providerUsageTracker.RecordPrepStats(new PrepUsageSnapshot(
+                            FileCount: 0,
+                            Connections: 0,
+                            QueueWaitMs: 0,
+                            FirstSegmentsMs: 0,
+                            Par2Ms: 0,
+                            RarMs: 0,
+                            ProcessorsMs: 0,
+                            LazyRarMounted: false,
+                            FirstSegmentFallbacks: 0,
+                            Providers: [],
+                            LastStage: "probing",
+                            HealthQualificationMs: _healthQualificationDurationMs.Value));
+                    }
+                    if (!startedOverlappedSample) healthProgress.Report(null);
+                }
+            }
+
+            pendingQualificationTask = RunQualificationAsync();
+            // Wait for Wave 1 (8-article canary) before starting prep so dead NZBs
+            // fail fast before touching first-segments. Once Wave 1 passes, overlap
+            // Wave 2 (or the remaining sampled check) with FetchFirstSegmentsStep.
+            await Task.WhenAny(canaryPassedTcs.Task, pendingQualificationTask).ConfigureAwait(false);
+            if (pendingQualificationTask.IsCompleted)
+            {
+                await pendingQualificationTask.ConfigureAwait(false);
+                pendingQualificationTask = null;
+            }
+        }
+        else
+        {
+            if (!useSampledHealthCheck) StartHealthPrewarm();
         }
 
         // step 1 -- get name and size of each nzb file
         var stepTimer = Stopwatch.StartNew();
+        HashSet<NzbFile> deferredRarVolumes = [];
+        if (configManager.IsLazyRarParsingEnabled())
+        {
+            LazyRarProcessor.TryIdentifySingleContiguousRarArchive(
+                nzbFiles, blocklistedFiles, out _, out deferredRarVolumes);
+        }
+        var probeDirectVideoSizes = !nzbFiles.Any(f =>
+            f.GetSubjectFileName().EndsWith(".par2", StringComparison.OrdinalIgnoreCase));
         var prepFiles = FetchFirstSegmentsStep.SelectFilesForPrep(
-            nzbFiles, configManager.GetBlocklistedFiles());
+            nzbFiles, blocklistedFiles, deferredRarVolumes);
         var part1Progress = progress
             .Scale(50, 100)
             .ToPercentage(nzbFiles.Count);
@@ -438,9 +561,10 @@ public class QueueItemProcessor(
         var failoversBeforeFirstSegments = providerUsageTracker.GetFailoverSaves(queueItem.Id);
         Log.Information(
             "queue-stage nzo={NzoId} job={JobName} stage=first-segments start " +
-            "files={Files} skipped={Skipped} connections={Connections} queuedMs={QueuedMs}",
+            "files={Files} skipped={Skipped} deferredRar={DeferredRar} connections={Connections} queuedMs={QueuedMs}",
             queueItem.Id, queueItem.JobName, prepFiles.Count,
-            nzbFiles.Count - prepFiles.Count, prepConnections, queuedMs);
+            nzbFiles.Count - prepFiles.Count, deferredRarVolumes.Count, prepConnections, queuedMs);
+        Volatile.Write(ref firstSegmentsStarted, 1);
         List<FetchFirstSegmentsStep.NzbFileWithFirstSegment> segments;
         using (providerUsageTracker.BeginByteCapture())
         using (providerUsageTracker.BeginPrepAttemptCapture())
@@ -448,10 +572,35 @@ public class QueueItemProcessor(
             try
             {
                 segments = await FetchFirstSegmentsStep.FetchFirstSegments(
-                    nzbFiles, usenetClient, configManager, ct, part1Progress).ConfigureAwait(false);
+                    nzbFiles,
+                    usenetClient,
+                    configManager,
+                    firstSegmentsCts.Token,
+                    part1Progress,
+                    deferredRarVolumes.Count > 0 ? deferredRarVolumes : null,
+                    probeDirectVideoSizes).ConfigureAwait(false);
             }
             catch
             {
+                if (pendingQualificationTask is not null)
+                {
+                    if (Volatile.Read(ref qualificationFailed) != 0 || pendingQualificationTask.IsFaulted)
+                    {
+                        // Propagate the qualification failure that cancelled first-segments.
+                        await pendingQualificationTask.ConfigureAwait(false);
+                    }
+                    await qualificationCts.CancelAsync().ConfigureAwait(false);
+                    try { await pendingQualificationTask.ConfigureAwait(false); }
+                    catch { /* preserve the first-segments failure */ }
+                    pendingQualificationTask = null;
+                }
+                var activeHealthTask = Volatile.Read(ref healthCheckTask);
+                if (activeHealthTask is not null &&
+                    (Volatile.Read(ref overlappedHealthFailed) != 0 || activeHealthTask.IsFaulted))
+                {
+                    // Propagate the overlapped sampled health failure that cancelled first-segments.
+                    await activeHealthTask.ConfigureAwait(false);
+                }
                 var elapsedMs = stepTimer.ElapsedMilliseconds;
                 var partialProviders = BuildPrepProviderStats(
                     usageBeforeFirstSegments,
@@ -473,6 +622,11 @@ public class QueueItemProcessor(
             {
                 firstSegmentsCompleted();
             }
+        }
+        if (pendingQualificationTask is not null)
+        {
+            await pendingQualificationTask.ConfigureAwait(false);
+            pendingQualificationTask = null;
         }
         var msFirstSeg = stepTimer.ElapsedMilliseconds;
         var usageAfterFirstSegments = providerUsageTracker.Snapshot(queueItem.Id);
@@ -555,6 +709,25 @@ public class QueueItemProcessor(
             Log.Information(
                 "queue-stage nzo={NzoId} job={JobName} stage=lazy-rar done ms={ElapsedMs} mounted={Mounted} format={RarFormat}",
                 queueItem.Id, queueItem.JobName, msRar, lazyRarResult is not null, rarFormat);
+
+        // If lazy RAR fell back to eager (e.g. compressed/solid/multi-file, or
+        // volume 0 wasn't actually RAR), fetch the deferred trailing volumes now
+        // so eager RarProcessor has their full first-segment metadata.
+        if (lazyRarResult is null && deferredRarVolumes.Count > 0)
+        {
+            Log.Information(
+                "queue-stage nzo={NzoId} job={JobName} stage=deferred-rar-first-segments start files={Files}",
+                queueItem.Id, queueItem.JobName, deferredRarVolumes.Count);
+            var fetchedDeferred = await FetchFirstSegmentsStep.FetchFirstSegments(
+                deferredRarVolumes.ToList(), usenetClient, configManager, ct).ConfigureAwait(false);
+            var byNzbFile = fetchedDeferred.ToDictionary(x => x.NzbFile);
+            for (var i = 0; i < segments.Count; i++)
+            {
+                if (byNzbFile.TryGetValue(segments[i].NzbFile, out var fetched))
+                    segments[i] = fetched;
+            }
+            fileInfos = GetFileInfosStep.GetFileInfos(segments, par2FileDescriptors);
+        }
         stepTimer.Restart();
 
         // step 2b -- per-file processing for everything else (and for the
@@ -569,17 +742,68 @@ public class QueueItemProcessor(
             queueItem.Id, queueItem.JobName, fileProcessors.Count);
         var processorConcurrency = GetProcessorConcurrency(configManager.GetMaxQueueConnections());
 
-        if (shouldCheckHealth && healthCheckTask is null)
-            articlesToCheck = GetRequiredHealthSegmentIds(fileInfos, configManager.GetBlocklistedFiles());
+        var sampleCoversAllRequired = !useSampledHealthCheck;
+        var priorOverlappedHealthTask = Volatile.Read(ref healthCheckTask);
+        var hasPostPrepHealthWork = false;
+        if (shouldCheckHealth)
+        {
+            var allRequiredArticles = GetRequiredHealthSegmentIds(fileInfos, configManager.GetBlocklistedFiles());
+            if (useSampledHealthCheck)
+            {
+                var nonRarVideos = fileInfos
+                    .Where(x => !x.IsRar && FilenameUtil.IsVideoFile(x.FileName))
+                    .Where(x => !BlocklistedFilePostProcessor.MatchesAnyPattern(x.FileName, blocklistedFiles))
+                    .ToList();
+                IReadOnlyList<string>? extraTailSegments = nonRarVideos.Count >= 2
+                    ? nonRarVideos
+                        .Where(x => x.NzbFile.Segments.Count > 1)
+                        .Select(x => x.NzbFile.Segments[^1].MessageId)
+                        .ToList()
+                    : null;
+                var coveredPrePrepIds = overlappedPrePrepSampleIds ?? verifiedPrePrepSegmentIds;
+                var samplePlan = SelectSampledHealthSegmentIds(
+                    allRequiredArticles,
+                    sampledTargetCount,
+                    coveredPrePrepIds,
+                    extraTailSegments);
+                articlesToCheck = samplePlan.RemainingToCheck.ToList();
+                sampleCoversAllRequired = samplePlan.CoversAllRequired;
+                if (articlesToCheck.Count == 0 && priorOverlappedHealthTask is null)
+                {
+                    if (samplePlan.SampleCount > 0)
+                        providerUsageTracker.CompleteHealthCheck(samplePlan.SampleCount, 0);
+                    completedHealthCheck = true;
+                    checkedFullHealth = sampleCoversAllRequired;
+                    _fullHealthVerified = sampleCoversAllRequired;
+                    _healthDurationMs = 0;
+                    _healthWaitDurationMs = 0;
+                    Log.Information(
+                        "queue-stage nzo={NzoId} job={JobName} stage=health done mode=sampled " +
+                        "articles={SampleCount} totalArticles={TotalArticles} verifiedPrePrep={VerifiedPrePrep} ms=0 waitMs=0",
+                        queueItem.Id, queueItem.JobName, samplePlan.SampleCount,
+                        allRequiredArticles.Count, samplePlan.SampleCount);
+                }
+                else if (articlesToCheck.Count > 0)
+                {
+                    hasPostPrepHealthWork = true;
+                }
+            }
+            else if (priorOverlappedHealthTask is null)
+            {
+                articlesToCheck = allRequiredArticles;
+                hasPostPrepHealthWork = true;
+            }
+        }
 
-        // File processors and full health checks share provider pools. Wait for
+        // File processors and health checks share provider pools. Wait for
         // processors that actually require NNTP work before starting STAT;
         // metadata-only FileProcessors whose sizes are already known do no I/O.
-        var deferHealthCheck = shouldCheckHealth && healthCheckTask is null &&
+        var needsPostPrepHealthCheck = shouldCheckHealth && hasPostPrepHealthWork && !completedHealthCheck;
+        var deferHealthCheck = needsPostPrepHealthCheck &&
             ShouldDeferHealthCheck(networkProcessorCount, processorConcurrency);
 
-        if (shouldCheckHealth && healthCheckTask is null && !deferHealthCheck)
-            StartHealthCheck("processors");
+        if (needsPostPrepHealthCheck && !deferHealthCheck)
+            StartHealthCheck("processors", priorOverlappedHealthTask);
 
         List<BaseProcessor.Result?> fileProcessingResultsAll;
         try
@@ -630,7 +854,7 @@ public class QueueItemProcessor(
             queueItem.Id, queueItem.JobName, msProcessors, fileProcessingResults.Count);
         stepTimer.Restart();
 
-        if (deferHealthCheck) StartHealthCheck("none");
+        if (deferHealthCheck) StartHealthCheck("none", priorOverlappedHealthTask);
         using var cachedRarWarmup = CachedRarHeaderWarmup.TryStart(
             lazyRarResult, healthCheckTask, ct, queueItem.Id);
         // Preparation provider failures go straight to Watchdog. Only failures
@@ -648,8 +872,9 @@ public class QueueItemProcessor(
                     ct,
                     CachedRarHeaderWarmup.DefaultPostHealthEvidenceGrace).ConfigureAwait(false);
                 if (lazyRarResult is not null) lazyRarResult.CompleteFileParts = completeParts;
-                checkedFullHealth = true;
-                _fullHealthVerified = true;
+                completedHealthCheck = true;
+                checkedFullHealth = sampleCoversAllRequired;
+                _fullHealthVerified = sampleCoversAllRequired;
             }
             catch
             {
@@ -665,17 +890,18 @@ public class QueueItemProcessor(
         var msHealthWait = healthWaitTimer.ElapsedMilliseconds;
         var msHealth = healthTimer?.ElapsedMilliseconds ?? 0;
         _prepDurationMs = ToDurationMs(msFirstSeg + msPar2 + msRar + msProcessors);
-        _healthDurationMs = checkedFullHealth ? ToDurationMs(msHealth) : _healthDurationMs;
-        _healthWaitDurationMs = checkedFullHealth ? ToDurationMs(msHealthWait) : _healthWaitDurationMs;
-        if (checkedFullHealth)
+        _healthDurationMs = completedHealthCheck && healthCheckTask is not null ? ToDurationMs(msHealth) : _healthDurationMs;
+        _healthWaitDurationMs = completedHealthCheck && healthCheckTask is not null ? ToDurationMs(msHealthWait) : _healthWaitDurationMs;
+        if (completedHealthCheck && healthCheckTask is not null)
         {
             var statRate = msHealth > 0
                 ? (int)Math.Round(healthArticleCount * 1000d / msHealth)
                 : healthArticleCount;
             Log.Information(
-                "queue-stage nzo={NzoId} job={JobName} stage=health done ms={ElapsedMs} waitMs={WaitMs} " +
+                "queue-stage nzo={NzoId} job={JobName} stage=health done mode={Mode} ms={ElapsedMs} waitMs={WaitMs} " +
                 "rate={StatRate}stat/s",
-                queueItem.Id, queueItem.JobName, msHealth, msHealthWait, statRate);
+                queueItem.Id, queueItem.JobName, useSampledHealthCheck ? "sampled" : "full",
+                msHealth, msHealthWait, statRate);
         }
         stepTimer.Stop();
 
@@ -914,6 +1140,11 @@ public class QueueItemProcessor(
         }
     }
 
+    internal static bool IsDirectStreamQueueItem(string? category, string? submissionSource) =>
+        string.Equals(submissionSource, SabRequestSource.StreamingSubmissionSource, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(category, HistoryCategoryClassifier.StreamingMovieCategory, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(category, HistoryCategoryClassifier.StreamingSeriesCategory, StringComparison.OrdinalIgnoreCase);
+
     internal static List<string> GetRequiredHealthSegmentIds(
         IEnumerable<GetFileInfosStep.FileInfo> fileInfos,
         HashSet<string> blocklistedFiles) => fileInfos
@@ -921,6 +1152,66 @@ public class QueueItemProcessor(
         .Where(x => !BlocklistedFilePostProcessor.MatchesAnyPattern(x.FileName, blocklistedFiles))
         .SelectMany(x => x.NzbFile.GetSegmentIds())
         .ToList();
+
+    internal readonly record struct SampledHealthPlan(
+        IReadOnlyList<string> RemainingToCheck,
+        int SampleCount,
+        bool CoversAllRequired);
+
+    internal static SampledHealthPlan SelectSampledHealthSegmentIds(
+        IReadOnlyList<string> requiredSegmentIds,
+        int targetCount,
+        IReadOnlySet<string>? alreadyVerifiedIds = null,
+        IReadOnlyList<string>? extraRequiredSegmentIds = null)
+    {
+        var total = requiredSegmentIds.Count;
+        if (total == 0)
+            return new SampledHealthPlan([], 0, true);
+
+        var selectedCount = Math.Min(Math.Max(1, targetCount), total);
+        var coversAllRequired = total <= selectedCount;
+        var remaining = new List<string>(selectedCount + (extraRequiredSegmentIds?.Count ?? 0));
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var lastIndex = -1;
+        var sampleCount = 0;
+
+        for (var i = 0; i < selectedCount; i++)
+        {
+            var index = selectedCount == 1
+                ? 0
+                : (int)((long)i * (total - 1) / (selectedCount - 1));
+            if (index == lastIndex) continue;
+            lastIndex = index;
+            sampleCount++;
+
+            var segmentId = requiredSegmentIds[index];
+            if (!seen.Add(segmentId)) continue;
+            if (alreadyVerifiedIds is not null && alreadyVerifiedIds.Contains(segmentId)) continue;
+            remaining.Add(segmentId);
+        }
+
+        if (extraRequiredSegmentIds is not null)
+        {
+            for (var i = 0; i < extraRequiredSegmentIds.Count; i++)
+            {
+                var segmentId = extraRequiredSegmentIds[i];
+                if (string.IsNullOrEmpty(segmentId) || !seen.Add(segmentId)) continue;
+                sampleCount++;
+                if (alreadyVerifiedIds is not null && alreadyVerifiedIds.Contains(segmentId)) continue;
+                remaining.Add(segmentId);
+            }
+        }
+
+        return new SampledHealthPlan(remaining, sampleCount, coversAllRequired);
+    }
+
+    internal static IReadOnlyList<string> SelectAlignedHealthAdmissionSegmentIds(
+        IReadOnlyList<string> sampledGridSegmentIds,
+        int admissionCount)
+    {
+        if (sampledGridSegmentIds.Count == 0 || admissionCount <= 0) return [];
+        return SelectSampledHealthSegmentIds(sampledGridSegmentIds, admissionCount).RemainingToCheck;
+    }
 
     internal static IReadOnlyList<string> SelectHealthPrimeSegmentIds(
         IReadOnlyList<NzbFile> files,

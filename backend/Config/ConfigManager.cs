@@ -416,6 +416,32 @@ public class ConfigManager
             .ToHashSet();
     }
 
+    public string GetEnsureArticleExistenceMode()
+    {
+        var configValue = StringUtil.EmptyToNull(GetConfigValue("api.ensure-article-existence-mode"))
+            ?.Trim()
+            .ToLowerInvariant();
+        return configValue == "sampled" ? "sampled" : "full";
+    }
+
+    public string GetEnsureArticleExistenceStreamingMode()
+    {
+        var configValue = StringUtil.EmptyToNull(GetConfigValue("api.ensure-article-existence-streaming-mode"))
+            ?.Trim()
+            .ToLowerInvariant();
+        return configValue == "sampled" ? "sampled" : "full";
+    }
+
+    public bool IsSampledArticleExistenceEnabled(bool isDirectStream = false) =>
+        (isDirectStream ? GetEnsureArticleExistenceStreamingMode() : GetEnsureArticleExistenceMode()) == "sampled";
+
+    public int GetEnsureArticleExistenceSampleCount()
+    {
+        var v = StringUtil.EmptyToNull(GetConfigValue("api.ensure-article-existence-sample-count"));
+        if (v == null) return 1024;
+        return int.TryParse(v, out var n) ? Math.Clamp(n, 128, 4096) : 1024;
+    }
+
     public bool IsPlaybackWatchdogEnabled()
     {
         return GetBoolean("play.watchdog-enabled", true);
