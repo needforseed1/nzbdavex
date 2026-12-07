@@ -9,7 +9,7 @@ namespace NzbWebDAV.Clients.Usenet;
 /// Atomically replaces an NNTP client graph while allowing work that already
 /// entered the previous graph to finish before that graph is disposed.
 /// </summary>
-internal sealed class DrainingNntpClient : NntpClient, IQueueConnectionWarmer
+internal sealed class DrainingNntpClient : NntpClient, IQueueConnectionWarmer, IHotSegmentCacheSeeder
 {
     private readonly object _sync = new();
     private Generation _current;
@@ -338,6 +338,28 @@ internal sealed class DrainingNntpClient : NntpClient, IQueueConnectionWarmer
                 cancellationToken)
             : client.CheckAllSegmentsPipelinedAsync(
                 segmentIds, depth, fallbackConcurrency, progress, cancellationToken));
+
+    public long MaxEntryBytes
+    {
+        get
+        {
+            using var lease = Acquire();
+            return lease.Client is IHotSegmentCacheSeeder seeder ? seeder.MaxEntryBytes : 0;
+        }
+    }
+
+    public bool Contains(string segmentId)
+    {
+        using var lease = Acquire();
+        return lease.Client is IHotSegmentCacheSeeder seeder && seeder.Contains(segmentId);
+    }
+
+    public void Seed(string segmentId, UsenetYencHeader header, byte[] decodedBytes)
+    {
+        using var lease = Acquire();
+        if (lease.Client is IHotSegmentCacheSeeder seeder)
+            seeder.Seed(segmentId, header, decodedBytes);
+    }
 
     public override void Dispose()
     {

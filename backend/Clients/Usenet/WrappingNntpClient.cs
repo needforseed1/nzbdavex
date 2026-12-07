@@ -3,7 +3,7 @@ using UsenetSharp.Models;
 
 namespace NzbWebDAV.Clients.Usenet;
 
-public class WrappingNntpClient(INntpClient usenetClient) : NntpClient, IQueueConnectionWarmer
+public class WrappingNntpClient(INntpClient usenetClient) : NntpClient, IQueueConnectionWarmer, IHotSegmentCacheSeeder
 {
     private INntpClient _usenetClient = usenetClient;
     protected INntpClient UnderlyingClient => _usenetClient;
@@ -158,6 +158,18 @@ public class WrappingNntpClient(INntpClient usenetClient) : NntpClient, IQueueCo
         _usenetClient = usenetClient;
         if (old is IDisposable disposable)
             disposable.Dispose();
+    }
+
+    public virtual long MaxEntryBytes =>
+        _usenetClient is IHotSegmentCacheSeeder seeder ? seeder.MaxEntryBytes : 0;
+
+    public virtual bool Contains(string segmentId) =>
+        _usenetClient is IHotSegmentCacheSeeder seeder && seeder.Contains(segmentId);
+
+    public virtual void Seed(string segmentId, UsenetYencHeader header, byte[] decodedBytes)
+    {
+        if (_usenetClient is IHotSegmentCacheSeeder seeder)
+            seeder.Seed(segmentId, header, decodedBytes);
     }
 
     public override void Dispose()

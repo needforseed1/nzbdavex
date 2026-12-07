@@ -4,7 +4,10 @@ using NzbWebDAV.Config;
 using NzbWebDAV.Database.Models;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Models;
+using NzbWebDAV.Models.Nzb;
+using NzbWebDAV.Par2Recovery;
 using NzbWebDAV.Queue.DeobfuscationSteps._3.GetFileInfos;
+using NzbWebDAV.Queue.PostProcessors;
 using NzbWebDAV.Services;
 using NzbWebDAV.Streams;
 using NzbWebDAV.Utils;
@@ -255,9 +258,73 @@ public class LazyRarProcessor(
         return Regex.Replace(sansExtension, @"\.part\d+$", "", RegexOptions.IgnoreCase);
     }
 
-    private enum VolumeScheme { PartRar, LegacyRar }
+    internal enum VolumeScheme { PartRar, LegacyRar }
 
-    private readonly record struct ParsedVolume(string BaseName, VolumeScheme Scheme, int Sequence);
+    internal readonly record struct ParsedVolume(string BaseName, VolumeScheme Scheme, int Sequence);
+
+    // Identifies a clean, unambiguous single multi-volume RAR archive from NZB
+    // subject filenames so FetchFirstSegmentsStep can fetch only volume 0 while
+    // LazyRarProcessor handles the rest. Returns false whenever any non-blocklisted
+    // non-PAR2 file looks obfuscated or the RAR filenames are mixed/incomplete.
+    internal static bool TryIdentifySingleContiguousRarArchive(
+        IReadOnlyList<NzbFile> files,
+        HashSet<string> blocklistedFiles,
+        out NzbFile? firstVolume,
+        out HashSet<NzbFile> deferredTrailingVolumes)
+    {
+        firstVolume = null;
+        deferredTrailingVolumes = [];
+        if (files.Count < 2) return false;
+
+        var rarParsed = new List<(NzbFile File, ParsedVolume Volume)>();
+        foreach (var file in files)
+        {
+            if (file.Segments.Count == 0) continue;
+            var name = file.GetSubjectFileName();
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            if (Par2.IsRecoveryVolumeFileName(name) ||
+                name.EndsWith(".par2", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (BlocklistedFilePostProcessor.MatchesAnyPattern(name, blocklistedFiles))
+                continue;
+            if (ObfuscationUtil.IsProbablyObfuscated(name))
+                return false;
+
+            var parsed = ParseVolumeFromFilename(name);
+            if (parsed is not null)
+            {
+                rarParsed.Add((file, parsed.Value));
+            }
+            else if (FilenameUtil.IsRarFile(name))
+            {
+                // Looks like a RAR file but doesn't match a supported contiguous pattern.
+                return false;
+            }
+        }
+
+        if (rarParsed.Count < 2) return false;
+
+        var firstBase = rarParsed[0].Volume.BaseName;
+        var firstScheme = rarParsed[0].Volume.Scheme;
+        foreach (var (_, volume) in rarParsed)
+        {
+            if (!string.Equals(volume.BaseName, firstBase, StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (volume.Scheme != firstScheme)
+                return false;
+        }
+
+        var ordered = rarParsed.OrderBy(r => r.Volume.Sequence).ToList();
+        for (var i = 1; i < ordered.Count; i++)
+        {
+            if (ordered[i].Volume.Sequence != ordered[i - 1].Volume.Sequence + 1)
+                return false;
+        }
+
+        firstVolume = ordered[0].File;
+        deferredTrailingVolumes = ordered.Skip(1).Select(x => x.File).ToHashSet();
+        return true;
+    }
 
     // Returns null if filenames don't all belong to the same archive basename,
     // use the same RAR naming scheme, or form a contiguous volume sequence
@@ -328,7 +395,7 @@ public class LazyRarProcessor(
         return ordered.Select(r => r.Info).ToList();
     }
 
-    private static ParsedVolume? ParseVolumeFromFilename(string filename)
+    internal static ParsedVolume? ParseVolumeFromFilename(string filename)
     {
         var partMatch = Regex.Match(filename, @"^(?<base>.+)\.part(?<num>\d+)\.rar$", RegexOptions.IgnoreCase);
         if (partMatch.Success)

@@ -12,13 +12,20 @@ using UsenetSharp.Streams;
 
 namespace NzbWebDAV.Clients.Usenet;
 
+public interface IHotSegmentCacheSeeder
+{
+    long MaxEntryBytes { get; }
+    bool Contains(string segmentId);
+    void Seed(string segmentId, UsenetYencHeader header, byte[] decodedBytes);
+}
+
 /// <summary>
 /// Small, bounded in-memory LRU cache for recently decoded playback segments.
 /// Eliminates repeated NNTP fetches during the startup probe dance (header
 /// probe -> tail Cues/moov seek -> sequential play) even when the optional
 /// disk segment cache is disabled.
 /// </summary>
-public sealed class HotSegmentCacheNntpClient : WrappingNntpClient
+public sealed class HotSegmentCacheNntpClient : WrappingNntpClient, IHotSegmentCacheSeeder
 {
     internal const long DefaultMaxBytes = 24L * 1024 * 1024;
     internal const long DiskBackedMaxBytes = 16L * 1024 * 1024;
@@ -175,6 +182,17 @@ public sealed class HotSegmentCacheNntpClient : WrappingNntpClient
         {
             Stream = new MemoryCachingYencStream(response.Stream, id, _maxEntryBytes, Store),
         };
+    }
+
+    public override long MaxEntryBytes => _maxEntryBytes;
+
+    public override bool Contains(string segmentId) =>
+        !string.IsNullOrEmpty(segmentId) && _cache.TryGetValue(segmentId, out _);
+
+    public override void Seed(string segmentId, UsenetYencHeader header, byte[] decodedBytes)
+    {
+        if (string.IsNullOrEmpty(segmentId) || header is null) return;
+        Store(segmentId, header, decodedBytes);
     }
 
     private void Store(string segmentId, UsenetYencHeader header, byte[] decodedBytes)
