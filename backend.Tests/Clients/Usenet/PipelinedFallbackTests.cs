@@ -515,6 +515,98 @@ public class PipelinedFallbackTests
     }
 
     [Fact]
+    public async Task BackgroundHealthScanSkipsBackupAndStatsWhenPrimaryCarriesArticles()
+    {
+        var pooledClient = new RecordingPipelineClient([true]);
+        var backupStatsClient = new RecordingPipelineClient([true]);
+        using var client = new MultiProviderNntpClient([
+            CreateProvider(pooledClient, ProviderType.Pooled, "pooled", 1),
+            CreateProvider(backupStatsClient, ProviderType.BackupAndStats, "backup-health", 0),
+        ], new ProviderUsageTracker());
+
+        using (MultiProviderNntpClient.BeginHealthCheckBackupScope())
+        {
+            var missing = await client.CheckSegmentsCollectMissingPipelinedAsync(
+                ["seg-1", "seg-2", "seg-3"], depth: 1, CancellationToken.None);
+            var stat = await client.StatAsync("seg-seq", CancellationToken.None);
+
+            Assert.Empty(missing);
+            Assert.Equal(223, stat.ResponseCode);
+        }
+
+        Assert.Equal(3, pooledClient.Batches.Count);
+        Assert.Equal(1, pooledClient.SequentialStatCalls);
+        Assert.Empty(backupStatsClient.Batches);
+        Assert.Equal(0, backupStatsClient.SequentialStatCalls);
+    }
+
+    [Fact]
+    public async Task BackgroundHealthScanTriesSecondPrimaryBeforeBackupAndStatsOnMiss()
+    {
+        var primaryOne = new RecordingPipelineClient([false]);
+        var primaryTwo = new RecordingPipelineClient([true]);
+        var backupStats = new RecordingPipelineClient([true]);
+        using var client = new MultiProviderNntpClient([
+            CreateProvider(primaryOne, ProviderType.Pooled, "primary-1", 0),
+            CreateProvider(primaryTwo, ProviderType.Pooled, "primary-2", 2),
+            CreateProvider(backupStats, ProviderType.BackupAndStats, "backup-health", 1),
+        ], new ProviderUsageTracker());
+
+        using (MultiProviderNntpClient.BeginHealthCheckBackupScope())
+        {
+            var missing = await client.CheckSegmentsCollectMissingPipelinedAsync(
+                ["missing-on-p1"], depth: 8, CancellationToken.None);
+            Assert.Empty(missing);
+        }
+
+        Assert.Single(primaryOne.Batches);
+        Assert.Single(primaryTwo.Batches);
+        Assert.Empty(backupStats.Batches);
+    }
+
+    [Fact]
+    public async Task BackgroundHealthScanFallsBackToBackupAndStatsBeforeBackupOnlyOnPrimaryMiss()
+    {
+        var primary = new RecordingPipelineClient([false]);
+        var backupStats = new RecordingPipelineClient([true]);
+        var backupOnly = new RecordingPipelineClient([true]);
+        using var client = new MultiProviderNntpClient([
+            CreateProvider(primary, ProviderType.Pooled, "primary", 0),
+            CreateProvider(backupStats, ProviderType.BackupAndStats, "backup-health", 1),
+            CreateProvider(backupOnly, ProviderType.BackupOnly, "backup-only", 2),
+        ], new ProviderUsageTracker());
+
+        using (MultiProviderNntpClient.BeginHealthCheckBackupScope())
+        {
+            var missing = await client.CheckSegmentsCollectMissingPipelinedAsync(
+                ["missing-on-primary"], depth: 8, CancellationToken.None);
+            Assert.Empty(missing);
+        }
+
+        Assert.Single(primary.Batches);
+        Assert.Single(backupStats.Batches);
+        Assert.Empty(backupOnly.Batches);
+    }
+
+    [Fact]
+    public async Task BackgroundHealthScanUsesBackupAndStatsWhenNoPrimaryExists()
+    {
+        var backupStats = new RecordingPipelineClient([true]);
+        using var client = new MultiProviderNntpClient([
+            CreateProvider(backupStats, ProviderType.BackupAndStats, "backup-health", 0),
+        ], new ProviderUsageTracker());
+
+        using (MultiProviderNntpClient.BeginHealthCheckBackupScope())
+        {
+            var missing = await client.CheckSegmentsCollectMissingPipelinedAsync(
+                ["only-on-backup-stats"], depth: 8, CancellationToken.None);
+            Assert.Empty(missing);
+        }
+
+        Assert.Single(backupStats.Batches);
+    }
+
+    [Fact]
     public async Task DedicatedHealthMissesStillFallBackToPooledProvider()
     {
         var healthClient = new RecordingPipelineClient([false]);

@@ -282,7 +282,7 @@ function getProviderRoleHint(role: ProviderRole): string {
         case "prep":
             return "Handles preparation and article checks, but never playback.";
         case "backup-health":
-            return "Handles article checks and recovers articles missing from Primary providers.";
+            return "Handles import article checks and recovers articles missing from Primary providers (including background scans).";
         case "backup":
             return "Used only when playback or preparation cannot retrieve an article elsewhere.";
         case "health":

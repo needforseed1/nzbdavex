@@ -13,8 +13,10 @@ namespace NzbWebDAV.Services;
 
 /// <summary>
 /// Centralizes background health-check scheduling:
-/// - Healthy files use the configured interval (2 days while a release is under 7 days old),
-///   plus a deterministic 0–20% spread per file ID to smooth out large import batches.
+/// - Healthy files use three age tiers based on post age:
+///   - Under 7 days old: min(interval, 2 days) + deterministic 0–25% spread.
+///   - 7–29 days old (or unknown release date): configured interval + deterministic 0–50% spread.
+///   - 30+ days old: min(interval * 2, 365 days) + deterministic 0–50% spread.
 /// - Confirmed missing-article failures back off: 1 day, 3 days, then 30 days (or the configured interval if longer).
 /// - Unverified checks back off: 1 hour, 6 hours, then 24 hours (unusable metadata skips straight to 24 hours).
 /// </summary>
@@ -22,7 +24,11 @@ internal static class HealthCheckSchedule
 {
     internal const int FreshReleaseWindowDays = 7;
     internal const int FreshReleaseRecheckDays = 2;
-    internal const int JitterPercent = 20;
+    internal const int MatureReleaseAgeDays = 30;
+    internal const int MatureReleaseIntervalMultiplier = 2;
+    internal const int MaxMatureRecheckDays = 365;
+    internal const int FreshJitterPercent = 25;
+    internal const int JitterPercent = 50;
     internal const int PersistentUnhealthyDays = 30;
     private const long SecondsPerDay = 86_400;
 
@@ -45,11 +51,15 @@ internal static class HealthCheckSchedule
     private static long HealthyDelaySeconds(
         string canonicalId, long? releaseUnixSeconds, long checkedAtUnixSeconds, int intervalDays)
     {
-        var baseDays = IsFreshRelease(releaseUnixSeconds, checkedAtUnixSeconds)
+        var isFresh = IsFreshRelease(releaseUnixSeconds, checkedAtUnixSeconds);
+        var baseDays = isFresh
             ? Math.Min(intervalDays, FreshReleaseRecheckDays)
-            : intervalDays;
+            : IsMatureRelease(releaseUnixSeconds, checkedAtUnixSeconds)
+                ? Math.Min(MaxMatureRecheckDays, checked(intervalDays * MatureReleaseIntervalMultiplier))
+                : intervalDays;
         var baseSeconds = checked(baseDays * SecondsPerDay);
-        var maxJitterSeconds = baseSeconds * JitterPercent / 100;
+        var jitterPercent = isFresh ? FreshJitterPercent : JitterPercent;
+        var maxJitterSeconds = baseSeconds * jitterPercent / 100;
         return baseSeconds + DeterministicJitterSeconds(canonicalId, maxJitterSeconds);
     }
 
@@ -58,6 +68,10 @@ internal static class HealthCheckSchedule
         releaseUnixSeconds is { } release
         && checkedAtUnixSeconds - release < FreshReleaseWindowDays * SecondsPerDay
         && release <= checkedAtUnixSeconds + SecondsPerDay;
+
+    private static bool IsMatureRelease(long? releaseUnixSeconds, long checkedAtUnixSeconds) =>
+        releaseUnixSeconds is { } release
+        && checkedAtUnixSeconds - release >= MatureReleaseAgeDays * SecondsPerDay;
 
     internal static long DeterministicJitterSeconds(string canonicalId, long maxJitterSeconds)
     {

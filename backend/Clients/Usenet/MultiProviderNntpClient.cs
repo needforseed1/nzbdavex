@@ -1700,12 +1700,16 @@ public class MultiProviderNntpClient(
             // publishes a connection. BackupOnly providers remain rescue-only.
             // Within a file, servers that lack nearly all of it are skipped so
             // the batch waits for one that carries it.
+            var backgroundScan = BackupRecoveryCoordinator.IsScopeActive;
             var carrying = pool.Where(x => !_statCoverage.LacksCurrentFile(x.Host)).ToList();
             if (carrying.Count > 0) pool = carrying;
             // First tries go only to servers that rarely answer "missing"; the
-            // rest follow as fallbacks, best coverage first.
+            // rest follow as fallbacks, best coverage first. During background
+            // library scans, keep BackupAndStats out of first-try rotation while
+            // Primary/HealthChecksOnly capacity carries the file so block
+            // accounts are only queried when primaries actually miss an article.
             var primaryCandidates = _statCoverage.FirstTryTier(
-                SelectPrimaryStatTier(pool).ToList(), provider => provider.Host);
+                SelectStatFirstTryTier(pool, backgroundScan).ToList(), provider => provider.Host);
             var trustedPrimaryCandidates = primaryCandidates
                 .Where(x => !_statTrust.IsStatUntrusted(x.Host))
                 .ToList();
@@ -1720,7 +1724,7 @@ public class MultiProviderNntpClient(
             // coverage so a file's likeliest server is asked next.
             var fallback = pool
                 .Where(x => primary.Count == 0 || !ReferenceEquals(x, primary[0]))
-                .OrderBy(x => x.ProviderType == ProviderType.BackupOnly)
+                .OrderBy(x => GetStatFallbackTier(x, backgroundScan))
                 .ThenBy(x => _statTrust.IsStatUntrusted(x.Host))
                 .ThenBy(x => _statCoverage.FallbackRank(x.Host))
                 .ThenBy(x => x.ProviderType)
@@ -2056,6 +2060,30 @@ public class MultiProviderNntpClient(
         // health accounts remain protected from BODY/ARTICLE traffic elsewhere.
         return pool.Where(IsPrimaryStatProvider);
     }
+
+    private IEnumerable<MultiConnectionNntpClient> SelectStatFirstTryTier(
+        IReadOnlyCollection<MultiConnectionNntpClient> pool,
+        bool preferPrimaryOnly)
+    {
+        if (preferPrimaryOnly)
+        {
+            var primaryOnly = pool.Where(provider => provider.ProviderType is
+                ProviderType.Pooled or ProviderType.HealthChecksOnly).ToList();
+            if (primaryOnly.Count > 0) return primaryOnly;
+        }
+
+        return SelectPrimaryStatTier(pool);
+    }
+
+    private static int GetStatFallbackTier(
+        MultiConnectionNntpClient provider,
+        bool deferBackupAndStats) =>
+        provider.ProviderType switch
+        {
+            ProviderType.BackupOnly => 2,
+            ProviderType.BackupAndStats when deferBackupAndStats => 1,
+            _ => 0,
+        };
 
     private List<MultiConnectionNntpClient> SelectStatEligibleProviders(
         CancellationToken cancellationToken)
@@ -4101,6 +4129,8 @@ public class MultiProviderNntpClient(
         private readonly SemaphoreSlim _slots = new(maxConnections, maxConnections);
         private readonly object _lock = new();
         private readonly Dictionary<MultiConnectionNntpClient, int> _active = [];
+
+        public static bool IsScopeActive => ReuseScope.Value is not null;
 
         public static IDisposable BeginReuseScope()
         {

@@ -21,7 +21,7 @@ export function RepairsSettings({ config, setNewConfig }: RepairsSettingsProps) 
             <Form.Control className={styles.input} type="number" min={1} max={64}
                 value={config["repair.connections"] ?? "2"}
                 onChange={e => set("repair.connections", e.target.value)} />
-            <Form.Text>Shared across providers. Checks pause during playback and downloads.</Form.Text>
+            <Form.Text>Shared across Primary providers; backup providers are only queried for missing articles. Checks pause during playback and downloads.</Form.Text>
         </Form.Group>
         <Form.Group className="mt-3" controlId="health-interval">
             <Form.Label>Recheck available files every (days)</Form.Label>
@@ -29,7 +29,9 @@ export function RepairsSettings({ config, setNewConfig }: RepairsSettingsProps) 
                 value={config["repair.interval-days"] ?? "7"}
                 onChange={e => set("repair.interval-days", e.target.value)} />
             <Form.Text>
-                Releases under 7 days old check every 2 days (or this interval if shorter), with up to 20% spread to smooth out large imports.
+                Releases under 7 days old check every 2 days (or this interval if shorter, with up to 25% spread);
+                releases 30+ days old check at 2× this interval (up to 365 days). Standard and 30+ day checks add
+                up to 50% spread to smooth out large imports.
                 Missing-article files retry after 1 day, 3 days, then 30 days (or this interval if longer).
                 Incomplete checks retry after 1 hour, 6 hours, then 24 hours.
             </Form.Text>
