@@ -179,51 +179,98 @@ public class QueueManager : IDisposable
     public Task WaitForItemSettledAsync(Guid queueItemId, TimeSpan maxWait, CancellationToken ct) =>
         _itemSettlement.WaitAsync(queueItemId, maxWait, ct);
 
+    internal ItemSettlementSignal SettlementSignal => _itemSettlement;
+
     internal void NotifyItemSettled(Guid queueItemId) =>
         _itemSettlement.Notify(queueItemId);
 
     internal sealed class ItemSettlementSignal
     {
-        private readonly ConcurrentDictionary<Guid, TaskCompletionSource> _waiters = new();
+        private readonly Lock _lock = new();
+        private readonly Dictionary<Guid, List<TaskCompletionSource>> _waiters = new();
+
+        public Subscription Subscribe(Guid queueItemId)
+        {
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_lock)
+            {
+                if (!_waiters.TryGetValue(queueItemId, out var list))
+                {
+                    list = [];
+                    _waiters[queueItemId] = list;
+                }
+                list.Add(tcs);
+            }
+            return new Subscription(this, queueItemId, tcs);
+        }
 
         public async Task WaitAsync(Guid queueItemId, TimeSpan maxWait, CancellationToken ct)
         {
-            var tcs = _waiters.GetOrAdd(
-                queueItemId,
-                static _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
-            if (tcs.Task.IsCompleted)
-            {
-                _waiters.TryRemove(new KeyValuePair<Guid, TaskCompletionSource>(queueItemId, tcs));
-                return;
-            }
-
-            using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var delay = Task.Delay(maxWait, delayCts.Token);
-            var winner = await Task.WhenAny(tcs.Task, delay).ConfigureAwait(false);
-            if (ReferenceEquals(winner, tcs.Task))
-            {
-                delayCts.Cancel();
-                _waiters.TryRemove(new KeyValuePair<Guid, TaskCompletionSource>(queueItemId, tcs));
-                return;
-            }
-
-            await delay.ConfigureAwait(false);
-            if (tcs.Task.IsCompleted)
-                _waiters.TryRemove(new KeyValuePair<Guid, TaskCompletionSource>(queueItemId, tcs));
+            using var subscription = Subscribe(queueItemId);
+            await subscription.WaitAsync(maxWait, ct).ConfigureAwait(false);
         }
 
         public void Notify(Guid queueItemId)
         {
-            if (_waiters.TryRemove(queueItemId, out var tcs))
+            List<TaskCompletionSource>? toNotify;
+            lock (_lock)
+            {
+                if (!_waiters.Remove(queueItemId, out toNotify))
+                    return;
+            }
+            foreach (var tcs in toNotify)
                 tcs.TrySetResult();
         }
 
         public void ReleaseAll()
         {
-            foreach (var kv in _waiters)
+            List<TaskCompletionSource> toNotify = [];
+            lock (_lock)
             {
-                if (_waiters.TryRemove(kv))
-                    kv.Value.TrySetResult();
+                foreach (var list in _waiters.Values)
+                    toNotify.AddRange(list);
+                _waiters.Clear();
+            }
+            foreach (var tcs in toNotify)
+                tcs.TrySetResult();
+        }
+
+        private void Unsubscribe(Guid queueItemId, TaskCompletionSource tcs)
+        {
+            lock (_lock)
+            {
+                if (_waiters.TryGetValue(queueItemId, out var list))
+                {
+                    list.Remove(tcs);
+                    if (list.Count == 0)
+                        _waiters.Remove(queueItemId);
+                }
+            }
+        }
+
+        internal readonly struct Subscription(
+            ItemSettlementSignal owner,
+            Guid queueItemId,
+            TaskCompletionSource tcs) : IDisposable
+        {
+            public async Task WaitAsync(TimeSpan maxWait, CancellationToken ct)
+            {
+                if (tcs.Task.IsCompleted) return;
+                using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var delay = Task.Delay(maxWait, delayCts.Token);
+                var winner = await Task.WhenAny(tcs.Task, delay).ConfigureAwait(false);
+                if (ReferenceEquals(winner, tcs.Task))
+                {
+                    delayCts.Cancel();
+                    return;
+                }
+
+                await delay.ConfigureAwait(false);
+            }
+
+            public void Dispose()
+            {
+                owner.Unsubscribe(queueItemId, tcs);
             }
         }
     }
@@ -415,7 +462,8 @@ public class QueueManager : IDisposable
             _watchdogLog, _sourceTracker, progressHook, healthProgressHook,
             _retryAttempts, _unverifiableAttempts,
             EndQueuePrewarm, cts.Token,
-            progressActivity: () => Interlocked.Increment(ref inProgressQueueItem.ActivityVersion)
+            progressActivity: () => Interlocked.Increment(ref inProgressQueueItem.ActivityVersion),
+            onItemCommitted: () => NotifyItemSettled(queueItem.Id)
         ).ProcessAsync();
         return inProgressQueueItem;
     }

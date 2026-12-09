@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -5,7 +6,9 @@ using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
 using NzbWebDAV.Extensions;
+using NzbWebDAV.Queue;
 using NzbWebDAV.Services;
+using Serilog;
 
 namespace NzbWebDAV.Api.SabControllers.GetHistory;
 
@@ -13,9 +16,26 @@ public class GetHistoryController(
     HttpContext httpContext,
     DavDatabaseClient dbClient,
     ConfigManager configManager,
-    ProviderUsageTracker providerUsageTracker
+    ProviderUsageTracker providerUsageTracker,
+    QueueManager? queueManager = null
 ) : SabApiController.BaseController(httpContext, configManager)
 {
+    internal static readonly TimeSpan DefaultStreamingLongPollTimeout = TimeSpan.FromSeconds(15);
+    private readonly QueueManager.ItemSettlementSignal? _settlementSignal;
+    private readonly TimeSpan? _longPollTimeout;
+
+    internal GetHistoryController(
+        HttpContext httpContext,
+        DavDatabaseClient dbClient,
+        ConfigManager configManager,
+        ProviderUsageTracker providerUsageTracker,
+        QueueManager.ItemSettlementSignal? settlementSignal,
+        TimeSpan? longPollTimeout)
+        : this(httpContext, dbClient, configManager, providerUsageTracker)
+    {
+        _settlementSignal = settlementSignal;
+        _longPollTimeout = longPollTimeout;
+    }
     internal async Task<GetHistoryResponse> GetHistoryAsync(GetHistoryRequest request)
     {
         // get query
@@ -35,6 +55,33 @@ public class GetHistoryController(
             // Completion polls need only one indexed lookup. Derive count and
             // targeted categories before paging so an empty page keeps its total.
             var matches = await query.ToArrayAsync(request.CancellationToken).ConfigureAwait(false);
+            var activeSignal = _settlementSignal ?? queueManager?.SettlementSignal;
+            if (matches.Length == 0 &&
+                activeSignal is not null &&
+                (isStreamingClient || request.IncludeFileManifest))
+            {
+                var nzoId = request.NzoIds[0];
+                if (await IsActivelyQueuedAsync(nzoId, request.CancellationToken).ConfigureAwait(false))
+                {
+                    using var subscription = activeSignal.Subscribe(nzoId);
+                    // Re-check after subscribing so a commit right before Subscribe cannot be missed.
+                    matches = await query.ToArrayAsync(request.CancellationToken).ConfigureAwait(false);
+                    if (matches.Length == 0 &&
+                        await IsActivelyQueuedAsync(nzoId, request.CancellationToken).ConfigureAwait(false))
+                    {
+                        var waitTimer = Stopwatch.StartNew();
+                        await subscription.WaitAsync(
+                                _longPollTimeout ?? DefaultStreamingLongPollTimeout,
+                                request.CancellationToken)
+                            .ConfigureAwait(false);
+                        matches = await query.ToArrayAsync(request.CancellationToken).ConfigureAwait(false);
+                        Log.Information(
+                            "sab-history-longpoll nzo={NzoId} waitedMs={WaitedMs} found={Found}",
+                            nzoId, waitTimer.ElapsedMilliseconds, matches.Length > 0);
+                    }
+                }
+            }
+
             totalCount = matches.Length;
             historyItems = matches.Skip(request.Start).Take(request.Limit).ToArray();
             categories = matches.Select(item => HistoryCategoryClassifier.GetDisplayCategory(
@@ -111,6 +158,17 @@ public class GetHistoryController(
                 Categories = categories,
             }
         };
+    }
+
+    private async Task<bool> IsActivelyQueuedAsync(Guid nzoId, CancellationToken ct)
+    {
+        if (queueManager?.GetInProgressQueueItem().queueItem?.Id == nzoId)
+            return true;
+
+        var now = DateTime.Now;
+        return await dbClient.Ctx.QueueItems.AsNoTracking()
+            .AnyAsync(q => q.Id == nzoId && (q.PauseUntil == null || q.PauseUntil <= now), ct)
+            .ConfigureAwait(false);
     }
 
     protected override async Task<IActionResult> Handle()

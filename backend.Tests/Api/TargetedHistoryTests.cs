@@ -7,6 +7,7 @@ using NzbWebDAV.Api.SabControllers.GetHistory;
 using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
+using NzbWebDAV.Queue;
 using NzbWebDAV.Services;
 
 namespace NzbWebDAV.Tests.Api;
@@ -112,6 +113,143 @@ public class TargetedHistoryTests
         Assert.DoesNotContain(fixture.Commands.Reads, sql => sql.Contains("COUNT(") || sql.Contains("DISTINCT"));
     }
 
+    [Fact]
+    public async Task StreamingPollLongPollsUntilItemSettlesAndReturnsCompletedManifest()
+    {
+        await using var fixture = await Fixture.Create();
+        var queuedId = Guid.NewGuid();
+        fixture.Db.QueueItems.Add(new QueueItem
+        {
+            Id = queuedId,
+            CreatedAt = DateTime.Now,
+            FileName = "movie.nzb",
+            JobName = "movie",
+            NzbFileSize = 1000,
+            TotalSegmentBytes = 1000,
+            Category = "Movies",
+            Priority = QueueItem.PriorityOption.Normal,
+            PostProcessing = QueueItem.PostProcessingOption.None,
+            SubmissionSource = "streaming",
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        var signal = new QueueManager.ItemSettlementSignal();
+        var pollTask = fixture.Get(
+            $"?nzo_ids={queuedId}&category=Movies&nzbdav_manifest=1",
+            streamingKey: true,
+            settlementSignal: signal,
+            longPollTimeout: TimeSpan.FromSeconds(5));
+
+        await Task.Delay(50);
+        Assert.False(pollTask.IsCompleted);
+
+        // Simulate QueueItemProcessor committing the HistoryItem on a separate DbContext and firing onItemCommitted.
+        await using (var writer = fixture.CreateContext())
+        {
+            var folder = new DavItem
+            {
+                Id = Guid.NewGuid(), IdPrefix = "12345", Name = "movie", Path = "/content/Movies/movie",
+                Type = DavItem.ItemType.Directory,
+            };
+            var file = new DavItem
+            {
+                Id = Guid.NewGuid(), IdPrefix = "23456", Name = "movie.mkv", Path = folder.Path + "/movie.mkv",
+                ParentId = folder.Id, Type = DavItem.ItemType.UsenetFile, FileSize = 4321,
+            };
+            writer.Items.AddRange(folder, file);
+            var q = await writer.QueueItems.SingleAsync(x => x.Id == queuedId);
+            writer.QueueItems.Remove(q);
+            writer.HistoryItems.Add(new HistoryItem
+            {
+                Id = queuedId,
+                CreatedAt = DateTime.Now,
+                FileName = "movie.nzb",
+                JobName = "movie",
+                Category = "Movies",
+                SubmissionSource = "streaming",
+                DownloadDirId = folder.Id,
+                DownloadStatus = HistoryItem.DownloadStatusOption.Completed,
+            });
+            await writer.SaveChangesAsync();
+        }
+        signal.Notify(queuedId);
+
+        var response = await pollTask.WaitAsync(TimeSpan.FromSeconds(2));
+        var slot = Assert.Single(response.Slots);
+        Assert.Equal(queuedId.ToString(), slot.NzoId);
+        Assert.Equal(HistoryItem.DownloadStatusOption.Completed, slot.Status);
+        var manifestFile = Assert.Single(Assert.IsType<CompletedFileManifest>(slot.FileManifest).Files);
+        Assert.Equal("movie.mkv", manifestFile.Name);
+        Assert.Equal(4321, manifestFile.Size);
+    }
+
+    [Fact]
+    public async Task LongPollSkipsWaitingForUnknownPausedOrNonStreamingPolls()
+    {
+        await using var fixture = await Fixture.Create();
+        var pausedId = Guid.NewGuid();
+        var activeId = Guid.NewGuid();
+        fixture.Db.QueueItems.AddRange(
+            new QueueItem
+            {
+                Id = pausedId, CreatedAt = DateTime.Now, FileName = "paused.nzb", JobName = "paused",
+                NzbFileSize = 1000, TotalSegmentBytes = 1000, Category = "Movies",
+                Priority = QueueItem.PriorityOption.Normal, PostProcessing = QueueItem.PostProcessingOption.None,
+                PauseUntil = DateTime.Now.AddMinutes(5),
+            },
+            new QueueItem
+            {
+                Id = activeId, CreatedAt = DateTime.Now, FileName = "active.nzb", JobName = "active",
+                NzbFileSize = 1000, TotalSegmentBytes = 1000, Category = "Movies",
+                Priority = QueueItem.PriorityOption.Normal, PostProcessing = QueueItem.PostProcessingOption.None,
+            });
+        await fixture.Db.SaveChangesAsync();
+
+        var signal = new QueueManager.ItemSettlementSignal();
+        var longTimeout = TimeSpan.FromSeconds(10);
+
+        // Unknown ID -> immediate empty.
+        var unknown = await fixture.Get($"?nzo_ids={Guid.NewGuid()}", streamingKey: true,
+            settlementSignal: signal, longPollTimeout: longTimeout).WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.Empty(unknown.Slots);
+
+        // Paused item -> immediate empty.
+        var paused = await fixture.Get($"?nzo_ids={pausedId}", streamingKey: true,
+            settlementSignal: signal, longPollTimeout: longTimeout).WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.Empty(paused.Slots);
+
+        // Non-streaming Arr poll without nzbdav_manifest -> immediate empty.
+        var nonStreaming = await fixture.Get($"?nzo_ids={activeId}", streamingKey: false,
+            settlementSignal: signal, longPollTimeout: longTimeout).WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.Empty(nonStreaming.Slots);
+    }
+
+    [Fact]
+    public async Task StreamingLongPollReturnsEmptyOnTimeoutAndHonorsCancellation()
+    {
+        await using var fixture = await Fixture.Create();
+        var activeId = Guid.NewGuid();
+        fixture.Db.QueueItems.Add(new QueueItem
+        {
+            Id = activeId, CreatedAt = DateTime.Now, FileName = "slow.nzb", JobName = "slow",
+            NzbFileSize = 1000, TotalSegmentBytes = 1000, Category = "Movies",
+            Priority = QueueItem.PriorityOption.Normal, PostProcessing = QueueItem.PostProcessingOption.None,
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        var signal = new QueueManager.ItemSettlementSignal();
+        var timedOut = await fixture.Get($"?nzo_ids={activeId}", streamingKey: true,
+            settlementSignal: signal, longPollTimeout: TimeSpan.FromMilliseconds(40))
+            .WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.Empty(timedOut.Slots);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(40));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            fixture.Get($"?nzo_ids={activeId}", streamingKey: true,
+                settlementSignal: signal, longPollTimeout: TimeSpan.FromSeconds(10),
+                requestAborted: cts.Token));
+    }
+
     private static void AssertTargetedQuery(Fixture fixture)
     {
         var sql = Assert.Single(fixture.Commands.Reads);
@@ -155,16 +293,25 @@ public class TargetedHistoryTests
             return fixture;
         }
 
-        public async Task<GetHistoryResponse.HistoryObject> Get(string query, bool streamingKey = false)
+        public DavDatabaseContext CreateContext() => new(
+            new DbContextOptionsBuilder<DavDatabaseContext>().UseSqlite(connection).Options);
+
+        public async Task<GetHistoryResponse.HistoryObject> Get(
+            string query,
+            bool streamingKey = false,
+            QueueManager.ItemSettlementSignal? settlementSignal = null,
+            TimeSpan? longPollTimeout = null,
+            CancellationToken requestAborted = default)
         {
             var config = new ConfigManager();
             config.UpdateValues([new() { ConfigName = "api.key", ConfigValue = "test-key" }]);
-            var context = new DefaultHttpContext();
+            var context = new DefaultHttpContext { RequestAborted = requestAborted };
             context.Request.QueryString = new QueryString(query);
             context.Request.Headers["x-api-key"] = streamingKey ? "streaming:test-key" : "test-key";
             Commands.Reads.Clear();
             return (await new GetHistoryController(context, new DavDatabaseClient(Db), config,
-                new ProviderUsageTracker()).GetHistoryAsync(new GetHistoryRequest(context, config))).History;
+                new ProviderUsageTracker(), settlementSignal: settlementSignal,
+                longPollTimeout: longPollTimeout).GetHistoryAsync(new GetHistoryRequest(context, config))).History;
         }
 
         private static HistoryItem Item(string category, string? source) => new()

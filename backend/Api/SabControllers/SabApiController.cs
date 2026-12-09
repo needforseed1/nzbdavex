@@ -141,7 +141,7 @@ public class SabApiController(
                     HttpContext, dbClient, configManager, websocketManager, providerUsageTracker);
             case "history":
                 return new GetHistoryController(
-                    HttpContext, dbClient, configManager, providerUsageTracker);
+                    HttpContext, dbClient, configManager, providerUsageTracker, queueManager);
 
             default:
                 throw new BadHttpRequestException("Invalid mode");
