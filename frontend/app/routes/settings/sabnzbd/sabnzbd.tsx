@@ -212,12 +212,34 @@ export function SabnzbdSettings({ config, setNewConfig }: SabnzbdSettingsProps) 
                         <option value="full">Full — verify every required article</option>
                         <option value="sampled">Sampled — verify spaced articles, defer full scan to background</option>
                     </Form.Select>
+                    {(config["api.ensure-article-existence-mode"] === "sampled" ||
+                        config["api.ensure-article-existence-streaming-mode"] === "sampled") &&
+                        <>
+                            <Form.Label htmlFor="ensure-article-existence-sample-count-input" style={{ marginTop: '15px' }}>
+                                Sampled article count
+                            </Form.Label>
+                            <Form.Control
+                                className={styles.input}
+                                type="number"
+                                min="128"
+                                max="4096"
+                                step="1"
+                                id="ensure-article-existence-sample-count-input"
+                                aria-describedby="ensure-article-existence-mode-help"
+                                placeholder="1024"
+                                value={config["api.ensure-article-existence-sample-count"] ?? "1024"}
+                                isInvalid={!isValidSampledArticleCount(config)}
+                                onChange={e => setNewConfig({ ...config, "api.ensure-article-existence-sample-count": e.target.value })}
+                            />
+                        </>
+                    }
                     <Form.Text id="ensure-article-existence-mode-help" muted>
                         <strong>Library / Arr imports</strong> applies to Sonarr, Radarr, and manual queue items.{" "}
                         <strong>Direct streams</strong> applies to jobs submitted with the <code>streaming:</code> API key
-                        (such as AIOStreams / Nuvio) and Search Profile playback. Sampled mode verifies 1,024 evenly spaced
-                        articles (plus each episode's tail in season packs) and leaves full verification to
-                        background health checks. Automatic and manual Arr repairs always run a full check.
+                        (such as AIOStreams / Nuvio) and Search Profile playback. Sampled mode verifies evenly spaced
+                        articles up to the configured sample count (128–4,096, default 1,024, plus each episode's tail
+                        in season packs) and leaves full verification to background health checks. Automatic and manual
+                        Arr repairs always run a full check.
                     </Form.Text>
                 </Form.Group>
             }
@@ -341,6 +363,7 @@ export function isSabnzbdSettingsValid(newConfig: Record<string, string>) {
     return isValidCategories(newConfig["api.categories"] ?? "")
         && isValidManualCategory(newConfig["api.manual-category"] ?? "")
         && isValidImportConfiguration(newConfig)
+        && isValidSampledArticleCount(newConfig)
         && isValidNzbBackupLocation(newConfig)
         && isValidNzbBackupRetentionCount(newConfig);
 }
@@ -383,6 +406,16 @@ function isAbsoluteHttpUrl(value: string): boolean {
 function isValidNzbBackupLocation(config: Record<string, string>) {
     return config["api.nzb-backup-enabled"] !== "true"
         || !!config["api.nzb-backup-location"]?.trim();
+}
+
+function isValidSampledArticleCount(config: Record<string, string>) {
+    const usesSampled = config["api.ensure-article-existence-mode"] === "sampled"
+        || config["api.ensure-article-existence-streaming-mode"] === "sampled";
+    if (!usesSampled) return true;
+    const raw = (config["api.ensure-article-existence-sample-count"] ?? "1024").trim();
+    if (raw === "") return false;
+    const value = Number(raw);
+    return Number.isSafeInteger(value) && value >= 128 && value <= 4096;
 }
 
 function isValidNzbBackupRetentionCount(config: Record<string, string>) {
