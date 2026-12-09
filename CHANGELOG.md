@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.8.0](https://github.com/needforseed1/nzbdavex/compare/v1.7.0...v1.8.0) (2026-12-09)
+
+### Improvements
+
+* Import verification can now be configured separately for **Library / Arr imports** and **Direct streams** under **Settings → SABnzbd**, with a **Sampled** mode that checks evenly spaced articles (configurable from 128 to 4,096, default 1,024) in parallel with archive preparation and leaves full verification to background health checks.
+* Multivolume RAR, 7z, and split-MKV releases now prepare far fewer volumes up front—proving uniform archive layouts directly from the first and last volumes, skipping middle volumes until needed, and handling small leading companion files in RARs without falling back to a full-archive scan.
+* Direct streaming starts and seeks faster by pre-seeding opening and ending segments in memory, reusing learned segment sizes on seeks, keeping newly written file metadata in memory, and letting streaming history polls wait up to 15 seconds for an active job to finish instead of waiting for the next poll interval.
+* Providers whose availability checks repeatedly report missing articles as present are now detected automatically, flagged as **STAT untrusted** on **Overview**, and excluded from check-only routing until they recover; dead NZBs are also caught earlier via a lightweight initial probe.
+* Password-protected lazy RAR releases now fetch deferred volume headers in parallel while keeping decryption work bounded, and uncached lazy RAR volumes wait until active playback is underway before pre-warming in the background so startup seeks stay responsive.
+
+### Fixes
+
+* Uncompressed 7z releases that bundle compressed sidecar files (such as `.nfo` or subtitles) now skip the compressed sidecars and mount the uncompressed media instead of rejecting the whole archive, while genuinely compressed 7z media logs the affected entries and compression methods clearly.
+* Backward seeks near the end of files with a short final segment no longer overshoot and trigger extra segment fetches, and open-ended streaming reads now ramp smoothly without capping long-running playback.
+* Multi-volume RAR archives with quick-open metadata entries or mismatched PAR2 filenames now map cleanly during preparation.
+
 ## [1.7.0](https://github.com/needforseed1/nzbdavex/compare/v1.6.2...v1.7.0) (2026-12-06)
 
 ### Improvements
