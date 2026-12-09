@@ -33,7 +33,8 @@ public static class FetchFirstSegmentsStep
         CancellationToken cancellationToken,
         IProgress<int>? progress = null,
         IReadOnlySet<NzbFile>? deferredRarVolumes = null,
-        bool probeDirectVideoSizes = false
+        bool probeDirectVideoSizes = false,
+        IReadOnlySet<NzbFile>? deferredMultipartVolumes = null
     ) => FetchFirstSegments(
         nzbFiles,
         usenetClient,
@@ -42,7 +43,8 @@ public static class FetchFirstSegmentsStep
         FirstSegmentPrepRunTimeout,
         progress,
         deferredRarVolumes,
-        probeDirectVideoSizes);
+        probeDirectVideoSizes,
+        deferredMultipartVolumes);
 
     internal static async Task<List<NzbFileWithFirstSegment>> FetchFirstSegments
     (
@@ -53,7 +55,8 @@ public static class FetchFirstSegmentsStep
         TimeSpan prepRunTimeout,
         IProgress<int>? progress = null,
         IReadOnlySet<NzbFile>? deferredRarVolumes = null,
-        bool probeDirectVideoSizes = false
+        bool probeDirectVideoSizes = false,
+        IReadOnlySet<NzbFile>? deferredMultipartVolumes = null
     )
     {
         var files = nzbFiles.Where(x => x.Segments.Count > 0).ToList();
@@ -61,7 +64,7 @@ public static class FetchFirstSegmentsStep
             ? cachingClient.FirstSegmentProbeClient
             : usenetClient;
         var blocklistedFiles = configManager.GetBlocklistedFiles();
-        var prepFiles = SelectFilesForPrep(files, blocklistedFiles, deferredRarVolumes).ToHashSet();
+        var prepFiles = SelectFilesForPrep(files, blocklistedFiles, deferredRarVolumes, deferredMultipartVolumes).ToHashSet();
         var hotSeedFiles = SelectFilesForHotCacheSeed(prepFiles);
         var concurrency = ResolveConcurrency(prepFiles.Count, configManager.GetMaxQueueConnections());
         using var prepCts =
@@ -81,7 +84,9 @@ public static class FetchFirstSegmentsStep
                         prepCts.Token)
                     : deferredRarVolumes is not null && deferredRarVolumes.Contains(x)
                         ? Task.FromResult(BuildDeferredRarVolume(x))
-                        : Task.FromResult(BuildMissingFirstSegment(x)))
+                        : deferredMultipartVolumes is not null && deferredMultipartVolumes.Contains(x)
+                            ? Task.FromResult(BuildDeferredMultipartVolume(x))
+                            : Task.FromResult(BuildMissingFirstSegment(x)))
                 .WithConcurrencyAsync(
                     concurrency,
                     drainOnFailure: true,
@@ -117,9 +122,11 @@ public static class FetchFirstSegmentsStep
     internal static IReadOnlyList<NzbFile> SelectFilesForPrep(
         IReadOnlyList<NzbFile> files,
         HashSet<string> blocklistedFiles,
-        IReadOnlySet<NzbFile>? deferredRarVolumes = null) =>
+        IReadOnlySet<NzbFile>? deferredRarVolumes = null,
+        IReadOnlySet<NzbFile>? deferredMultipartVolumes = null) =>
         files
             .Where(file => deferredRarVolumes is null || !deferredRarVolumes.Contains(file))
+            .Where(file => deferredMultipartVolumes is null || !deferredMultipartVolumes.Contains(file))
             .Where(file => RequiresFirstSegment(file, blocklistedFiles))
             .ToList();
 
@@ -180,6 +187,16 @@ public static class FetchFirstSegmentsStep
         ReleaseDate = DateTimeOffset.UtcNow,
     };
 
+    private static NzbFileWithFirstSegment BuildDeferredMultipartVolume(NzbFile nzbFile) => new()
+    {
+        NzbFile = nzbFile,
+        First16KB = null,
+        Header = null,
+        MissingFirstSegment = true,
+        DeferredMultipartVolume = true,
+        ReleaseDate = DateTimeOffset.UtcNow,
+    };
+
     private static async Task<NzbFileWithFirstSegment> FetchFirstSegment
     (
         NzbFile nzbFile,
@@ -211,6 +228,7 @@ public static class FetchFirstSegmentsStep
                     First16KB = result.First16KB,
                     MissingFirstSegment = result.MissingFirstSegment,
                     DeferredRarVolume = result.DeferredRarVolume,
+                    DeferredMultipartVolume = result.DeferredMultipartVolume,
                     KnownFileSize = knownSize,
                     ReleaseDate = result.ReleaseDate,
                 }
@@ -369,6 +387,57 @@ public static class FetchFirstSegmentsStep
         }
     }
 
+    internal static void TrySeedSegmentInBackground(INntpClient usenetClient, string segmentId)
+    {
+        if (string.IsNullOrEmpty(segmentId)) return;
+        var probeClient = usenetClient is ArticleCachingNntpClient cachingClient
+            ? cachingClient.FirstSegmentProbeClient
+            : usenetClient;
+        if (probeClient is not IHotSegmentCacheSeeder { MaxEntryBytes: > 0 } seeder || seeder.Contains(segmentId))
+            return;
+
+        using (ExecutionContext.SuppressFlow())
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(SigtermUtil.GetCancellationToken());
+                    cts.CancelAfter(HotCacheSeedDrainTimeout);
+                    var response = await probeClient.DecodedBodyAsync(segmentId, cts.Token).ConfigureAwait(false);
+                    var bodyStream = response.Stream;
+                    if (response.ResponseType == UsenetResponseType.ArticleRetrievedBodyFollows && bodyStream is not null)
+                    {
+                        var handoffOwnership = false;
+                        try
+                        {
+                            var header = await bodyStream.GetYencHeadersAsync(cts.Token).ConfigureAwait(false);
+                            if (header is { PartSize: > 0 })
+                            {
+                                handoffOwnership = true;
+                                await DrainAndSeedHotCacheAsync(seeder, segmentId, header, [], bodyStream)
+                                    .ConfigureAwait(false);
+                            }
+                        }
+                        finally
+                        {
+                            if (!handoffOwnership)
+                                await bodyStream.DisposeAsync().ConfigureAwait(false);
+                        }
+                    }
+                    else if (bodyStream is not null)
+                    {
+                        await bodyStream.DisposeAsync().ConfigureAwait(false);
+                    }
+                }
+                catch
+                {
+                    // Best-effort tail warm-up; playback fetches directly on miss.
+                }
+            });
+        }
+    }
+
     private static async Task DrainAndSeedHotCacheAsync(
         IHotSegmentCacheSeeder seeder,
         string segmentId,
@@ -421,6 +490,7 @@ public static class FetchFirstSegmentsStep
         public required byte[]? First16KB { get; init; }
         public required bool MissingFirstSegment { get; init; }
         public bool DeferredRarVolume { get; init; }
+        public bool DeferredMultipartVolume { get; init; }
         public long? KnownFileSize { get; init; }
         public required DateTimeOffset ReleaseDate { get; init; }
 

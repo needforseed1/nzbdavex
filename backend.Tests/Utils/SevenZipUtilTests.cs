@@ -17,6 +17,7 @@ public class SevenZipUtilTests
 
         Assert.Equal("version.txt", entry.PathWithinArchive);
         Assert.Equal(CompressionType.None, entry.CompressionType);
+        Assert.Equal("7zAES+Copy", entry.CompressionMethod);
         Assert.True(entry.IsEncrypted);
     }
 }

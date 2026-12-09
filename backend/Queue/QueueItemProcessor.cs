@@ -43,7 +43,8 @@ public class QueueItemProcessor(
     ConcurrentDictionary<Guid, int> unverifiableAttempts,
     Action firstSegmentsCompleted,
     CancellationToken ct,
-    Action? progressActivity = null
+    Action? progressActivity = null,
+    Action? onItemCommitted = null
 )
 {
     // Retry a transient provider failure observed after preparation once, then
@@ -540,15 +541,23 @@ public class QueueItemProcessor(
         // step 1 -- get name and size of each nzb file
         var stepTimer = Stopwatch.StartNew();
         HashSet<NzbFile> deferredRarVolumes = [];
+        HashSet<NzbFile> deferredMultipartVolumes = [];
         if (configManager.IsLazyRarParsingEnabled())
         {
             LazyRarProcessor.TryIdentifySingleContiguousRarArchive(
                 nzbFiles, blocklistedFiles, out _, out deferredRarVolumes);
         }
+        if (deferredRarVolumes.Count == 0 &&
+            !SevenZipProcessor.TryIdentifySingleContiguous7zArchive(
+                nzbFiles, blocklistedFiles, out deferredMultipartVolumes))
+        {
+            MultipartMkvProcessor.TryIdentifySingleContiguousMultipartMkv(
+                nzbFiles, blocklistedFiles, out deferredMultipartVolumes);
+        }
         var probeDirectVideoSizes = !nzbFiles.Any(f =>
             f.GetSubjectFileName().EndsWith(".par2", StringComparison.OrdinalIgnoreCase));
         var prepFiles = FetchFirstSegmentsStep.SelectFilesForPrep(
-            nzbFiles, blocklistedFiles, deferredRarVolumes);
+            nzbFiles, blocklistedFiles, deferredRarVolumes, deferredMultipartVolumes);
         var part1Progress = progress
             .Scale(50, 100)
             .ToPercentage(nzbFiles.Count);
@@ -561,9 +570,9 @@ public class QueueItemProcessor(
         var failoversBeforeFirstSegments = providerUsageTracker.GetFailoverSaves(queueItem.Id);
         Log.Information(
             "queue-stage nzo={NzoId} job={JobName} stage=first-segments start " +
-            "files={Files} skipped={Skipped} deferredRar={DeferredRar} connections={Connections} queuedMs={QueuedMs}",
+            "files={Files} skipped={Skipped} deferredRar={DeferredRar} deferredMultipart={DeferredMultipart} connections={Connections} queuedMs={QueuedMs}",
             queueItem.Id, queueItem.JobName, prepFiles.Count,
-            nzbFiles.Count - prepFiles.Count, deferredRarVolumes.Count, prepConnections, queuedMs);
+            nzbFiles.Count - prepFiles.Count, deferredRarVolumes.Count, deferredMultipartVolumes.Count, prepConnections, queuedMs);
         Volatile.Write(ref firstSegmentsStarted, 1);
         List<FetchFirstSegmentsStep.NzbFileWithFirstSegment> segments;
         using (providerUsageTracker.BeginByteCapture())
@@ -578,7 +587,8 @@ public class QueueItemProcessor(
                     firstSegmentsCts.Token,
                     part1Progress,
                     deferredRarVolumes.Count > 0 ? deferredRarVolumes : null,
-                    probeDirectVideoSizes).ConfigureAwait(false);
+                    probeDirectVideoSizes,
+                    deferredMultipartVolumes.Count > 0 ? deferredMultipartVolumes : null).ConfigureAwait(false);
             }
             catch
             {
@@ -629,6 +639,8 @@ public class QueueItemProcessor(
             pendingQualificationTask = null;
         }
         var msFirstSeg = stepTimer.ElapsedMilliseconds;
+        var firstSegmentFileCount = prepFiles.Count;
+        var firstSegmentConnections = prepConnections;
         var usageAfterFirstSegments = providerUsageTracker.Snapshot(queueItem.Id);
         var bytesAfterFirstSegments = providerUsageTracker.SnapshotBytes(queueItem.Id);
         var firstSegmentProviders = BuildPrepProviderStats(
@@ -652,7 +664,7 @@ public class QueueItemProcessor(
             }
             _prepDurationMs = ToDurationMs(msFirstSeg + par2Ms + rarMs + processorsMs);
             providerUsageTracker.RecordPrepStats(new PrepUsageSnapshot(
-                prepFiles.Count, prepConnections, queuedMs, msFirstSeg, par2Ms, rarMs, processorsMs,
+                firstSegmentFileCount, firstSegmentConnections, queuedMs, msFirstSeg, par2Ms, rarMs, processorsMs,
                 lazyRarMounted, firstSegmentFallbacks, firstSegmentProviders, lastStage,
                 _healthQualificationDurationMs ?? 0));
         }
@@ -676,9 +688,75 @@ public class QueueItemProcessor(
         }
         Log.Information("queue-stage nzo={NzoId} job={JobName} stage=par2 done ms={ElapsedMs}",
             queueItem.Id, queueItem.JobName, msPar2);
-        stepTimer.Restart();
         var fileInfos = GetFileInfosStep.GetFileInfos(
             segments, par2FileDescriptors);
+
+        async Task FetchDeferredFirstSegmentsAsync(string stageName, IReadOnlyCollection<NzbFile> deferredVolumes,
+            long par2Ms, long rarMs)
+        {
+            var deferredTimer = Stopwatch.StartNew();
+            var deferredList = deferredVolumes.ToList();
+            var deferredConnections = FetchFirstSegmentsStep.ResolveConcurrency(
+                deferredList.Count, configManager.GetMaxQueueConnections());
+            var usageBeforeDeferred = providerUsageTracker.Snapshot(queueItem.Id);
+            var bytesBeforeDeferred = providerUsageTracker.SnapshotBytes(queueItem.Id);
+            var attemptsBeforeDeferred = providerUsageTracker.SnapshotPrepAttempts(queueItem.Id);
+            var failoversBeforeDeferred = providerUsageTracker.GetFailoverSaves(queueItem.Id);
+            Log.Information(
+                "queue-stage nzo={NzoId} job={JobName} stage={Stage} start files={Files}",
+                queueItem.Id, queueItem.JobName, stageName, deferredList.Count);
+            List<FetchFirstSegmentsStep.NzbFileWithFirstSegment> fetchedDeferred;
+            using (providerUsageTracker.BeginByteCapture())
+            using (providerUsageTracker.BeginPrepAttemptCapture())
+            {
+                try
+                {
+                    fetchedDeferred = await FetchFirstSegmentsStep.FetchFirstSegments(
+                        deferredList, usenetClient, configManager, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    var deferredMs = deferredTimer.ElapsedMilliseconds;
+                    msFirstSeg += deferredMs;
+                    firstSegmentFileCount += deferredList.Count;
+                    firstSegmentConnections = Math.Max(firstSegmentConnections, deferredConnections);
+                    var deferredProviders = BuildPrepProviderStats(
+                        usageBeforeDeferred, providerUsageTracker.Snapshot(queueItem.Id),
+                        bytesBeforeDeferred, providerUsageTracker.SnapshotBytes(queueItem.Id),
+                        attemptsBeforeDeferred, providerUsageTracker.SnapshotPrepAttempts(queueItem.Id));
+                    firstSegmentProviders = MergePrepProviderStats(firstSegmentProviders, deferredProviders);
+                    firstSegmentFallbacks += Math.Max(0,
+                        providerUsageTracker.GetFailoverSaves(queueItem.Id) - failoversBeforeDeferred);
+                    RecordPrepProgress(stageName, par2Ms, rarMs, lazyRarMounted: false);
+                }
+            }
+            Log.Information(
+                "queue-stage nzo={NzoId} job={JobName} stage={Stage} done ms={ElapsedMs}",
+                queueItem.Id, queueItem.JobName, stageName, deferredTimer.ElapsedMilliseconds);
+            var byNzbFile = fetchedDeferred.ToDictionary(x => x.NzbFile);
+            for (var i = 0; i < segments.Count; i++)
+            {
+                if (byNzbFile.TryGetValue(segments[i].NzbFile, out var fetched))
+                    segments[i] = fetched;
+            }
+            fileInfos = GetFileInfosStep.GetFileInfos(segments, par2FileDescriptors);
+        }
+
+        if (deferredMultipartVolumes.Count > 0)
+        {
+            var expectedArchiveCount = deferredMultipartVolumes.Count + 2;
+            var hasUnexpectedRar = fileInfos.Any(x => !deferredMultipartVolumes.Contains(x.NzbFile) && x.IsRar);
+            var hasIntactMultipartGroup = GroupMultipartFiles(
+                fileInfos.Where(x => GetGroupName(x) is "7z" or "multipart-mkv"))
+                .Any(g => g.Count >= expectedArchiveCount);
+            if (hasUnexpectedRar || !hasIntactMultipartGroup)
+            {
+                await FetchDeferredFirstSegmentsAsync(
+                    "deferred-multipart-first-segments", deferredMultipartVolumes, msPar2, rarMs: 0)
+                    .ConfigureAwait(false);
+            }
+        }
+        stepTimer.Restart();
 
         // step 2a -- try altmount-style lazy RAR mounting for the rar group
         // when enabled. On success, the entire rar group is handled here
@@ -715,18 +793,9 @@ public class QueueItemProcessor(
         // so eager RarProcessor has their full first-segment metadata.
         if (lazyRarResult is null && deferredRarVolumes.Count > 0)
         {
-            Log.Information(
-                "queue-stage nzo={NzoId} job={JobName} stage=deferred-rar-first-segments start files={Files}",
-                queueItem.Id, queueItem.JobName, deferredRarVolumes.Count);
-            var fetchedDeferred = await FetchFirstSegmentsStep.FetchFirstSegments(
-                deferredRarVolumes.ToList(), usenetClient, configManager, ct).ConfigureAwait(false);
-            var byNzbFile = fetchedDeferred.ToDictionary(x => x.NzbFile);
-            for (var i = 0; i < segments.Count; i++)
-            {
-                if (byNzbFile.TryGetValue(segments[i].NzbFile, out var fetched))
-                    segments[i] = fetched;
-            }
-            fileInfos = GetFileInfosStep.GetFileInfos(segments, par2FileDescriptors);
+            await FetchDeferredFirstSegmentsAsync(
+                "deferred-rar-first-segments", deferredRarVolumes, msPar2, msRar)
+                .ConfigureAwait(false);
         }
         stepTimer.Restart();
 
@@ -857,6 +926,53 @@ public class QueueItemProcessor(
         if (deferHealthCheck) StartHealthCheck("none", priorOverlappedHealthTask);
         using var cachedRarWarmup = CachedRarHeaderWarmup.TryStart(
             lazyRarResult, healthCheckTask, ct, queueItem.Id);
+        if (isDirectStream)
+        {
+            var directVideos = fileProcessingResults
+                .OfType<FileProcessor.Result>()
+                .Where(r => r.NzbFile.Segments.Count > 1 && FilenameUtil.IsVideoFile(r.FileName))
+                .ToList();
+            if (directVideos.Count is >= 1 and <= 2)
+            {
+                foreach (var video in directVideos)
+                    FetchFirstSegmentsStep.TrySeedSegmentInBackground(
+                        usenetClient, video.NzbFile.Segments[^1].MessageId);
+            }
+            if (lazyRarResult?.UniformCompleteFileParts is { Length: > 0 } uniformParts)
+            {
+                var lastPartSegments = uniformParts[^1].SegmentIds;
+                if (lastPartSegments.Length > 0)
+                    FetchFirstSegmentsStep.TrySeedSegmentInBackground(usenetClient, lastPartSegments[^1]);
+            }
+            var sevenZipVideos = fileProcessingResults
+                .OfType<SevenZipProcessor.Result>()
+                .SelectMany(r => r.SevenZipFiles)
+                .Where(f => FilenameUtil.IsVideoFile(f.PathWithinArchive) &&
+                            f.DavMultipartFileMeta.FileParts.Length > 0)
+                .ToList();
+            if (sevenZipVideos.Count is >= 1 and <= 2)
+            {
+                foreach (var video in sevenZipVideos)
+                {
+                    var lastPartSegments = video.DavMultipartFileMeta.FileParts[^1].SegmentIds;
+                    if (lastPartSegments.Length > 0)
+                        FetchFirstSegmentsStep.TrySeedSegmentInBackground(usenetClient, lastPartSegments[^1]);
+                }
+            }
+            var multipartMkvVideos = fileProcessingResults
+                .OfType<MultipartMkvProcessor.Result>()
+                .Where(r => r.Parts.Count > 0)
+                .ToList();
+            if (multipartMkvVideos.Count is >= 1 and <= 2)
+            {
+                foreach (var video in multipartMkvVideos)
+                {
+                    var lastPartSegments = video.Parts[^1].SegmentIds;
+                    if (lastPartSegments.Length > 0)
+                        FetchFirstSegmentsStep.TrySeedSegmentInBackground(usenetClient, lastPartSegments[^1]);
+                }
+            }
+        }
         // Preparation provider failures go straight to Watchdog. Only failures
         // observed from the subsequent health phase retain the bounded queue
         // retry policy.
@@ -871,7 +987,8 @@ public class QueueItemProcessor(
                     cachedRarWarmup,
                     ct,
                     CachedRarHeaderWarmup.DefaultPostHealthEvidenceGrace).ConfigureAwait(false);
-                if (lazyRarResult is not null) lazyRarResult.CompleteFileParts = completeParts;
+                if (lazyRarResult is not null && completeParts is not null)
+                    lazyRarResult.CompleteFileParts = completeParts;
                 completedHealthCheck = true;
                 checkedFullHealth = sampleCoversAllRequired;
                 _fullHealthVerified = sampleCoversAllRequired;
@@ -920,7 +1037,8 @@ public class QueueItemProcessor(
             var mountFolder = await CreateMountFolder(categoryFolder, existingMountFolder, duplicateNzbBehavior)
                 .ConfigureAwait(false);
             var recheckDays = HealthCheckOptions.Read(configManager).RecheckIntervalDays;
-            new RarAggregator(dbClient, mountFolder, checkedFullHealth, recheckDays).UpdateDatabase(fileProcessingResults);
+            new RarAggregator(dbClient, mountFolder, checkedFullHealth, recheckDays,
+                allowCompleteLazyMap: completedHealthCheck).UpdateDatabase(fileProcessingResults);
             new FileAggregator(dbClient, mountFolder, checkedFullHealth, recheckDays).UpdateDatabase(fileProcessingResults);
             new SevenZipAggregator(dbClient, mountFolder, checkedFullHealth, recheckDays).UpdateDatabase(fileProcessingResults);
             new MultipartMkvAggregator(dbClient, mountFolder, checkedFullHealth, recheckDays).UpdateDatabase(fileProcessingResults);
@@ -1518,6 +1636,7 @@ public class QueueItemProcessor(
         dbClient.Ctx.QueueItems.Remove(queueItem);
         dbClient.Ctx.HistoryItems.Add(historyItem);
         await dbClient.Ctx.SaveChangesAsync(ct).ConfigureAwait(false);
+        onItemCommitted?.Invoke();
         _ = websocketManager.SendMessage(WebsocketTopic.QueueItemRemoved, queueItem.Id.ToString());
         _ = websocketManager.SendMessage(WebsocketTopic.HistoryItemAdded, historySlot.ToJson());
         _ = DavDatabaseContext.RcloneVfsForget(["/nzbs"]);
@@ -1602,6 +1721,33 @@ public class QueueItemProcessor(
             .OrderByDescending(stat => stat.Articles)
             .ThenBy(stat => stat.ProviderId)
             .ToArray();
+
+    private static IReadOnlyList<PrepProviderStat> MergePrepProviderStats(
+        IReadOnlyList<PrepProviderStat> first,
+        IReadOnlyList<PrepProviderStat> second)
+    {
+        if (second.Count == 0) return first;
+        if (first.Count == 0) return second;
+        var merged = new Dictionary<string, PrepProviderStat>(StringComparer.Ordinal);
+        foreach (var stat in first.Concat(second))
+        {
+            merged[stat.ProviderId] = merged.TryGetValue(stat.ProviderId, out var existing)
+                ? new PrepProviderStat(
+                    stat.ProviderId,
+                    existing.Articles + stat.Articles,
+                    existing.Bytes + stat.Bytes,
+                    existing.Attempts + stat.Attempts,
+                    existing.Missing + stat.Missing,
+                    existing.Timeouts + stat.Timeouts,
+                    existing.Errors + stat.Errors,
+                    existing.WorkMs + stat.WorkMs)
+                : stat;
+        }
+        return merged.Values
+            .OrderByDescending(stat => stat.Articles)
+            .ThenBy(stat => stat.ProviderId)
+            .ToArray();
+    }
 
     private static string? SerializeHealthStats(HealthCheckUsageSnapshot? stats) =>
         stats is null ? null : JsonSerializer.Serialize(stats);

@@ -5,7 +5,10 @@ using UsenetSharp.Streams;
 
 namespace NzbWebDAV.Streams;
 
-public class MultipartFileStream(MultipartFile multipartFile, INntpClient usenetClient) : FastReadOnlyStream
+public class MultipartFileStream(
+    MultipartFile multipartFile,
+    INntpClient usenetClient,
+    byte[]? firstPartPrefix = null) : FastReadOnlyStream
 {
     private long _position;
     private bool _isDisposed;
@@ -33,6 +36,18 @@ public class MultipartFileStream(MultipartFile multipartFile, INntpClient usenet
         while (_position < Length)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (firstPartPrefix is { Length: > 0 } && multipartFile.FileParts.Count > 0)
+            {
+                var prefixLimit = Math.Min(firstPartPrefix.Length, multipartFile.FileParts[0].PartSize);
+                if (_position < prefixLimit)
+                {
+                    var available = (int)Math.Min(buffer.Length, prefixLimit - _position);
+                    firstPartPrefix.AsSpan((int)_position, available).CopyTo(buffer.Span);
+                    _position += available;
+                    return available;
+                }
+            }
+
             // If we haven't read the first stream, read it.
             _currentStream ??= GetCurrentStream();
 

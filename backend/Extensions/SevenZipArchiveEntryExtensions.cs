@@ -33,6 +33,43 @@ public static class SevenZipArchiveEntryExtensions
         }
     }
 
+    public static string GetCompressionDescription(this SevenZipArchiveEntry entry)
+    {
+        if (!entry.HasStream()) return "None";
+
+        var coders = entry?.GetCoders()?.ToList();
+        if (coders is { Count: > 0 })
+        {
+            return string.Join("+", coders.Select(c => FormatCoderMethodId(GetCoderMethodId(c))));
+        }
+
+        try
+        {
+            return entry!.CompressionType.ToString();
+        }
+        catch (Exception e) when (e is NotImplementedException or InvalidFormatException)
+        {
+            return "Unknown";
+        }
+    }
+
+    private static string FormatCoderMethodId(ulong? methodId) => methodId switch
+    {
+        null => "Unknown",
+        0x00 => "Copy",
+        0x03 => "Delta",
+        0x21 => "LZMA2",
+        0x030101 => "LZMA",
+        0x03030103 => "BCJ",
+        0x0303011B => "BCJ2",
+        0x030401 => "PPMd",
+        0x040108 => "Deflate",
+        0x040109 => "Deflate64",
+        0x040202 => "BZip2",
+        0x06F10701 => "7zAES",
+        _ => $"0x{methodId.Value:X}",
+    };
+
     public static bool HasStream(this SevenZipArchiveEntry entry)
     {
         var filePart = entry?.GetReflectionProperty("FilePart");

@@ -108,10 +108,18 @@ public static class RarUtil
     // contains [archive_header, file_header]; callers use the archive header
     // for the IsFirstVolume eligibility check and the file header for
     // path/size/AES metadata.
-    public static async Task<List<IRarHeader>> ReadHeadersUntilFirstFileAsync
+    public static Task<List<IRarHeader>> ReadHeadersUntilFirstFileAsync
     (
         Stream stream,
         string? password,
+        CancellationToken ct
+    ) => ReadHeadersUntilMatchingFileAsync(stream, password, _ => true, ct);
+
+    internal static async Task<List<IRarHeader>> ReadHeadersUntilMatchingFileAsync
+    (
+        Stream stream,
+        string? password,
+        Func<IRarHeader, bool> shouldStop,
         CancellationToken ct
     )
     {
@@ -132,11 +140,12 @@ public static class RarUtil
                     continue;
                 }
                 headers.Add(header);
-                if (header.HeaderType != HeaderType.File || header.IsDirectory()) continue;
+                if (header.HeaderType != HeaderType.File || header.IsDirectory() ||
+                    header.GetFileName() == "QO") continue;
                 if (header.GetCompressionMethod() != 0)
                     throw new UnsupportedRarCompressionMethodException(
                         "Only rar files with compression method m0 are supported.");
-                return headers;
+                if (shouldStop(header)) return headers;
             }
             return headers;
         }

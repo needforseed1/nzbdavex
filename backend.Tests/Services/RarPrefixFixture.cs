@@ -43,22 +43,66 @@ internal sealed class RarPrefixFixture
     internal AesParams Aes(long total) => new() { Key = Key.ToArray(), Iv = Iv.ToArray(), DecodedSize = total };
 
     internal byte[] Volume(long packedSize, long total, bool first, bool last,
-        bool encryptedPayload = false, bool encryptedHeaders = false, string name = "movie.mkv")
+        bool encryptedPayload = false, bool encryptedHeaders = false, string name = "movie.mkv",
+        int volumeNumber = 1)
+    {
+        var fileHeader = FileHeader(packedSize, total, first, last, encryptedPayload, name);
+        if (!Rar5)
+        {
+            var archive = Header4(0x73, 1 | (first ? 0x100 : 0) | (encryptedHeaders ? 0x80 : 0), new byte[6]);
+            return [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0, ..archive,
+                ..(encryptedHeaders ? Salt.Concat(Encrypt(fileHeader)).ToArray() : fileHeader)];
+        }
+        var archive5 = Header5(first ? [1, 0, 1] : [1, 0, 3, ..VInt((ulong)volumeNumber)]);
+        byte[] signature = [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 1, 0];
+        if (!encryptedHeaders) return [..signature, ..archive5, ..fileHeader];
+        var cryptoHeader = Header5([4, 0, ..CryptoInfo(includeIv: false)]);
+        return [..signature, ..cryptoHeader, ..Iv, ..Encrypt(archive5), ..Iv, ..Encrypt(fileHeader)];
+    }
+
+    internal byte[] FirstVolumeWithLeadingFiles(
+        IReadOnlyList<(string Name, byte[] Data)> leadingFiles,
+        long mainPackedSize,
+        long mainTotalSize,
+        bool mainLast = false,
+        string mainName = "movie.mkv")
+    {
+        using var ms = new MemoryStream();
+        if (!Rar5)
+        {
+            ms.Write([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0]);
+            ms.Write(Header4(0x73, 1 | 0x100, new byte[6]));
+        }
+        else
+        {
+            ms.Write([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 1, 0]);
+            ms.Write(Header5([1, 0, 1]));
+        }
+
+        foreach (var (name, data) in leadingFiles)
+        {
+            ms.Write(FileHeader(data.Length, data.Length, first: true, last: true, encryptedPayload: false, name: name));
+            ms.Write(data);
+        }
+
+        ms.Write(FileHeader(mainPackedSize, mainTotalSize, first: true, last: mainLast, encryptedPayload: false, name: mainName));
+        return ms.ToArray();
+    }
+
+    private byte[] FileHeader(long packedSize, long total, bool first, bool last,
+        bool encryptedPayload, string name)
     {
         var filename = Encoding.UTF8.GetBytes(name);
         if (!Rar5)
         {
-            var archive = Header4(0x73, 1 | (first ? 0x100 : 0) | (encryptedHeaders ? 0x80 : 0), new byte[6]);
             using var body = new MemoryStream();
             using var w = new BinaryWriter(body);
             w.Write((uint)packedSize); w.Write((uint)total); w.Write((byte)3); w.Write(0u);
             w.Write(0u); w.Write((byte)29); w.Write((byte)0x30); w.Write((ushort)filename.Length);
             w.Write(0u); w.Write(filename);
             if (encryptedPayload) w.Write(Salt);
-            var file = Header4(0x74, 0x8000 | (first ? 0 : 1) | (last ? 0 : 2) |
+            return Header4(0x74, 0x8000 | (first ? 0 : 1) | (last ? 0 : 2) |
                 (encryptedPayload ? 0x404 : 0), body.ToArray());
-            return [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0, ..archive,
-                ..(encryptedHeaders ? Salt.Concat(Encrypt(file)).ToArray() : file)];
         }
         var extra = encryptedPayload ? Record5([1, ..CryptoInfo(includeIv: true)]) : [];
         var content = new List<byte> { 2 };
@@ -68,12 +112,7 @@ internal sealed class RarPrefixFixture
         content.Add(0); content.AddRange(VInt((ulong)total)); // file flags, unpacked size
         content.AddRange([0, 0, 1]); // attrs, m0, Unix
         content.AddRange(VInt((ulong)filename.Length)); content.AddRange(filename); content.AddRange(extra);
-        var file5 = Header5(content.ToArray());
-        var archive5 = Header5(first ? [1, 0, 1] : [1, 0, 3, 1]);
-        byte[] signature = [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 1, 0];
-        if (!encryptedHeaders) return [..signature, ..archive5, ..file5];
-        var cryptoHeader = Header5([4, 0, ..CryptoInfo(includeIv: false)]);
-        return [..signature, ..cryptoHeader, ..Iv, ..Encrypt(archive5), ..Iv, ..Encrypt(file5)];
+        return Header5(content.ToArray());
     }
 
     internal byte[] Encrypt(byte[] clear)

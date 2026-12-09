@@ -9,7 +9,7 @@ using NzbWebDAV.Utils;
 namespace NzbWebDAV.Queue.FileAggregators;
 
 public class RarAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, bool checkedFullHealth,
-    int healthRecheckIntervalDays = 7) : BaseAggregator
+    int healthRecheckIntervalDays = 7, bool? allowCompleteLazyMap = null) : BaseAggregator
 {
     protected override DavDatabaseClient DBClient => dbClient;
     protected override DavItem MountDirectory => mountDirectory;
@@ -38,7 +38,8 @@ public class RarAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, b
         if (ObfuscationUtil.IsProbablyObfuscated(name))
             name = mountDirectory.Name + Path.GetExtension(name);
 
-        var completeParts = checkedFullHealth ? result.CompleteFileParts : null;
+        var completeParts = result.UniformCompleteFileParts
+            ?? ((allowCompleteLazyMap ?? checkedFullHealth) ? result.CompleteFileParts : null);
         var davMultipartFile = new DavMultipartFile
         {
             Id = Guid.NewGuid(),
@@ -70,6 +71,37 @@ public class RarAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, b
 
         dbClient.Ctx.Items.Add(davItem);
         dbClient.Ctx.BlobMultipartFiles.Add(davMultipartFile);
+
+        foreach (var leading in result.LeadingFiles)
+        {
+            var leadingParent = EnsureParentDirectory(leading.PathInArchive);
+            var leadingName = Path.GetFileName(leading.PathInArchive);
+            var leadingBlob = new DavMultipartFile
+            {
+                Id = Guid.NewGuid(),
+                Metadata = new DavMultipartFile.Meta
+                {
+                    AesParams = leading.AesParams,
+                    FileParts = [leading.Part],
+                }
+            };
+            var leadingItem = DavItem.New(
+                id: Guid.NewGuid(),
+                parent: leadingParent,
+                name: leadingName,
+                fileSize: leading.TotalFileSize,
+                type: DavItem.ItemType.UsenetFile,
+                subType: DavItem.ItemSubType.MultipartFile,
+                releaseDate: result.ReleaseDate,
+                lastHealthCheck: checkedFullHealth ? DateTimeOffset.UtcNow : null,
+                historyItemId: MountDirectory.HistoryItemId,
+                fileBlobId: leadingBlob.Id,
+                nzbBlobId: MountDirectory.HistoryItemId,
+                healthRecheckIntervalDays: healthRecheckIntervalDays
+            );
+            dbClient.Ctx.Items.Add(leadingItem);
+            dbClient.Ctx.BlobMultipartFiles.Add(leadingBlob);
+        }
     }
 
     private void ProcessArchive(List<RarProcessor.StoredFileSegment> fileSegments)

@@ -40,7 +40,7 @@ internal sealed class CachedRarHeaderWarmup : IDisposable
     {
         // Internal experiment switch, deliberately absent from the settings UI.
         var enabled = Environment.GetEnvironmentVariable("NZBDAV_CACHED_RAR_HEADER_WARMUP") != "0";
-        if (result is null)
+        if (result is null || result.PendingParts.Length == 0 || result.UniformCompleteFileParts is not null)
             return null;
         var validated = 0;
         return TryStart(health, token => CachedRarHeaderParser.BuildCompleteMapAsync(result, token,

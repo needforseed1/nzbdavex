@@ -6,12 +6,17 @@ namespace NzbWebDAV.Streams;
 // limits Position to int.MaxValue even when no data is allocated there. RAR
 // parsers seek past a stored entry before yielding its header, so a perfectly
 // valid >2 GiB entry cannot be inspected from a short MemoryStream prefix.
-internal sealed class LongSeekablePrefixStream(byte[] prefix) : FastReadOnlyStream
+internal sealed class LongSeekablePrefixStream(byte[] prefix, int length) : FastReadOnlyStream
 {
+    private readonly int _length = Math.Clamp(length, 0, prefix.Length);
     private long _position;
 
+    public LongSeekablePrefixStream(byte[] prefix) : this(prefix, prefix.Length)
+    {
+    }
+
     public override bool CanSeek => true;
-    public override long Length => prefix.LongLength;
+    public override long Length => _length;
 
     public override long Position
     {
@@ -28,9 +33,9 @@ internal sealed class LongSeekablePrefixStream(byte[] prefix) : FastReadOnlyStre
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (_position >= prefix.LongLength || buffer.IsEmpty) return ValueTask.FromResult(0);
+        if (_position >= _length || buffer.IsEmpty) return ValueTask.FromResult(0);
 
-        var count = (int)Math.Min(buffer.Length, prefix.LongLength - _position);
+        var count = (int)Math.Min(buffer.Length, _length - _position);
         prefix.AsMemory((int)_position, count).CopyTo(buffer);
         _position += count;
         return ValueTask.FromResult(count);

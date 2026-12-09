@@ -20,13 +20,15 @@ public class PrepOptimizationTests
     private static readonly byte[] Rar5Magic = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00, 0x00, 0x00];
 
     [Fact]
-    public void IdentifiesContiguousPartRarArchiveAndDefersTrailingVolumes()
+    public void IdentifiesContiguousPartRarArchiveAndDefersMiddleVolumes()
     {
         var files = new List<NzbFile>
         {
             MakeFile("\"Movie.2025.part01.rar\"", 10, 1000),
             MakeFile("\"Movie.2025.part02.rar\"", 10, 1000),
             MakeFile("\"Movie.2025.part03.rar\"", 10, 1000),
+            MakeFile("\"Movie.2025.part04.rar\"", 10, 1000),
+            MakeFile("\"Movie.2025.part05.rar\"", 10, 1000),
             MakeFile("\"Movie.2025.par2\"", 1, 500),
             MakeFile("\"Movie.2025.nfo\"", 1, 500),
         };
@@ -36,18 +38,24 @@ public class PrepOptimizationTests
 
         Assert.True(matched);
         Assert.Same(files[0], firstVolume);
+        // Keeps vol[0], vol[1], and vol[n-1] for 3-volume uniform layout; defers vol[2..n-2].
         Assert.Equal(2, deferred.Count);
-        Assert.Contains(files[1], deferred);
+        Assert.DoesNotContain(files[0], deferred);
+        Assert.DoesNotContain(files[1], deferred);
         Assert.Contains(files[2], deferred);
+        Assert.Contains(files[3], deferred);
+        Assert.DoesNotContain(files[4], deferred);
     }
 
     [Fact]
-    public void IdentifiesLegacyRarArchiveAndDefersR00Volumes()
+    public void IdentifiesLegacyRarArchiveAndDefersMiddleRxxVolumes()
     {
         var files = new List<NzbFile>
         {
+            MakeFile("\"Show.S01E01.r03\"", 10, 1000),
             MakeFile("\"Show.S01E01.r01\"", 10, 1000),
             MakeFile("\"Show.S01E01.rar\"", 10, 1000),
+            MakeFile("\"Show.S01E01.r02\"", 10, 1000),
             MakeFile("\"Show.S01E01.r00\"", 10, 1000),
         };
 
@@ -55,10 +63,14 @@ public class PrepOptimizationTests
             files, [], out var firstVolume, out var deferred);
 
         Assert.True(matched);
-        Assert.Same(files[1], firstVolume);
+        Assert.Same(files[2], firstVolume);
+        // Keeps .rar (0), .r00 (1), and .r03 (n-1); defers .r01 and .r02.
         Assert.Equal(2, deferred.Count);
-        Assert.Contains(files[0], deferred);
-        Assert.Contains(files[2], deferred);
+        Assert.DoesNotContain(files[2], deferred);
+        Assert.DoesNotContain(files[4], deferred);
+        Assert.Contains(files[1], deferred);
+        Assert.Contains(files[3], deferred);
+        Assert.DoesNotContain(files[0], deferred);
     }
 
     [Fact]

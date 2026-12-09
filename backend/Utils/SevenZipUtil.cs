@@ -38,7 +38,9 @@ public static class SevenZipUtil
         {
             Entry = entry;
             PathWithinArchive = entry.Key!;
+            Size = entry.Size;
             CompressionType = entry.GetCompressionType();
+            CompressionMethod = entry.GetCompressionDescription();
             IsEncrypted = entry.IsEncrypted;
             IsSolid = entry.IsSolid;
             AesParams = AesParams.FromCoderInfo(entry.GetAesCoderInfoProps(), password, entry.Size);
@@ -49,7 +51,9 @@ public static class SevenZipUtil
 
         public SevenZipArchiveEntry Entry { get; }
         public string PathWithinArchive { get; }
+        public long Size { get; }
         public CompressionType CompressionType { get; }
+        public string CompressionMethod { get; }
         public bool IsEncrypted { get; }
         public bool IsSolid { get; }
         public AesParams? AesParams { get; }

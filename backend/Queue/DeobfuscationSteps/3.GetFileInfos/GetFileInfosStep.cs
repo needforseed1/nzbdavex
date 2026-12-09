@@ -1,4 +1,5 @@
 ﻿using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 using NzbWebDAV.Exceptions;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Models;
@@ -12,6 +13,10 @@ namespace NzbWebDAV.Queue.DeobfuscationSteps._3.GetFileInfos;
 
 public static class GetFileInfosStep
 {
+    private static readonly Regex MultipartVolumeRegex = new(
+        @"^(?<base>.+\.(?:7z|mkv))\.(?<part>\d+)$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     public static List<FileInfo> GetFileInfos
     (
         List<FetchFirstSegmentsStep.NzbFileWithFirstSegment> files,
@@ -23,6 +28,7 @@ public static class GetFileInfosStep
         ValidatePar2First16KbChecksums(files, par2FileDescriptors, hashToFileDescMap, md5);
         var nameToFileDescMap = GetNameToFileDescMap(par2FileDescriptors);
         var volumeToFileDescMap = GetVolumeToFileDescMap(par2FileDescriptors);
+        var multipartToFileDescMap = GetMultipartToFileDescMap(par2FileDescriptors);
         var firstVerifiedRar = files.FirstOrDefault(x => !x.MissingFirstSegment && x.GetRarFormat() is not null);
         var deferredRarFormat = firstVerifiedRar?.GetRarFormat();
         var deferredRarReleaseDate = firstVerifiedRar?.ReleaseDate;
@@ -52,10 +58,38 @@ public static class GetFileInfosStep
             }
         }
 
+        DateTimeOffset? deferredMultipartReleaseDate = null;
+        (string SubjectBase, string TargetBase)? deferredMultipartRename = null;
+        if (files.Any(x => x.DeferredMultipartVolume))
+        {
+            var firstVerifiedMultipart = files.FirstOrDefault(x =>
+                !x.MissingFirstSegment &&
+                TryParseMultipartVolume(x.NzbFile.GetSubjectFileName(), out _, out var part, out _) &&
+                part == 1)
+                ?? files.FirstOrDefault(x => !x.MissingFirstSegment);
+            deferredMultipartReleaseDate = firstVerifiedMultipart?.ReleaseDate;
+            if (firstVerifiedMultipart is not null &&
+                TryParseMultipartVolume(firstVerifiedMultipart.NzbFile.GetSubjectFileName(), out var subjBase, out var subjPart, out _))
+            {
+                var firstPar2Desc = PeekMatchingPar2ByHash(firstVerifiedMultipart, hashToFileDescMap, md5);
+                var firstResolvedName = SelectFilename(
+                    firstPar2Desc?.FileName ?? "",
+                    firstVerifiedMultipart.NzbFile.GetSubjectFileName(),
+                    firstVerifiedMultipart.Header?.FileName ?? "",
+                    isRar: false);
+                if (TryParseMultipartVolume(firstResolvedName, out var targetBase, out var targetPart, out _) &&
+                    targetPart == subjPart)
+                {
+                    deferredMultipartRename = (subjBase, targetBase);
+                }
+            }
+        }
+
         var filesInfos = files
             .Select(x => GetFileInfo(
-                x, hashToFileDescMap, nameToFileDescMap, volumeToFileDescMap,
-                deferredRarFormat, deferredRarReleaseDate, deferredVolumeRename, md5))
+                x, hashToFileDescMap, nameToFileDescMap, volumeToFileDescMap, multipartToFileDescMap,
+                deferredRarFormat, deferredRarReleaseDate, deferredVolumeRename,
+                deferredMultipartReleaseDate, deferredMultipartRename, md5))
             .ToList();
 
         return filesInfos;
@@ -148,6 +182,38 @@ public static class GetFileInfosStep
         return map;
     }
 
+    private static Dictionary<(string BaseName, int PartNumber), FileDesc> GetMultipartToFileDescMap(
+        List<FileDesc> par2FileDescriptors)
+    {
+        var map = new Dictionary<(string, int), FileDesc>();
+        foreach (var descriptor in par2FileDescriptors)
+        {
+            var baseName = Path.GetFileName(descriptor.FileName);
+            if (string.IsNullOrWhiteSpace(baseName)) continue;
+            if (TryParseMultipartVolume(baseName, out var archiveBase, out var partNumber, out _))
+                map.TryAdd((archiveBase.ToLowerInvariant(), partNumber), descriptor);
+        }
+        return map;
+    }
+
+    private static bool TryParseMultipartVolume(
+        string filename,
+        out string baseName,
+        out int partNumber,
+        out string partDigits)
+    {
+        baseName = "";
+        partNumber = 0;
+        partDigits = "";
+        if (string.IsNullOrWhiteSpace(filename)) return false;
+        var match = MultipartVolumeRegex.Match(filename);
+        if (!match.Success) return false;
+        partDigits = match.Groups["part"].Value;
+        if (!int.TryParse(partDigits, out partNumber) || partNumber < 1) return false;
+        baseName = match.Groups["base"].Value;
+        return true;
+    }
+
     private static FileDesc? PeekMatchingPar2ByHash(
         FetchFirstSegmentsStep.NzbFileWithFirstSegment file,
         Dictionary<string, LinkedList<FileDesc>> hashToFiledescMap,
@@ -202,16 +268,19 @@ public static class GetFileInfosStep
         Dictionary<string, LinkedList<FileDesc>> hashToFiledescMap,
         Dictionary<string, FileDesc> nameToFileDescMap,
         Dictionary<(string BaseName, LazyRarProcessor.VolumeScheme Scheme, int Sequence), FileDesc> volumeToFileDescMap,
+        Dictionary<(string BaseName, int PartNumber), FileDesc> multipartToFileDescMap,
         string? deferredRarFormat,
         DateTimeOffset? deferredRarReleaseDate,
         (string SubjectBase, LazyRarProcessor.VolumeScheme SubjectScheme, string TargetBase, LazyRarProcessor.VolumeScheme TargetScheme)? deferredVolumeRename,
+        DateTimeOffset? deferredMultipartReleaseDate,
+        (string SubjectBase, string TargetBase)? deferredMultipartRename,
         MD5 md5
     )
     {
         var subjectFileName = file.NzbFile.GetSubjectFileName();
         var fileDesc = GetMatchingFileDescriptor(
-            file, hashToFiledescMap, nameToFileDescMap, volumeToFileDescMap,
-            subjectFileName, deferredVolumeRename, md5);
+            file, hashToFiledescMap, nameToFileDescMap, volumeToFileDescMap, multipartToFileDescMap,
+            subjectFileName, deferredVolumeRename, deferredMultipartRename, md5);
         var headerFileName = file.Header?.FileName ?? "";
         var par2FileName = fileDesc?.FileName ?? "";
         var rarFormat = file.DeferredRarVolume
@@ -222,7 +291,11 @@ public static class GetFileInfosStep
                                    string.IsNullOrEmpty(par2FileName) &&
                                    deferredVolumeRename is { } rename
             ? RewriteDeferredVolumeName(subjectFileName, rename)
-            : subjectFileName;
+            : file.DeferredMultipartVolume &&
+              string.IsNullOrEmpty(par2FileName) &&
+              deferredMultipartRename is { } multipartRename
+                ? RewriteDeferredMultipartVolumeName(subjectFileName, multipartRename)
+                : subjectFileName;
         var filename = SelectFilename(par2FileName, effectiveSubjectName, headerFileName, isRar);
 
         return new FileInfo()
@@ -230,7 +303,11 @@ public static class GetFileInfosStep
             NzbFile = file.NzbFile,
             FileName = filename,
             First16KB = file.First16KB,
-            ReleaseDate = file.DeferredRarVolume && deferredRarReleaseDate is { } rd ? rd : file.ReleaseDate,
+            ReleaseDate = file.DeferredRarVolume && deferredRarReleaseDate is { } rd
+                ? rd
+                : file.DeferredMultipartVolume && deferredMultipartReleaseDate is { } mrd
+                    ? mrd
+                    : file.ReleaseDate,
             // Prefer PAR2 descriptor size, then parallel pre-probed size. For genuine
             // single-part files without PAR2, reuse the already-decoded first segment's
             // exact yEnc part size instead of re-fetching the same segment in FileProcessor.
@@ -306,14 +383,29 @@ public static class GetFileInfosStep
                 : $"{rename.TargetBase}.r{vol.Sequence - 1:D2}";
     }
 
+    private static string RewriteDeferredMultipartVolumeName(
+        string subjectFileName,
+        (string SubjectBase, string TargetBase) rename)
+    {
+        if (string.Equals(rename.SubjectBase, rename.TargetBase, StringComparison.OrdinalIgnoreCase))
+            return subjectFileName;
+        if (!TryParseMultipartVolume(subjectFileName, out var subjectBase, out _, out var partDigits) ||
+            !string.Equals(subjectBase, rename.SubjectBase, StringComparison.OrdinalIgnoreCase))
+            return subjectFileName;
+
+        return $"{rename.TargetBase}.{partDigits}";
+    }
+
     private static FileDesc? GetMatchingFileDescriptor
     (
         FetchFirstSegmentsStep.NzbFileWithFirstSegment file,
         Dictionary<string, LinkedList<FileDesc>> hashToFiledescMap,
         Dictionary<string, FileDesc> nameToFileDescMap,
         Dictionary<(string BaseName, LazyRarProcessor.VolumeScheme Scheme, int Sequence), FileDesc> volumeToFileDescMap,
+        Dictionary<(string BaseName, int PartNumber), FileDesc> multipartToFileDescMap,
         string subjectFileName,
         (string SubjectBase, LazyRarProcessor.VolumeScheme SubjectScheme, string TargetBase, LazyRarProcessor.VolumeScheme TargetScheme)? deferredVolumeRename,
+        (string SubjectBase, string TargetBase)? deferredMultipartRename,
         MD5 md5
     )
     {
@@ -340,6 +432,29 @@ public static class GetFileInfosStep
                 {
                     return bySeq;
                 }
+            }
+            return null;
+        }
+
+        if (file.DeferredMultipartVolume)
+        {
+            if (string.IsNullOrWhiteSpace(subjectFileName)) return null;
+            var yencoded = file.NzbFile.GetTotalYencodedSize();
+            if (nameToFileDescMap.TryGetValue(subjectFileName, out var byName) &&
+                byName.FileLength <= long.MaxValue &&
+                IsCloseToYencodedSize((long)byName.FileLength, yencoded))
+                return byName;
+
+            if (deferredMultipartRename is { } mRename &&
+                TryParseMultipartVolume(subjectFileName, out var subjectBase, out var partNumber, out _) &&
+                string.Equals(subjectBase, mRename.SubjectBase, StringComparison.OrdinalIgnoreCase) &&
+                multipartToFileDescMap.TryGetValue(
+                    (mRename.TargetBase.ToLowerInvariant(), partNumber),
+                    out var byPart) &&
+                byPart.FileLength <= long.MaxValue &&
+                IsCloseToYencodedSize((long)byPart.FileLength, yencoded))
+            {
+                return byPart;
             }
             return null;
         }

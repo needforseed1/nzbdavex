@@ -170,6 +170,26 @@ public class CachedRarImportTests
         }
     }
 
+    [Fact]
+    public void SampledHealthCompletionAppliesValidatedCompleteMapWithoutStampingFullHealth()
+    {
+        var fixture = CreateFixture(256);
+        using var context = CreateContext();
+        new RarAggregator(
+                new DavDatabaseClient(context),
+                MountDirectory(),
+                checkedFullHealth: false,
+                allowCompleteLazyMap: true)
+            .UpdateDatabase([fixture.Result]);
+
+        var imported = Assert.Single(context.BlobMultipartFiles);
+        var item = Assert.Single(context.Items.Local);
+        Assert.False(imported.Metadata.IsLazy);
+        Assert.Empty(imported.Metadata.PendingParts);
+        Assert.Equal(3, imported.Metadata.FileParts.Length);
+        Assert.Null(item.LastHealthCheck);
+    }
+
     private static DavDatabaseContext CreateContext() => new(
         new DbContextOptionsBuilder<DavDatabaseContext>().UseSqlite("Data Source=:memory:").Options);
 
