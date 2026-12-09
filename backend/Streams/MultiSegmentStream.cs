@@ -298,12 +298,23 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
             var allSegmentIds = _segmentIds.ToArray();
             var index = 0;
             var fullBatchSize = Math.Max(2, depth);
+            var isSmallBoundedRange = _maxBytesToRead is { } rangeLimit
+                && _expectedSegmentSize > 0
+                && rangeLimit <= _readAheadTargetBytes;
             var producedBudgetBytes = 0L;
 
             while (index < allSegmentIds.Length)
             {
-                if (_maxBytesToRead is { } limit && producedBudgetBytes >= limit)
+                if (isSmallBoundedRange && _maxBytesToRead is { } limit && producedBudgetBytes >= limit)
                     break;
+
+                if (!isSmallBoundedRange && _bufferedArticleCapacity > StartupInitialWindow)
+                {
+                    if (index >= StartupInitialWindow && Volatile.Read(ref _consumedSegments) == 0)
+                        await _firstSegmentConsumed.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    if (index >= 1 + StartupSecondWindow && Volatile.Read(ref _consumedSegments) < 2)
+                        await _secondSegmentConsumed.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
 
                 // Wait for channel space BEFORE opening a pipelined batch so a
                 // paused viewer or fast download does not pin an exclusive NNTP
@@ -332,9 +343,16 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
                 var batchCount = _bufferedArticleCapacity >= 4
                     ? Math.Min(remaining, Math.Min(fullBatchSize, Math.Max(targetBatch, _bufferedArticleCapacity - _streamTasks.Reader.Count)))
                     : Math.Min(remaining, fullBatchSize);
-                if (_maxBytesToRead is { } rangeLimit && _expectedSegmentSize > 0)
+                if (!isSmallBoundedRange && _bufferedArticleCapacity > StartupInitialWindow)
                 {
-                    var remainingBytes = Math.Max(1L, rangeLimit - producedBudgetBytes);
+                    if (Volatile.Read(ref _consumedSegments) == 0 && index < StartupInitialWindow)
+                        batchCount = Math.Min(batchCount, StartupInitialWindow - index);
+                    else if (Volatile.Read(ref _consumedSegments) < 2 && index < 1 + StartupSecondWindow)
+                        batchCount = Math.Min(batchCount, (1 + StartupSecondWindow) - index);
+                }
+                if (isSmallBoundedRange && _maxBytesToRead is { } boundedLimit && _expectedSegmentSize > 0)
+                {
+                    var remainingBytes = Math.Max(1L, boundedLimit - producedBudgetBytes);
                     var neededSegments = NzbFileStream.CalculateBufferedArticleCapacity(
                         remainingBytes, _expectedSegmentSize);
                     batchCount = Math.Min(batchCount, Math.Max(1, neededSegments));
@@ -348,7 +366,7 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
                 _playbackDiagnostics?.UpstreamOperationStarted();
                 try
                 {
-                    List<Task<Stream>>? batchTasks = _maxBytesToRead.HasValue ? new List<Task<Stream>>(batch.Length) : null;
+                    List<Task<Stream>>? batchTasks = isSmallBoundedRange ? new List<Task<Stream>>(batch.Length) : null;
                     await foreach (var result in _usenetClient.DecodedBodiesPipelinedAsync(batch, depth, cancellationToken)
                                        .WithCancellation(cancellationToken).ConfigureAwait(false))
                     {

@@ -10,6 +10,8 @@ namespace NzbWebDAV.Streams;
 
 public class DavMultipartFileStream : Stream, IPlaybackRangeHintStream
 {
+    private const long DeferredPreWarmThresholdBytes = 1024 * 1024;
+
     private readonly DavMultipartFile _mpf;
     private readonly INntpClient _usenetClient;
     private readonly long _readAheadBytes;
@@ -22,6 +24,7 @@ public class DavMultipartFileStream : Stream, IPlaybackRangeHintStream
     private Stream? _currentPartStream;
     private long _currentPartRemaining;
     private bool _currentPartIsPadding;
+    private int _preWarmStarted;
     private bool _disposed;
 
     public DavMultipartFileStream(
@@ -36,19 +39,60 @@ public class DavMultipartFileStream : Stream, IPlaybackRangeHintStream
         _resolver = resolver;
         _length = ComputeLength(mpf.Metadata);
 
-        if (_resolver != null
-            && _mpf.Metadata.IsLazy
-            && (_mpf.Metadata.PendingParts?.Length ?? 0) > 0)
+        if (_resolver != null && ShouldPreWarmImmediately(_mpf.Metadata))
+            TryStartPreWarm();
+    }
+
+    internal static bool ShouldPreWarmImmediately(DavMultipartFile.Meta meta)
+    {
+        if (!meta.IsLazy || meta.PendingParts is not { Length: > 0 } pending)
+            return false;
+        // Cached prefixes parse in memory with zero NNTP I/O, so warming in the
+        // constructor is free. Deferred volumes (HeaderPrefix == null) require
+        // NNTP BODY fetches; deferring background pre-warm until sequential reads
+        // are underway prevents startup probes and high-priority tail seeks
+        // (MKV Cues / MP4 moov) from contending with or coalescing onto
+        // Low-priority pre-warm work.
+        foreach (var part in pending)
         {
-            // Fire-and-forget: resolve every trailing volume's header in the
-            // BACKGROUND so reads never block on it. Suppress ExecutionContext
-            // flow so request-scoped AsyncLocals (PlaybackDiagnosticContext,
-            // ProviderUsageTracker, ReadSessionScope) never leak into background
-            // pre-warming.
-            using (ExecutionContext.SuppressFlow())
-            {
-                _ = Task.Run(PreWarmAsync);
-            }
+            if (part.HeaderPrefix is not { Length: > 0 })
+                return false;
+        }
+        return true;
+    }
+
+    private bool ShouldStartDeferredPreWarm()
+    {
+        if (_readBudgetBytes is { } remaining && remaining <= 0)
+            return false;
+        if (_position >= DeferredPreWarmThresholdBytes)
+            return true;
+        var firstPartLen = _mpf.Metadata.FileParts is { Length: > 0 } parts
+            ? parts[0].FilePartByteRange.Count
+            : 0L;
+        return firstPartLen > 0
+            && firstPartLen < DeferredPreWarmThresholdBytes * 2
+            && _position > 0
+            && (_readBudgetBytes is null || _readBudgetBytes.Value + _position >= firstPartLen);
+    }
+
+    private void TryStartPreWarm()
+    {
+        if (_resolver == null
+            || !_mpf.Metadata.IsLazy
+            || (_mpf.Metadata.PendingParts?.Length ?? 0) == 0)
+            return;
+        if (Interlocked.Exchange(ref _preWarmStarted, 1) != 0)
+            return;
+
+        // Fire-and-forget: resolve every trailing volume's header in the
+        // BACKGROUND so reads never block on it. Suppress ExecutionContext
+        // flow so request-scoped AsyncLocals (PlaybackDiagnosticContext,
+        // ProviderUsageTracker, ReadSessionScope) never leak into background
+        // pre-warming.
+        using (ExecutionContext.SuppressFlow())
+        {
+            _ = Task.Run(PreWarmAsync);
         }
     }
 
@@ -114,6 +158,13 @@ public class DavMultipartFileStream : Stream, IPlaybackRangeHintStream
                 _currentPartRemaining -= read;
                 if (_readBudgetBytes.HasValue)
                     _readBudgetBytes = Math.Max(0L, _readBudgetBytes.Value - read);
+                if (_resolver != null
+                    && _mpf.Metadata.IsLazy
+                    && Volatile.Read(ref _preWarmStarted) == 0
+                    && ShouldStartDeferredPreWarm())
+                {
+                    TryStartPreWarm();
+                }
                 if (_currentPartRemaining == 0)
                     await CloseCurrentPartAsync(advancePart: true).ConfigureAwait(false);
                 return read;

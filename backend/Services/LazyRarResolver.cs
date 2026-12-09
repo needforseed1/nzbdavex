@@ -23,10 +23,13 @@ namespace NzbWebDAV.Services;
 public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager configManager) : IDisposable
 {
     private const int MaxConcurrentPasswordedHeaderParses = 1;
+    private const int MaxConcurrentPasswordedNetworkFetches = 8;
     private const int MaxConcurrentPasswordedNetworkHeaderParses = 2;
     private static readonly TimeSpan SharedResolutionTimeout = TimeSpan.FromSeconds(90);
 
     private readonly LazyRarResolutionCache _resolutionCache = new();
+    private readonly SemaphoreSlim _passwordedCpuHeaderParses =
+        new(MaxConcurrentPasswordedHeaderParses);
     private readonly SemaphoreSlim _passwordedNetworkHeaderParses =
         new(MaxConcurrentPasswordedNetworkHeaderParses);
 
@@ -95,12 +98,16 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
                 var partsToResolve = new DavMultipartFile.PendingPart[count];
                 Array.Copy(pending, partsToResolve, count);
 
-                // Preserve configured fan-out for ordinary RARs. Passworded RAR
-                // headers can perform CPU-heavy key derivation for every volume,
-                // so keep that path from saturating the host and provider pools.
+                // Preserve configured fan-out for ordinary RARs. For passworded RARs
+                // with cached prefixes, keep CPU KDF work serialized; when trailing
+                // volumes were deferred (no cached prefix), allow bounded parallel
+                // NNTP prefix fetches while _passwordedCpuHeaderParses keeps CPU
+                // header decryption capped to a single slot.
+                var hasNetworkFetches = partsToResolve.Any(p => p.HeaderPrefix is not { Length: > 0 });
                 var maxConcurrency = GetResolutionConcurrency(
                     configManager.GetMaxDownloadConnections(),
-                    meta.ArchivePassword);
+                    meta.ArchivePassword,
+                    hasNetworkFetches);
                 using var semaphore = new SemaphoreSlim(maxConcurrency);
                 using var batchCts = ContextualCancellationTokenSource.CreateLinkedTokenSource(ct);
                 var batchToken = batchCts.Token;
@@ -170,11 +177,18 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
 
     internal static int GetResolutionConcurrency(
         int configuredConcurrency,
-        string? archivePassword)
+        string? archivePassword) =>
+        GetResolutionConcurrency(configuredConcurrency, archivePassword, hasNetworkFetches: false);
+
+    internal static int GetResolutionConcurrency(
+        int configuredConcurrency,
+        string? archivePassword,
+        bool hasNetworkFetches)
     {
         var concurrency = Math.Max(1, configuredConcurrency);
-        return archivePassword is null
-            ? concurrency
+        if (archivePassword is null) return concurrency;
+        return hasNetworkFetches
+            ? Math.Min(concurrency, MaxConcurrentPasswordedNetworkFetches)
             : Math.Min(concurrency, MaxConcurrentPasswordedHeaderParses);
     }
 
@@ -300,6 +314,52 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
             }
         }
 
+        if (match is null && meta.ArchivePassword is not null && pending.HeaderPrefix is not { Length: > 0 })
+        {
+            // Deferred passworded volume: fetch only the 16 KB header prefix over
+            // NNTP in parallel, then serialize the CPU header decryption behind
+            // _passwordedCpuHeaderParses so network RTTs overlap without spiking CPU.
+            byte[]? fetchedPrefix = null;
+            try
+            {
+                using var networkTiming = metrics?.NetworkHeader();
+                using var discardZeroFill = new PlaybackZeroFillScope(discard: true);
+                fetchedPrefix = await FetchHeaderPrefixAsync(pending.SegmentIds[0], ct).ConfigureAwait(false);
+            }
+            catch (Exception e) when (!e.IsCancellationException())
+            {
+                Log.Debug(e,
+                    "Network prefix fetch failed for lazy RAR {Id}; falling back to full volume stream.",
+                    mpf.Id);
+            }
+
+            if (fetchedPrefix is { Length: > 0 })
+            {
+                await _passwordedCpuHeaderParses.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    await using var prefixStream = new LongSeekablePrefixStream(fetchedPrefix);
+                    match = await FindContinuationHeaderAsync(
+                        prefixStream,
+                        meta.ArchivePassword,
+                        pathInArchive,
+                        rar3DerivedKeyCache,
+                        rar5DerivedKeyCache,
+                        ct).ConfigureAwait(false);
+                }
+                catch (Exception e) when (!e.IsCancellationException())
+                {
+                    Log.Debug(e,
+                        "Fetched 16 KB lazy RAR header prefix was insufficient for {Id}; retrying full volume stream.",
+                        mpf.Id);
+                }
+                finally
+                {
+                    _passwordedCpuHeaderParses.Release();
+                }
+            }
+        }
+
         if (match is null)
         {
             var gateNetworkParse = meta.ArchivePassword is not null;
@@ -383,6 +443,27 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
             SegmentIdByteRange = LongRange.FromStartAndSize(0, volumeSize),
             FilePartByteRange = LongRange.FromStartAndSize(dataStart, dataSize),
         };
+    }
+
+    private async Task<byte[]?> FetchHeaderPrefixAsync(string firstSegmentId, CancellationToken ct)
+    {
+        var response = await usenetClient.DecodedBodyAsync(firstSegmentId, ct).ConfigureAwait(false);
+        if (response.Stream is null) return null;
+
+        await using var bodyStream = response.Stream;
+        var buffer = new byte[CachedRarHeaderParser.MaximumPrefixLength];
+        var totalRead = 0;
+        while (totalRead < buffer.Length)
+        {
+            var read = await bodyStream
+                .ReadAsync(buffer.AsMemory(totalRead, buffer.Length - totalRead), ct)
+                .ConfigureAwait(false);
+            if (read == 0) break;
+            totalRead += read;
+        }
+
+        if (totalRead == 0) return null;
+        return totalRead == buffer.Length ? buffer : buffer.AsSpan(0, totalRead).ToArray();
     }
 
     private static Task<IRarHeader?> FindContinuationHeaderAsync(
@@ -569,6 +650,7 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
     public void Dispose()
     {
         _resolutionCache.Dispose();
+        _passwordedCpuHeaderParses.Dispose();
         _passwordedNetworkHeaderParses.Dispose();
         foreach (var kv in _persistors)
         {

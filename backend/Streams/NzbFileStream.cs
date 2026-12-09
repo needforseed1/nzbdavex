@@ -427,11 +427,18 @@ public class NzbFileStream(
                 if (minIndex >= maxIndex) return Fallback();
 
                 int next;
-                if (header.PartSize > 0)
+                // The final segment is usually a short tail; dividing a backward miss
+                // by its tiny PartSize would overshoot by several segments. Its PartOffset
+                // is the exact cumulative size of segments 0..index-1, so start / index
+                // gives the exact preceding uniform stride.
+                var stride = index == fileSegmentIds.Length - 1 && index > 0 && start > 0
+                    ? Math.Max(1L, start / index)
+                    : header.PartSize;
+                if (stride > 0)
                 {
                     var delta = rangeStart < start
-                        ? -Math.Max(1L, (start - rangeStart + header.PartSize - 1) / header.PartSize)
-                        : Math.Max(1L, (rangeStart - end) / header.PartSize + 1);
+                        ? -Math.Max(1L, (start - rangeStart + stride - 1) / stride)
+                        : Math.Max(1L, (rangeStart - end) / stride + 1);
                     next = (int)Math.Clamp(index + delta, minIndex, maxIndex - 1);
                 }
                 else
@@ -516,14 +523,32 @@ public class NzbFileStream(
     private long? TryGetUniformPartSizeHint()
     {
         if (fileSegmentIds.Length <= 1) return null;
-        return UniformPartSizeHints.TryGetValue(fileSegmentIds, out var hint) && hint.Value > 0
-            ? hint.Value
-            : null;
+        if (UniformPartSizeHints.TryGetValue(fileSegmentIds, out var hint) && hint.Value > 0)
+            return hint.Value;
+        if (usenetClient is IHotSegmentCacheSeeder seeder
+            && seeder.TryGetCachedHeader(fileSegmentIds[0], out var firstHeader)
+            && firstHeader is { PartOffset: 0, PartSize: > 0 })
+        {
+            return firstHeader.PartSize;
+        }
+        return null;
     }
 
     private void RecordUniformPartSizeHint(int index, UsenetYencHeader header)
     {
-        if (fileSegmentIds.Length <= 1 || index <= 0 || index >= fileSegmentIds.Length - 1) return;
+        if (fileSegmentIds.Length <= 1) return;
+        if (index == 0)
+        {
+            if (header.PartOffset == 0 && header.PartSize > 0)
+                UniformPartSizeHints.AddOrUpdate(fileSegmentIds, new StrongBox<long>(header.PartSize));
+            return;
+        }
+        if (index == fileSegmentIds.Length - 1)
+        {
+            if (header.PartOffset > 0 && header.PartOffset % index == 0)
+                UniformPartSizeHints.AddOrUpdate(fileSegmentIds, new StrongBox<long>(header.PartOffset / index));
+            return;
+        }
         if (header.PartSize <= 0 || header.PartOffset != (long)index * header.PartSize) return;
         UniformPartSizeHints.AddOrUpdate(fileSegmentIds, new StrongBox<long>(header.PartSize));
     }

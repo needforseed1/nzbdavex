@@ -63,15 +63,17 @@ public class BlobStore
 
     public static async Task WriteBlob<T>(Guid id, T blob)
     {
-        await WriteBlobFile(GetBlobPath(id), async fileStream =>
-        {
-            await using var compressionStream = new CompressionStream(
-                fileStream,
-                CompressionLevel,
-                leaveOpen: true);
-            await MemoryPackSerializer.SerializeAsync(compressionStream, blob);
-        });
-        InvalidateMetadataCache(id);
+        await WriteBlobFile(
+            GetBlobPath(id),
+            async fileStream =>
+            {
+                await using var compressionStream = new CompressionStream(
+                    fileStream,
+                    CompressionLevel,
+                    leaveOpen: true);
+                await MemoryPackSerializer.SerializeAsync(compressionStream, blob);
+            },
+            onMovedLocked: () => UpdateMetadataCacheLocked(id, blob));
     }
 
     /// <summary>
@@ -100,7 +102,7 @@ public class BlobStore
             {
                 if (!File.Exists(blobPath)) return false;
                 File.Move(temporaryPath, blobPath, overwrite: true);
-                MetadataCache.Remove(id);
+                UpdateMetadataCacheLocked(id, blob);
                 return true;
             }
         }
@@ -110,7 +112,7 @@ public class BlobStore
         }
     }
 
-    private static async Task WriteBlobFile(string blobPath, Func<Stream, Task> writeAsync)
+    private static async Task WriteBlobFile(string blobPath, Func<Stream, Task> writeAsync, Action? onMovedLocked = null)
     {
         var fileStream = OpenTemporaryBlobWrite(blobPath, out var temporaryPath);
         try
@@ -128,6 +130,7 @@ public class BlobStore
             lock (LockObj)
             {
                 File.Move(temporaryPath, blobPath, overwrite: true);
+                onMovedLocked?.Invoke();
             }
         }
         finally
@@ -187,6 +190,23 @@ public class BlobStore
         DavMultipartFile mpf => !mpf.Metadata.IsLazy,
         _ => false,
     };
+
+    private static void UpdateMetadataCacheLocked<T>(Guid id, T blob)
+    {
+        if (blob is not null && IsCacheableMetadata(blob))
+        {
+            MetadataCache.Set(id, blob, new MemoryCacheEntryOptions
+            {
+                SlidingExpiration = MetadataCacheSlidingExpiration,
+                AbsoluteExpirationRelativeToNow = MetadataCacheAbsoluteExpiration,
+                Size = 1,
+            });
+        }
+        else
+        {
+            MetadataCache.Remove(id);
+        }
+    }
 
     private static void InvalidateMetadataCache(Guid id)
     {

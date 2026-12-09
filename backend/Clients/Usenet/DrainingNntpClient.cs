@@ -354,6 +354,16 @@ internal sealed class DrainingNntpClient : NntpClient, IQueueConnectionWarmer, I
         return lease.Client is IHotSegmentCacheSeeder seeder && seeder.Contains(segmentId);
     }
 
+    public bool TryGetCachedHeader(string segmentId, out UsenetYencHeader? header)
+    {
+        using var lease = Acquire();
+        if (lease.Client is IHotSegmentCacheSeeder seeder)
+            return seeder.TryGetCachedHeader(segmentId, out header);
+
+        header = null;
+        return false;
+    }
+
     public void Seed(string segmentId, UsenetYencHeader header, byte[] decodedBytes)
     {
         using var lease = Acquire();

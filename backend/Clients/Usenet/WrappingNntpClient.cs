@@ -166,6 +166,15 @@ public class WrappingNntpClient(INntpClient usenetClient) : NntpClient, IQueueCo
     public virtual bool Contains(string segmentId) =>
         _usenetClient is IHotSegmentCacheSeeder seeder && seeder.Contains(segmentId);
 
+    public virtual bool TryGetCachedHeader(string segmentId, out UsenetYencHeader? header)
+    {
+        if (_usenetClient is IHotSegmentCacheSeeder seeder)
+            return seeder.TryGetCachedHeader(segmentId, out header);
+
+        header = null;
+        return false;
+    }
+
     public virtual void Seed(string segmentId, UsenetYencHeader header, byte[] decodedBytes)
     {
         if (_usenetClient is IHotSegmentCacheSeeder seeder)

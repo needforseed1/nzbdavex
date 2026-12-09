@@ -156,6 +156,107 @@ public class PlaybackStartOptimizationTests
     }
 
     [Fact]
+    public async Task FastSeekTailOnShortFinalSegmentDoesNotOvershoot()
+    {
+        // 269 full 768 KB segments + 1 short 50 KB tail segment (common MKV shape).
+        // Seeking to EOF - 256 KB (inside segment 268) initially guesses segment 269
+        // because fileSize / 270 < 768,000; dividing by the 50 KB tail PartSize used
+        // to overshoot backwards to 264. Using start / index must jump straight to 268.
+        const int fullSize = 768_000;
+        const int tailSize = 50_000;
+        var ranges = new List<(long Start, long Size)>(270);
+        long cursor = 0;
+        for (var i = 0; i < 269; i++) { ranges.Add((cursor, fullSize)); cursor += fullSize; }
+        ranges.Add((cursor, tailSize));
+        cursor += tailSize;
+
+        var targetOffset = cursor - 256_000;
+        var client = new VariableGridClient(ranges);
+        await using var stream = new NzbFileStream(client.Ids, cursor, client, readAheadBytes: 0);
+        stream.Seek(targetOffset, SeekOrigin.Begin);
+        stream.SetReadBudget(64);
+
+        var buf = new byte[64];
+        await stream.ReadExactlyAsync(buf);
+
+        Assert.Equal(Expected(targetOffset, 64), buf);
+        Assert.Empty(client.HeaderProbes);
+        Assert.Equal(["269", "268"], client.BodyRequests.ToArray());
+    }
+
+    [Fact]
+    public async Task FastSeekUsesHotCachedFirstSegmentHeaderForSingleShotTailHit()
+    {
+        const int fullSize = 768_000;
+        const int tailSize = 50_000;
+        var ranges = new List<(long Start, long Size)>(270);
+        long cursor = 0;
+        for (var i = 0; i < 269; i++) { ranges.Add((cursor, fullSize)); cursor += fullSize; }
+        ranges.Add((cursor, tailSize));
+        cursor += tailSize;
+
+        var inner = new VariableGridClient(ranges);
+        using var hotCache = new HotSegmentCacheNntpClient(inner, maxBytes: 4 * 1024 * 1024);
+        hotCache.Seed(
+            inner.Ids[0],
+            new UsenetYencHeader
+            {
+                FileName = "movie.mkv",
+                FileSize = cursor,
+                PartOffset = 0,
+                PartSize = fullSize,
+                PartNumber = 1,
+                TotalParts = ranges.Count,
+                LineLength = 128,
+            },
+            Expected(0, fullSize));
+
+        using var highCts = ContextualCancellationTokenSource.CreateLinkedTokenSource(CancellationToken.None);
+        highCts.SetContext(new DownloadPriorityContext { Priority = SemaphorePriority.High });
+
+        var targetOffset = cursor - 256_000;
+        await using var stream = new NzbFileStream(inner.Ids, cursor, hotCache, readAheadBytes: 0);
+        stream.Seek(targetOffset, SeekOrigin.Begin);
+        stream.SetReadBudget(64);
+
+        var buf = new byte[64];
+        await stream.ReadExactlyAsync(buf, highCts.Token);
+
+        Assert.Equal(Expected(targetOffset, 64), buf);
+        Assert.Empty(inner.HeaderProbes);
+        Assert.Equal(["268"], inner.BodyRequests.ToArray());
+    }
+
+    [Fact]
+    public async Task PipelinedOpenEndedStreamRampsInitialBatchUntilFirstSegmentConsumed()
+    {
+        const int segSize = 512;
+        var client = new PipelinedCountingGridClient(segmentCount: 16, segmentSize: segSize, pipeliningDepth: 8);
+        // Mirrors GetWebdavItemController / GetAndHeadHandlerPatch calling SetReadBudget(fileSize)
+        // on open-ended streams where fileSize > readAheadBytes.
+        await using var stream = new NzbFileStream(client.Ids, client.FileSize, client, readAheadBytes: 12 * segSize);
+        stream.SetReadBudget(client.FileSize);
+
+        var firstChunk = new byte[64];
+        await stream.ReadExactlyAsync(firstChunk);
+        await Task.Delay(50);
+
+        // Before segment 0 finishes draining, only the initial 3-segment startup batch should run.
+        Assert.Equal(3, client.BodyRequests.Count);
+        Assert.Equal(Expected(0, 64), firstChunk);
+
+        // Consuming segment 0 unlocks the second ramp window without blocking on batchTasks.
+        var restOfFirst = new byte[segSize - 64];
+        await stream.ReadExactlyAsync(restOfFirst);
+        var nextByte = new byte[1];
+        await stream.ReadExactlyAsync(nextByte);
+        await Task.Delay(50);
+
+        Assert.True(client.BodyRequests.Count > 3 && client.BodyRequests.Count <= 9,
+            $"Expected ramped pipelined batch count in (3..9], saw {client.BodyRequests.Count}.");
+    }
+
+    [Fact]
     public async Task PlaybackFastVerifierPreservesHighPriorityContext()
     {
         var recorder = new PriorityRecordingStatClient();
@@ -409,6 +510,13 @@ public class PlaybackStartOptimizationTests
         public override Task<UsenetDecodedBodyResponse> DecodedBodyAsync(
             SegmentId id, UsenetExclusiveConnection connection, CancellationToken ct) => DecodedBodyAsync(id, ct);
 
+        public override Task<UsenetDecodedBodyResponse> DecodedBodyAsync(
+            SegmentId id, Action<ArticleBodyResult>? onConnectionReadyAgain, CancellationToken ct)
+        {
+            onConnectionReadyAgain?.Invoke(ArticleBodyResult.Retrieved);
+            return DecodedBodyAsync(id, ct);
+        }
+
         public override Task<UsenetDecodedBodyResponse> DecodedBodyAsync(SegmentId id, CancellationToken ct)
         {
             BodyRequests.Enqueue(id.ToString());
@@ -465,6 +573,47 @@ public class PlaybackStartOptimizationTests
         public override Task<UsenetDecodedArticleResponse> DecodedArticleAsync(SegmentId segmentId, CancellationToken ct) => throw new NotSupportedException();
         public override Task<UsenetDecodedArticleResponse> DecodedArticleAsync(SegmentId segmentId, Action<ArticleBodyResult>? cb, CancellationToken ct) => throw new NotSupportedException();
         public override Task<UsenetDateResponse> DateAsync(CancellationToken ct) => throw new NotSupportedException();
+        public override void Dispose() { }
+    }
+
+    private sealed class PipelinedCountingGridClient(int segmentCount, int segmentSize, int pipeliningDepth)
+        : WrappingNntpClient(null!)
+    {
+        public string[] Ids { get; } = Enumerable.Range(0, segmentCount).Select(i => i.ToString()).ToArray();
+        public long FileSize => (long)segmentCount * segmentSize;
+        public ConcurrentQueue<string> BodyRequests { get; } = new();
+        public override int PipeliningDepth => pipeliningDepth;
+
+        public override async IAsyncEnumerable<PipelinedBodyResult> DecodedBodiesPipelinedAsync(
+            IReadOnlyList<string> segmentIds,
+            int depth,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+        {
+            foreach (var id in segmentIds)
+            {
+                ct.ThrowIfCancellationRequested();
+                BodyRequests.Enqueue(id);
+                var index = int.Parse(id);
+                var header = new UsenetYencHeader
+                {
+                    FileName = "movie.mkv",
+                    FileSize = FileSize,
+                    PartOffset = (long)index * segmentSize,
+                    PartSize = segmentSize,
+                    PartNumber = index + 1,
+                    TotalParts = segmentCount,
+                    LineLength = 128,
+                };
+                yield return new PipelinedBodyResult
+                {
+                    SegmentId = id,
+                    Found = true,
+                    Stream = new CachedYencStream(header, new MemoryStream(Expected(header.PartOffset, segmentSize))),
+                };
+                await Task.Yield();
+            }
+        }
+
         public override void Dispose() { }
     }
 }

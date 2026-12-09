@@ -1,6 +1,7 @@
 using NzbWebDAV.Database.Models;
 using NzbWebDAV.Models;
 using NzbWebDAV.Services;
+using NzbWebDAV.Streams;
 
 namespace NzbWebDAV.Tests.Services;
 
@@ -18,6 +19,59 @@ public class LazyRarResolverTests
     {
         Assert.Equal(expected,
             LazyRarResolver.GetResolutionConcurrency(configuredConcurrency, archivePassword));
+    }
+
+    [Theory]
+    [InlineData(64, "secret", true, 8)]
+    [InlineData(4, "secret", true, 4)]
+    [InlineData(64, "secret", false, 1)]
+    [InlineData(64, null, true, 64)]
+    public void PasswordedDeferredRarAllowsBoundedParallelNetworkFetchesWhileKeepingCachedCpuSerial(
+        int configuredConcurrency,
+        string? archivePassword,
+        bool hasNetworkFetches,
+        int expected)
+    {
+        Assert.Equal(expected,
+            LazyRarResolver.GetResolutionConcurrency(configuredConcurrency, archivePassword, hasNetworkFetches));
+    }
+
+    [Fact]
+    public void DavMultipartFileStreamPreWarmsImmediatelyOnlyWhenAllPrefixesAreCached()
+    {
+        var cachedMeta = new DavMultipartFile.Meta
+        {
+            IsLazy = true,
+            FileParts = [FilePart("seg-0")],
+            PendingParts =
+            [
+                new DavMultipartFile.PendingPart
+                {
+                    SegmentIds = ["seg-1"],
+                    SegmentIdByteRange = LongRange.FromStartAndSize(0, 100),
+                    EstimatedDataSize = 80,
+                    HeaderPrefix = [0x52, 0x61, 0x72, 0x21],
+                },
+            ],
+        };
+        var deferredMeta = new DavMultipartFile.Meta
+        {
+            IsLazy = true,
+            FileParts = [FilePart("seg-0")],
+            PendingParts =
+            [
+                new DavMultipartFile.PendingPart
+                {
+                    SegmentIds = ["seg-1"],
+                    SegmentIdByteRange = LongRange.FromStartAndSize(0, 100),
+                    EstimatedDataSize = 80,
+                    HeaderPrefix = null,
+                },
+            ],
+        };
+
+        Assert.True(DavMultipartFileStream.ShouldPreWarmImmediately(cachedMeta));
+        Assert.False(DavMultipartFileStream.ShouldPreWarmImmediately(deferredMeta));
     }
 
     [Fact]

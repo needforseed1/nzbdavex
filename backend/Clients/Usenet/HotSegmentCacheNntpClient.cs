@@ -16,6 +16,7 @@ public interface IHotSegmentCacheSeeder
 {
     long MaxEntryBytes { get; }
     bool Contains(string segmentId);
+    bool TryGetCachedHeader(string segmentId, out UsenetYencHeader? header);
     void Seed(string segmentId, UsenetYencHeader header, byte[] decodedBytes);
 }
 
@@ -188,6 +189,20 @@ public sealed class HotSegmentCacheNntpClient : WrappingNntpClient, IHotSegmentC
 
     public override bool Contains(string segmentId) =>
         !string.IsNullOrEmpty(segmentId) && _cache.TryGetValue(segmentId, out _);
+
+    public override bool TryGetCachedHeader(string segmentId, out UsenetYencHeader? header)
+    {
+        if (!string.IsNullOrEmpty(segmentId)
+            && _cache.TryGetValue(segmentId, out CachedSegment? entry)
+            && entry is not null)
+        {
+            header = entry.Header;
+            return true;
+        }
+
+        header = null;
+        return false;
+    }
 
     public override void Seed(string segmentId, UsenetYencHeader header, byte[] decodedBytes)
     {
