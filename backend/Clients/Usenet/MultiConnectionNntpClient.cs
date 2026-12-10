@@ -262,6 +262,13 @@ public class MultiConnectionNntpClient(
             connectionPool.CloseIdleConnections();
     }
 
+    public override IDisposable SuspendIdlePrewarming(string? targetHost = null)
+    {
+        if (targetHost == null || string.Equals(targetHost, Host, StringComparison.OrdinalIgnoreCase))
+            return connectionPool.SuspendPrewarming(0, out _);
+        return base.SuspendIdlePrewarming(targetHost);
+    }
+
     public override Task<UsenetDecodedBodyResponse> DecodedBodyAsync
     (
         SegmentId segmentId,

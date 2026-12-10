@@ -17,6 +17,15 @@ public class BenchmarkCorpusProviderTests
         Assert.Equal(["large-1", "shared", "large-2", "large-3"], selected);
     }
 
+    [Fact]
+    public void StartupCorpusPreservesSequentialOrderAndDeduplicates()
+    {
+        var selected = BenchmarkCorpusProvider.SelectStartupSegments(
+            ["seg-1", " ", "seg-2", "seg-1", "seg-3", "seg-4"], 3);
+
+        Assert.Equal(["seg-1", "seg-2", "seg-3"], selected);
+    }
+
     private static NzbFile File(string subject, params string[] ids)
     {
         var file = new NzbFile { Subject = subject };

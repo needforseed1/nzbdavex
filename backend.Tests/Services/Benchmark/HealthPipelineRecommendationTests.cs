@@ -42,6 +42,19 @@ public class HealthPipelineRecommendationTests
         Assert.Null(HealthPipelineRecommendation.Select(points));
     }
 
+    [Fact]
+    public void ReturnsNullWhenOnlyNonPipelinedDepth1WasReliable()
+    {
+        var points = new[]
+        {
+            Point(1, 20, reliable: true),
+            Point(4, 0, reliable: false),
+            Point(8, 0, reliable: false),
+        };
+
+        Assert.Null(HealthPipelineRecommendation.Select(points));
+    }
+
     private static BenchmarkHealthPipeliningPoint Point(int depth, double rate, bool reliable) => new()
     {
         Depth = depth,

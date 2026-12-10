@@ -18,30 +18,28 @@ public class BenchmarkUsenetConnectionRequest
 
     public BenchmarkIntensity Intensity { get; init; }
 
-    /// <summary>When true, stop after finding the provider's connection-count recommendation.</summary>
-    public bool ConnectionsOnly { get; init; }
+    public BenchmarkMode Mode { get; init; }
 
-    /// <summary>When true, skip the connection sweep and only tune pipelining depth.</summary>
-    public bool PipeliningOnly { get; init; }
-
-    /// <summary>When true, skip throughput and measure first-buffer playback startup behavior.</summary>
-    public bool StartupOnly { get; init; }
-
-    /// <summary>When true, benchmark repeated pipelined STAT health-check batches.</summary>
-    public bool HealthOnly { get; init; }
+    public bool IsMetered { get; init; }
 
     public ProviderType Type { get; init; }
 
     public BenchmarkUsenetConnectionRequest(HttpContext context)
     {
-        Host = context.Request.Form["host"].FirstOrDefault()
-               ?? throw new BadHttpRequestException("Usenet host is required");
+        var rawHost = context.Request.Form["host"].FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(rawHost))
+            throw new BadHttpRequestException("Usenet host is required");
+        Host = rawHost.Trim();
 
-        User = context.Request.Form["user"].FirstOrDefault()
-               ?? throw new BadHttpRequestException("Usenet user is required");
+        var rawUser = context.Request.Form["user"].FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(rawUser))
+            throw new BadHttpRequestException("Usenet user is required");
+        User = rawUser.Trim();
 
-        Pass = context.Request.Form["pass"].FirstOrDefault()
-               ?? throw new BadHttpRequestException("Usenet pass is required");
+        var rawPass = context.Request.Form["pass"].FirstOrDefault();
+        if (string.IsNullOrEmpty(rawPass))
+            throw new BadHttpRequestException("Usenet pass is required");
+        Pass = rawPass;
 
         var port = context.Request.Form["port"].FirstOrDefault()
                    ?? throw new BadHttpRequestException("Usenet port is required");
@@ -49,9 +47,9 @@ public class BenchmarkUsenetConnectionRequest
         var useSsl = context.Request.Form["use-ssl"].FirstOrDefault()
                      ?? throw new BadHttpRequestException("Usenet use-ssl is required");
 
-        Port = !int.TryParse(port, out var portValue)
-            ? throw new BadHttpRequestException("Invalid usenet port")
-            : portValue;
+        if (!int.TryParse(port, out var portValue) || portValue is < 1 or > 65_535)
+            throw new BadHttpRequestException("Usenet port must be between 1 and 65535");
+        Port = portValue;
 
         UseSsl = !bool.TryParse(useSsl, out var useSslValue)
             ? throw new BadHttpRequestException("Invalid use-ssl value")
@@ -66,22 +64,38 @@ public class BenchmarkUsenetConnectionRequest
             ? BenchmarkIntensity.Thorough
             : BenchmarkIntensity.Quick;
 
-        var pipeliningOnly = context.Request.Form["pipelining-only"].FirstOrDefault();
-        PipeliningOnly = bool.TryParse(pipeliningOnly, out var po) && po;
+        Mode = ParseMode(context.Request.Form);
 
-        var connectionsOnly = context.Request.Form["connections-only"].FirstOrDefault();
-        ConnectionsOnly = bool.TryParse(connectionsOnly, out var co) && co;
-
-        var startupOnly = context.Request.Form["startup-only"].FirstOrDefault();
-        StartupOnly = bool.TryParse(startupOnly, out var so) && so;
-
-        var healthOnly = context.Request.Form["health-only"].FirstOrDefault();
-        HealthOnly = bool.TryParse(healthOnly, out var ho) && ho;
+        var isMetered = context.Request.Form["is-metered"].FirstOrDefault();
+        IsMetered = bool.TryParse(isMetered, out var metered) && metered;
 
         var providerType = context.Request.Form["provider-type"].FirstOrDefault();
         Type = int.TryParse(providerType, out var pt) && Enum.IsDefined(typeof(ProviderType), pt)
             ? (ProviderType)pt
             : ProviderType.Pooled;
+    }
+
+    private static BenchmarkMode ParseMode(IFormCollection form)
+    {
+        var explicitMode = form["mode"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(explicitMode))
+        {
+            return explicitMode.Trim().ToLowerInvariant() switch
+            {
+                "speed" => BenchmarkMode.Speed,
+                "startup" => BenchmarkMode.Startup,
+                "health" => BenchmarkMode.Health,
+                _ => throw new BadHttpRequestException($"Invalid benchmark mode: {explicitMode}"),
+            };
+        }
+
+        var healthOnly = bool.TryParse(form["health-only"].FirstOrDefault(), out var ho) && ho;
+        if (healthOnly) return BenchmarkMode.Health;
+
+        var startupOnly = bool.TryParse(form["startup-only"].FirstOrDefault(), out var so) && so;
+        if (startupOnly) return BenchmarkMode.Startup;
+
+        return BenchmarkMode.Speed;
     }
 
     public UsenetProviderConfig.ConnectionDetails ToConnectionDetails()

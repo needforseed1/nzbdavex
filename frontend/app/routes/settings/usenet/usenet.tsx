@@ -38,6 +38,19 @@ import {
 } from "./settings-validation";
 export { isPositiveInteger } from "./settings-validation";
 import { getPlaybackReservableConnections } from "./capacity-policy";
+import {
+    applyBenchmarkAllToProviders,
+    buildBenchmarkAllPlan,
+    flattenBenchmarkAllSteps,
+    formatBenchmarkModeLabel,
+    getProviderDisplayLabel,
+    isProviderMetered,
+    resolveBenchmarkAllApply,
+    type BenchmarkIntensity,
+    type BenchmarkMode,
+    type ProviderBenchmarkOutcome,
+    type ResolvedBenchmarkAllApply,
+} from "./benchmark-all";
 
 const usenetConnectionsTopic = {'cxs': 'state'};
 const benchmarkTopic = {'bench': 'state'};
@@ -100,8 +113,6 @@ type BenchmarkProgress = {
     dataUsedBytes: number;
     sweep: BenchmarkSweepPoint[];
 };
-type BenchmarkIntensity = "quick" | "thorough";
-type BenchmarkMode = "speed" | "startup" | "health";
 
 type UsenetSettingsProps = {
     savedConfig: Record<string, string>
@@ -270,6 +281,23 @@ function getProviderRole(provider: Pick<ConnectionDetails, "Type" | "PrepOnly">)
     return provider.PrepOnly ? "prep" : "primary";
 }
 
+function getProviderRoleLabel(provider: Pick<ConnectionDetails, "Type" | "PrepOnly">): string {
+    switch (getProviderRole(provider)) {
+        case "primary":
+            return "Primary";
+        case "prep":
+            return "Prep only";
+        case "backup-health":
+            return "Backup + health";
+        case "backup":
+            return "Backup only";
+        case "health":
+            return "Health checks only";
+        case "disabled":
+            return "Disabled";
+    }
+}
+
 function getProviderOverviewGroup(provider: Pick<ConnectionDetails, "Type" | "PrepOnly">): ProviderOverviewGroupKey {
     const role = getProviderRole(provider);
     return role === "health" ? "backup-health" : role;
@@ -366,6 +394,8 @@ function SortableItem({ id, disabled, children }: { id: string; disabled: boolea
 export function UsenetSettings({ savedConfig, config, setNewConfig }: UsenetSettingsProps) {
     // state
     const [showModal, setShowModal] = useState(false);
+    const [showBenchmarkAll, setShowBenchmarkAll] = useState(false);
+    const [benchmarkAllRunning, setBenchmarkAllRunning] = useState(false);
     const [editingIndex, setEditingIndex] = useState<number | null>(null);
     const [connections, setConnections] = useState<Record<string, ConnectionCounts>>({});
     const [usage, setUsage] = useState<Record<string, ProviderUsage>>({});
@@ -400,13 +430,30 @@ export function UsenetSettings({ savedConfig, config, setNewConfig }: UsenetSett
         [providerGroups],
     );
     const providersRef = useRef(providerConfig.Providers);
-    const showModalRef = useRef(showModal);
+    const anyModalOpen = showModal || showBenchmarkAll;
+    const showModalRef = useRef(anyModalOpen);
     providersRef.current = providerConfig.Providers;
-    showModalRef.current = showModal;
+    showModalRef.current = anyModalOpen;
+    const hasEnabledProviders = providerConfig.Providers.some(p => p.Type !== ProviderType.Disabled);
 
     useEffect(() => {
         if (advancedState.invalid) setAdvancedOpen(true);
     }, [advancedState.invalid]);
+
+    // Check if a background Benchmark All run is already in progress on the server.
+    useEffect(() => {
+        let disposed = false;
+        async function checkBenchmarkAllStatus() {
+            try {
+                const response = await fetch("/api/benchmark-all");
+                if (!response.ok || disposed) return;
+                const data = await response.json();
+                if (!disposed) setBenchmarkAllRunning(data?.snapshot?.state === "running");
+            } catch { /* best-effort indicator */ }
+        }
+        checkBenchmarkAllStatus();
+        return () => { disposed = true; };
+    }, [showBenchmarkAll]);
 
     // handlers
     const handleAddProvider = useCallback(() => {
@@ -479,6 +526,24 @@ export function UsenetSettings({ savedConfig, config, setNewConfig }: UsenetSett
         });
         handleCloseModal();
     }, [editingIndex, setNewConfig, handleCloseModal]);
+
+    const handleApplyBenchmarkAll = useCallback((resolved: ResolvedBenchmarkAllApply) => {
+        setNewConfig(prev => {
+            const currentProviderConfig = parseProviderConfig(prev["usenet.providers"]);
+            const providers = applyBenchmarkAllToProviders(currentProviderConfig.Providers, resolved);
+            return {
+                ...prev,
+                "usenet.providers": serializeProviderConfig({ ...currentProviderConfig, Providers: providers }),
+                ...(resolved.enablePlaybackPipelining
+                    ? { "usenet.pipelining.playback.enabled": "true" }
+                    : {}),
+                ...(resolved.enableHealthPipelining
+                    ? { "usenet.pipelining.health.enabled": "true" }
+                    : {}),
+            };
+        });
+        setShowBenchmarkAll(false);
+    }, [setNewConfig]);
 
     const handleReorder = useCallback((from: number, to: number) => {
         if (from === to) return;
@@ -554,10 +619,10 @@ export function UsenetSettings({ savedConfig, config, setNewConfig }: UsenetSett
             }
         }
         fetchUsage();
-        if (showModal) return () => { disposed = true; };
+        if (anyModalOpen) return () => { disposed = true; };
         const id = setInterval(fetchUsage, USAGE_POLL_INTERVAL_MS);
         return () => { disposed = true; clearInterval(id); };
-    }, [showModal, providerConfig.Providers.length]);
+    }, [anyModalOpen, providerConfig.Providers.length]);
 
     if (!providerConfigJsonValid) {
         return <div className={styles.container}>
@@ -573,9 +638,16 @@ export function UsenetSettings({ savedConfig, config, setNewConfig }: UsenetSett
             <div className={styles.section}>
                 <div className={styles.sectionHeader}>
                     <div>Usenet Providers</div>
-                    <Button variant="primary" size="sm" onClick={handleAddProvider}>
-                        Add
-                    </Button>
+                    <div className={styles.sectionHeaderActions}>
+                        {hasEnabledProviders && (
+                            <Button variant="secondary" size="sm" onClick={() => setShowBenchmarkAll(true)}>
+                                {benchmarkAllRunning ? "Benchmarking…" : "Benchmark all"}
+                            </Button>
+                        )}
+                        <Button variant="primary" size="sm" onClick={handleAddProvider}>
+                            Add
+                        </Button>
+                    </div>
                 </div>
                 {providerConfig.Providers.length === 0 ? (
                     <p className={styles.alertMessage}>
@@ -827,6 +899,17 @@ export function UsenetSettings({ savedConfig, config, setNewConfig }: UsenetSett
                 onSave={handleSaveProvider}
                 defaultPipeliningDepth={config["usenet.pipelining.depth"] ?? ""}
                 defaultHealthPipeliningDepth={config["usenet.pipelining.health.depth"] ?? ""}
+                playbackConnectionLimit={config["usenet.max-download-connections"] || "15"}
+                playbackPipeliningEnabled={config["usenet.pipelining.playback.enabled"] === "true"}
+                healthPipeliningEnabled={config["usenet.pipelining.health.enabled"] !== "false"}
+            />
+
+            <BenchmarkAllModal
+                show={showBenchmarkAll}
+                providers={providerConfig.Providers}
+                onClose={() => setShowBenchmarkAll(false)}
+                onApply={handleApplyBenchmarkAll}
+                onRunningChange={setBenchmarkAllRunning}
                 playbackConnectionLimit={config["usenet.max-download-connections"] || "15"}
                 playbackPipeliningEnabled={config["usenet.pipelining.playback.enabled"] === "true"}
                 healthPipeliningEnabled={config["usenet.pipelining.health.enabled"] !== "false"}
@@ -1242,7 +1325,9 @@ function ProviderModal({
     const [benchmarkProgress, setBenchmarkProgress] = useState<BenchmarkProgress | null>(null);
     const [benchmarkResult, setBenchmarkResult] = useState<BenchmarkResult | null>(null);
     const [benchmarkError, setBenchmarkError] = useState<string | null>(null);
-    const [benchmarkMode, setBenchmarkMode] = useState<BenchmarkMode>("speed");
+    const [benchmarkMode, setBenchmarkMode] = useState<BenchmarkMode>(
+        (provider?.Type ?? ProviderType.Pooled) === ProviderType.HealthChecksOnly ? "health" : "speed",
+    );
     const [expertOverridesOpen, setExpertOverridesOpen] = useState(
         provider?.PipeliningDepth != null || provider?.HealthPipeliningDepth != null,
     );
@@ -1259,6 +1344,7 @@ function ProviderModal({
         pass: provider.Pass,
     };
     const role = getProviderRole({ Type: type, PrepOnly: prepOnly });
+    const canBenchmarkSpeed = type !== ProviderType.HealthChecksOnly;
     const canServePlayback = !prepOnly
         && (type === ProviderType.Pooled
             || type === ProviderType.BackupAndStats
@@ -1305,7 +1391,9 @@ function ProviderModal({
             setBenchmarkProgress(null);
             setBenchmarkResult(null);
             setBenchmarkError(null);
-            setBenchmarkMode("speed");
+            setBenchmarkMode(
+                (provider?.Type ?? ProviderType.Pooled) === ProviderType.HealthChecksOnly ? "health" : "speed",
+            );
             setExpertOverridesOpen(provider?.PipeliningDepth != null || provider?.HealthPipeliningDepth != null);
             setOptimizerOpen(false);
             setEnablePlaybackPipeliningOnSave(false);
@@ -1375,7 +1463,6 @@ function ProviderModal({
     const handleAutoTune = useCallback(async () => {
         const requestedSignature = connectionSignature;
         const startupOnly = benchmarkMode === "startup";
-        const healthOnly = benchmarkMode === "health";
         // Abort any previous run still in flight before starting a new one.
         benchmarkAbortRef.current?.abort();
         const controller = new AbortController();
@@ -1384,7 +1471,7 @@ function ProviderModal({
         setIsBenchmarking(true);
         setBenchmarkError(null);
         setBenchmarkResult(null);
-        setBenchmarkProgress({ phase: "latency", status: "Starting speed test…", percent: 0, dataUsedBytes: 0, sweep: [] });
+        setBenchmarkProgress({ phase: "latency", status: "Starting benchmark…", percent: 0, dataUsedBytes: 0, sweep: [] });
 
         // Live progress over the websocket — best-effort eye-candy; the POST
         // below returns the authoritative result regardless.
@@ -1416,25 +1503,26 @@ function ProviderModal({
             formData.append('pass', pass);
             formData.append('max-connections', String(benchmarkConnections));
             formData.append('intensity', intensity);
-            formData.append('connections-only', benchmarkMode === 'speed' ? 'true' : 'false');
-            formData.append('pipelining-only', 'false');
-            formData.append('startup-only', startupOnly ? 'true' : 'false');
-            formData.append('health-only', healthOnly ? 'true' : 'false');
+            formData.append('mode', benchmarkMode);
+            formData.append('is-metered', valueAndUnitToBytes(limitValue, limitUnit) != null ? 'true' : 'false');
             formData.append('provider-type', String(type));
 
             const response = await fetch('/api/benchmark-usenet-connection', {
                 method: 'POST', body: formData, signal: controller.signal,
             });
+            let data: { status?: boolean; error?: string; result?: BenchmarkResult } | null = null;
+            try {
+                data = await response.json();
+            } catch { /* non-JSON error body */ }
             if (!response.ok) {
-                setBenchmarkError("The speed test couldn't run. Please try again.");
+                setBenchmarkError(data?.error || "The benchmark couldn't run. Please try again.");
                 return;
             }
-            const data = await response.json();
-            if (!data.status || !data.result) {
-                setBenchmarkError(data.error || "The speed test couldn't run.");
+            if (!data?.status || !data.result) {
+                setBenchmarkError(data?.error || "The benchmark couldn't run.");
                 return;
             }
-            setBenchmarkResult(data.result as BenchmarkResult);
+            setBenchmarkResult(data.result);
             // A benchmark proves only the exact connection details it tested.
             setConnectionTested(connectionSignatureRef.current === requestedSignature);
         } catch (error) {
@@ -1450,7 +1538,7 @@ function ProviderModal({
             ws?.close();
         }
     }, [host, port, useSsl, user, pass, maxConnections, playbackConnectionLimit,
-        intensity, benchmarkMode, type, connectionSignature]);
+        intensity, benchmarkMode, limitValue, limitUnit, type, connectionSignature]);
 
     const handleApplyRecommendation = useCallback(() => {
         if (!benchmarkResult) return;
@@ -1929,6 +2017,7 @@ function ProviderModal({
                         <div className={styles["advanced-disclosure-content"]}>
                             <BenchmarkPanel
                                 canBenchmark={canBenchmark}
+                                canBenchmarkSpeed={canBenchmarkSpeed}
                                 canServePlayback={canServePlayback}
                                 canServeArticleChecks={canServeArticleChecks}
                                 isBenchmarking={isBenchmarking}
@@ -2012,6 +2101,7 @@ function ProviderModal({
 
 type BenchmarkPanelProps = {
     canBenchmark: boolean;
+    canBenchmarkSpeed: boolean;
     canServePlayback: boolean;
     canServeArticleChecks: boolean;
     isBenchmarking: boolean;
@@ -2032,7 +2122,7 @@ type BenchmarkPanelProps = {
 
 function BenchmarkPanel(props: BenchmarkPanelProps) {
     const {
-        canBenchmark, canServePlayback, canServeArticleChecks, isBenchmarking, intensity, setIntensity,
+        canBenchmark, canBenchmarkSpeed, canServePlayback, canServeArticleChecks, isBenchmarking, intensity, setIntensity,
         mode, setMode, progress, result, error, playbackBenchmarkConnections,
         playbackPipeliningEnabled, healthPipeliningEnabled,
         onRun, onCancel, onApply,
@@ -2041,10 +2131,14 @@ function BenchmarkPanel(props: BenchmarkPanelProps) {
     const healthOnly = mode === "health";
 
     useEffect(() => {
+        if (mode === "speed" && !canBenchmarkSpeed) {
+            if (canServeArticleChecks) setMode("health");
+            return;
+        }
         if ((mode === "startup" && !canServePlayback)
             || (mode === "health" && !canServeArticleChecks))
-            setMode("speed");
-    }, [mode, canServePlayback, canServeArticleChecks, setMode]);
+            setMode(canBenchmarkSpeed ? "speed" : "health");
+    }, [mode, canBenchmarkSpeed, canServePlayback, canServeArticleChecks, setMode]);
 
     const recommended = result?.recommendedConnections ?? null;
     const livePoints = isBenchmarking ? (progress?.sweep ?? []) : (result?.sweep ?? []);
@@ -2056,18 +2150,18 @@ function BenchmarkPanel(props: BenchmarkPanelProps) {
     const startupRecommended = startup ? getStartupPoint(startup, startup.recommendedDepth) : null;
     const startupFirstGain = startup && startupRecommended ? percentImprovement(startup.nonPipelinedFirstMs, startupRecommended.firstMs) : null;
     const startupReadyGain = startup && startupRecommended ? percentImprovement(startup.nonPipelinedReadyMs, startupRecommended.readyMs) : null;
-    const canUseSelectedTest = mode === "speed"
+    const canUseSelectedTest = (mode === "speed" && canBenchmarkSpeed)
         || (mode === "startup" && canServePlayback)
         || (mode === "health" && canServeArticleChecks);
     const canApply = !!result && (
-        (mode === "speed" && result.throughputTested && recommended != null)
+        (mode === "speed" && canBenchmarkSpeed && result.throughputTested && recommended != null)
         || (mode === "startup" && canServePlayback && startup?.recommendPlaybackPipelining === true)
         || (mode === "health" && canServeArticleChecks && health?.reliable === true)
     );
     const testOptions: Array<{ value: BenchmarkMode; label: string; description: string; disabled?: boolean }> = [
-        { value: "speed", label: "Connections", description: "Find the fastest stable connection count." },
-        { value: "startup", label: "Playback pipeline", description: "Compare normal startup with pipelined playback.", disabled: !canServePlayback },
-        { value: "health", label: "Article checks", description: "Find a fast, reliable STAT pipeline depth.", disabled: !canServeArticleChecks },
+        { value: "speed", label: "Connections", description: "Find the fastest stable connection count.", disabled: !canBenchmarkSpeed },
+        { value: "startup", label: "Playback pipeline", description: "Compare normal startup vs pipelined.", disabled: !canServePlayback },
+        { value: "health", label: "Article checks", description: "Find the fastest reliable STAT depth.", disabled: !canServeArticleChecks },
     ];
     const applyLabel = result?.healthOnly
         ? healthPipeliningEnabled
@@ -2081,16 +2175,6 @@ function BenchmarkPanel(props: BenchmarkPanelProps) {
 
     return (
         <div className={styles["bench-panel"]}>
-            <div className={styles["bench-head"]}>
-                <div className={styles["bench-heading"]}>
-                    <div className={styles["bench-title"]}>Focused tests</div>
-                    <div className={styles["form-hint"]} style={{ marginTop: 0 }}>
-                        Run one focused test at a time, then apply its recommendation to this provider.
-                    </div>
-                </div>
-            </div>
-
-            <div className={styles["benchmark-field-label"]}>Test</div>
             <div className={styles["benchmark-test-grid"]} role="group" aria-label="Benchmark test">
                 {testOptions.map(option => (
                     <button
@@ -2107,9 +2191,8 @@ function BenchmarkPanel(props: BenchmarkPanelProps) {
                 ))}
             </div>
 
-            <div className={styles["benchmark-run-row"]}>
-                <div>
-                    <div className={styles["benchmark-field-label"]}>Test length</div>
+            <div className={styles["bench-toolbar"]}>
+                <div className={styles["bench-toolbar-left"]}>
                     <div className={styles["benchmark-duration"]} role="group" aria-label="Test length">
                         <button type="button" aria-pressed={intensity === "quick"}
                             className={intensity === "quick" ? styles["benchmark-duration-selected"] : ""}
@@ -2118,23 +2201,22 @@ function BenchmarkPanel(props: BenchmarkPanelProps) {
                             className={intensity === "thorough" ? styles["benchmark-duration-selected"] : ""}
                             onClick={() => setIntensity("thorough")} disabled={isBenchmarking}>Thorough</button>
                     </div>
+                    <span className={styles["benchmark-test-hint"]}>
+                        {startupOnly
+                            ? `Up to ${playbackBenchmarkConnections} normal conns vs one pipelined lane.`
+                            : healthOnly
+                                ? "Mixed present/missing STAT batches (depths 1–64). No body data."
+                                : (intensity === "quick"
+                                    ? "Fast sweep across connection counts (capped on metered accounts)."
+                                    : "Longer sweep per level for steadier numbers on fast lines.")}
+                    </span>
                 </div>
                 <div className={styles["bench-controls"]}>
+                    {isBenchmarking && <Button variant="secondary" onClick={onCancel}>Cancel</Button>}
                     <Button variant="primary" onClick={onRun} disabled={!canBenchmark || !canUseSelectedTest || isBenchmarking}>
                         {isBenchmarking ? "Testing…" : "Run test"}
                     </Button>
-                    {isBenchmarking && <Button variant="secondary" onClick={onCancel}>Cancel</Button>}
                 </div>
-            </div>
-
-            <div className={styles["benchmark-test-hint"]}>
-                {startupOnly
-                        ? `Compares normal playback using up to ${playbackBenchmarkConnections} connections with one pipelined playback lane.`
-                    : healthOnly
-                        ? "Runs repeated mixed present/missing STAT batches at depths 1, 4, 8, 16, 32 and 64. No article bodies are downloaded."
-                        : (intensity === "quick"
-                            ? "Fast downloads roughly 100 MB of real data — light on metered or block accounts."
-                            : "Thorough downloads roughly 400 MB for steadier numbers on fast connections.")}
             </div>
 
             {error && (
@@ -2234,24 +2316,21 @@ function BenchmarkPanel(props: BenchmarkPanelProps) {
 	                                            </span>
 	                                            <span className={styles["bench-stat-sub"]}>
 	                                                {startupFirstGain != null
-	                                                    ? `${startupRecommended.firstMs} ms first · ${startupFirstGain}%`
+	                                                    ? `${startupRecommended.firstMs} ms first · ${formatStartupGain(startup.nonPipelinedFirstMs, startupRecommended.firstMs)}`
 	                                                    : `${startupRecommended.firstMs} ms first`}
 	                                            </span>
 	                                        </div>
 	                                    )}
-	                                    <div className={styles["bench-stat"]}>
-	                                        <span className={styles["bench-stat-label"]}>Test shape</span>
-	                                        <span className={styles["bench-stat-value"]}>{startup.segments}</span>
-                                        <span className={styles["bench-stat-sub"]}>
-                                            articles · {startup.nonPipelinedConnections} normal conns
-                                        </span>
-                                    </div>
-                                    <div className={styles["bench-stat"]}>
-                                        <span className={styles["bench-stat-label"]}>Data used</span>
-                                        <span className={styles["bench-stat-value"]}>{formatBytes(result.dataUsedBytes)}</span>
-                                    </div>
                                 </div>
 	                                <StartupChart startup={startup} />
+	                                <div className={styles["bench-chart-foot"]}>
+	                                    <span className={styles["form-hint"]} style={{ margin: 0 }}>
+	                                        {startup.segments} articles · {startup.nonPipelinedConnections} normal conns
+	                                    </span>
+	                                    <span className={styles["form-hint"]} style={{ margin: 0 }}>
+	                                        {formatBytes(result.dataUsedBytes)} used
+	                                    </span>
+	                                </div>
 	                                <div className={styles["bench-pipe"]}>
 	                                    {startup.recommendPlaybackPipelining
 	                                        ? <>Use provider playback depth <strong>{startup.recommendedDepth}</strong>.{playbackPipeliningEnabled ? "" : " Applying this recommendation will enable playback pipelining for all playback providers."}</>
@@ -2357,8 +2436,10 @@ function StartupChart({ startup }: { startup: BenchmarkStartup }) {
             label: `D${p.depth}`,
             firstMs: p.firstMs,
             readyMs: p.readyMs,
-            note: p.depth === startup.recommendedDepth && startup.recommendPlaybackPipelining ? "recommended" : "",
-            recommended: p.depth === startup.recommendedDepth && startup.recommendPlaybackPipelining,
+            note: p.readyMs <= 0
+                ? "failed"
+                : p.depth === startup.recommendedDepth && startup.recommendPlaybackPipelining ? "recommended" : "",
+            recommended: p.readyMs > 0 && p.depth === startup.recommendedDepth && startup.recommendPlaybackPipelining,
         })),
     ];
     return (
@@ -2375,8 +2456,8 @@ function StartupChart({ startup }: { startup: BenchmarkStartup }) {
                     key={row.label}
                 >
                     <span>{row.label}</span>
-                    <span>{row.firstMs.toFixed(0)} ms</span>
-                    <span>{row.readyMs.toFixed(0)} ms</span>
+                    <span>{row.firstMs > 0 ? `${row.firstMs.toFixed(0)} ms` : "—"}</span>
+                    <span>{row.readyMs > 0 ? `${row.readyMs.toFixed(0)} ms` : "—"}</span>
                     <span>{row.note || formatStartupGain(startup.nonPipelinedReadyMs, row.readyMs)}</span>
                 </div>
             ))}
@@ -2427,6 +2508,609 @@ function SweepChart({ points, recommended }: { points: BenchmarkSweepPoint[]; re
             <div className={styles["bench-chart-foot"]}>
                 <span className={styles["form-hint"]} style={{ margin: 0 }}>MB/s by connection count</span>
                 {recommended != null && <span className={styles["form-hint"]} style={{ margin: 0 }}>recommended: {recommended}</span>}
+            </div>
+        </div>
+    );
+}
+
+type BenchmarkAllModalProps = {
+    show: boolean;
+    providers: ConnectionDetails[];
+    onClose: () => void;
+    onApply: (resolved: ResolvedBenchmarkAllApply) => void;
+    onRunningChange?: (running: boolean) => void;
+    playbackConnectionLimit: string;
+    playbackPipeliningEnabled: boolean;
+    healthPipeliningEnabled: boolean;
+};
+
+type ActiveBatchStep = {
+    stepIndex: number;
+    totalSteps: number;
+    providerId: string;
+    providerLabel: string;
+    mode: BenchmarkMode;
+};
+
+type BenchmarkAllStatusSnapshot = {
+    runId: string;
+    state: "idle" | "running" | "completed" | "cancelled" | "failed";
+    intensity: BenchmarkIntensity;
+    includeMeteredBodyTests: boolean;
+    startedAtUtc?: string | null;
+    finishedAtUtc?: string | null;
+    totalSteps: number;
+    completedSteps: number;
+    activeStep?: ActiveBatchStep | null;
+    stepProgress?: BenchmarkProgress | null;
+    outcomes: Record<string, ProviderBenchmarkOutcome>;
+    error?: string | null;
+};
+
+const BENCHMARK_ALL_POLL_INTERVAL_MS = 1_500;
+
+function BenchmarkAllModal({
+    show,
+    providers,
+    onClose,
+    onApply,
+    onRunningChange,
+    playbackConnectionLimit,
+    playbackPipeliningEnabled,
+    healthPipeliningEnabled,
+}: BenchmarkAllModalProps) {
+    const [intensity, setIntensity] = useState<BenchmarkIntensity>("quick");
+    const [includeMeteredBodyTests, setIncludeMeteredBodyTests] = useState(false);
+    const [runId, setRunId] = useState("");
+    const [batchState, setBatchState] = useState<BenchmarkAllStatusSnapshot["state"]>("idle");
+    const [isStarting, setIsStarting] = useState(false);
+    const [isCancelling, setIsCancelling] = useState(false);
+    const [batchError, setBatchError] = useState<string | null>(null);
+    const [activeStep, setActiveStep] = useState<ActiveBatchStep | null>(null);
+    const [stepProgress, setStepProgress] = useState<BenchmarkProgress | null>(null);
+    const [outcomes, setOutcomes] = useState<Record<string, ProviderBenchmarkOutcome>>({});
+    const [selectedProviderIds, setSelectedProviderIds] = useState<Set<string>>(() => new Set());
+    const initializedRunIdRef = useRef<string>("");
+
+    const isRunning = batchState === "running" || isStarting;
+    const hasRun = batchState !== "idle";
+    const wasCancelled = batchState === "cancelled";
+
+    const allPlans = useMemo(
+        () => buildBenchmarkAllPlan(providers, { includeMeteredBodyTests }),
+        [providers, includeMeteredBodyTests],
+    );
+    const visiblePlans = useMemo(
+        () => allPlans.filter(plan => plan.skippedReason !== "Disabled"),
+        [allPlans],
+    );
+    const disabledCount = allPlans.length - visiblePlans.length;
+    const steps = useMemo(() => flattenBenchmarkAllSteps(visiblePlans), [visiblePlans]);
+    const hasMeteredProviders = useMemo(
+        () => visiblePlans.some(plan => plan.isMetered),
+        [visiblePlans],
+    );
+
+    const resolved = useMemo(
+        () => resolveBenchmarkAllApply(providers, outcomes, selectedProviderIds, {
+            playbackPipeliningEnabled,
+            healthPipeliningEnabled,
+        }),
+        [providers, outcomes, selectedProviderIds, playbackPipeliningEnabled, healthPipeliningEnabled],
+    );
+
+    const potentialChanges = useMemo(
+        () => resolveBenchmarkAllApply(
+            providers,
+            outcomes,
+            new Set(visiblePlans.map(p => p.providerId)),
+            { playbackPipeliningEnabled, healthPipeliningEnabled },
+        ),
+        [providers, outcomes, visiblePlans, playbackPipeliningEnabled, healthPipeliningEnabled],
+    );
+
+    const applySnapshot = useCallback((snapshot: BenchmarkAllStatusSnapshot) => {
+        const snapshotOutcomes = snapshot.outcomes ?? {};
+        const hasMatchingOutcomes = Object.keys(snapshotOutcomes).some(id =>
+            providers.some(p => p.Id === id),
+        );
+
+        if (snapshot.state === "idle" || (snapshot.state !== "running" && !hasMatchingOutcomes && !snapshot.error)) {
+            setRunId("");
+            setBatchState("idle");
+            setActiveStep(null);
+            setStepProgress(null);
+            setOutcomes({});
+            setIsCancelling(false);
+            onRunningChange?.(false);
+            return;
+        }
+
+        const isNewRun = snapshot.runId !== "" && initializedRunIdRef.current !== snapshot.runId;
+        if (isNewRun) {
+            initializedRunIdRef.current = snapshot.runId;
+            setIntensity(snapshot.intensity === "thorough" ? "thorough" : "quick");
+            setIncludeMeteredBodyTests(snapshot.includeMeteredBodyTests === true);
+            setSelectedProviderIds(new Set(
+                providers
+                    .filter(p => p.Type !== ProviderType.Disabled)
+                    .map(p => p.Id),
+            ));
+        }
+
+        setRunId(snapshot.runId);
+        setBatchState(snapshot.state);
+        setActiveStep(snapshot.activeStep ?? null);
+        setStepProgress(snapshot.stepProgress ?? null);
+        setOutcomes(snapshotOutcomes);
+        if (snapshot.error) setBatchError(snapshot.error);
+        if (snapshot.state !== "running") setIsCancelling(false);
+        onRunningChange?.(snapshot.state === "running");
+    }, [providers, onRunningChange]);
+
+    const fetchStatus = useCallback(async () => {
+        try {
+            const response = await fetch("/api/benchmark-all");
+            if (!response.ok) return;
+            const data = await response.json();
+            if (data?.status && data.snapshot) {
+                applySnapshot(data.snapshot as BenchmarkAllStatusSnapshot);
+            }
+        } catch {
+            // Transient mobile/VPN blip — next poll tick recovers automatically.
+        }
+    }, [applySnapshot]);
+
+    // Sync with the backend whenever the modal opens.
+    useEffect(() => {
+        if (!show) return;
+        setBatchError(null);
+        fetchStatus();
+    }, [show, fetchStatus]);
+
+    // Poll while running on the server + refresh immediately when returning to the tab/waking phone.
+    useEffect(() => {
+        if (!show || batchState !== "running") return;
+
+        const pollId = setInterval(fetchStatus, BENCHMARK_ALL_POLL_INTERVAL_MS);
+        const onResume = () => {
+            if (document.visibilityState === "visible") fetchStatus();
+        };
+        document.addEventListener("visibilitychange", onResume);
+        window.addEventListener("focus", fetchStatus);
+
+        let ws: WebSocket | null = null;
+        try {
+            ws = new WebSocket(window.location.origin.replace(/^http/, "ws"));
+            ws.onopen = () => ws?.send(JSON.stringify(benchmarkTopic));
+            ws.onmessage = receiveMessage((topic, message) => {
+                if (topic !== "bench") return;
+                try {
+                    const update = JSON.parse(message) as BenchmarkProgress;
+                    if (update.phase !== "done") setStepProgress(update);
+                } catch { /* ignore malformed progress */ }
+            });
+            ws.onerror = () => ws?.close();
+        } catch { /* polling still keeps UI current */ }
+
+        return () => {
+            clearInterval(pollId);
+            document.removeEventListener("visibilitychange", onResume);
+            window.removeEventListener("focus", fetchStatus);
+            ws?.close();
+        };
+    }, [show, batchState, fetchStatus]);
+
+    useEffect(() => {
+        if (!show) return;
+        const handleEscape = (e: KeyboardEvent) => {
+            if (e.key === "Escape") onClose();
+        };
+        document.addEventListener("keydown", handleEscape);
+        return () => document.removeEventListener("keydown", handleEscape);
+    }, [show, onClose]);
+
+    const handleRunAll = useCallback(async () => {
+        if (steps.length === 0) return;
+        setIsStarting(true);
+        setIsCancelling(false);
+        setBatchError(null);
+        try {
+            const payload = {
+                action: "start",
+                intensity,
+                includeMeteredBodyTests,
+                playbackConnectionLimit: isPositiveInteger(playbackConnectionLimit)
+                    ? Number(playbackConnectionLimit)
+                    : 15,
+                providers: providers.map((provider, index) => ({
+                    id: provider.Id,
+                    label: getProviderDisplayLabel(provider, index),
+                    type: provider.Type,
+                    host: provider.Host,
+                    port: provider.Port,
+                    useSsl: provider.UseSsl,
+                    user: provider.User,
+                    pass: provider.Pass,
+                    maxConnections: provider.MaxConnections || 10,
+                    prepOnly: provider.PrepOnly ?? false,
+                    isMetered: isProviderMetered(provider),
+                })),
+            };
+            const response = await fetch("/api/benchmark-all", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+            });
+            let data: { status?: boolean; error?: string; snapshot?: BenchmarkAllStatusSnapshot } | null = null;
+            try {
+                data = await response.json();
+            } catch { /* non-JSON error body */ }
+
+            if (!response.ok || !data?.status || !data.snapshot) {
+                setBatchError(data?.error || "Couldn't start the provider benchmark.");
+                if (data?.snapshot) applySnapshot(data.snapshot);
+                return;
+            }
+            initializedRunIdRef.current = "";
+            applySnapshot(data.snapshot);
+        } catch (error) {
+            setBatchError("Network error: " + (error instanceof Error ? error.message : "Unknown error"));
+        } finally {
+            setIsStarting(false);
+        }
+    }, [steps.length, intensity, includeMeteredBodyTests, playbackConnectionLimit, providers, applySnapshot]);
+
+    const handleCancel = useCallback(async () => {
+        setIsCancelling(true);
+        try {
+            const response = await fetch("/api/benchmark-all", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "cancel", runId: runId || undefined }),
+            });
+            const data = await response.json().catch(() => null);
+            if (data?.snapshot) applySnapshot(data.snapshot as BenchmarkAllStatusSnapshot);
+            setTimeout(fetchStatus, 300);
+        } catch {
+            setIsCancelling(false);
+        }
+    }, [runId, applySnapshot, fetchStatus]);
+
+    const toggleProviderSelection = useCallback((providerId: string) => {
+        setSelectedProviderIds(prev => {
+            const next = new Set(prev);
+            if (next.has(providerId)) next.delete(providerId);
+            else next.add(providerId);
+            return next;
+        });
+    }, []);
+
+    const handleOverlayClick = useCallback((e: React.MouseEvent) => {
+        if (e.target === e.currentTarget) onClose();
+    }, [onClose]);
+
+    const aggregatedNotes = useMemo(() => {
+        const notes: string[] = [];
+        for (const plan of visiblePlans) {
+            const outcome = outcomes[plan.providerId];
+            if (!outcome) continue;
+            const seen = new Set<string>();
+            const addNote = (text: string) => {
+                if (!seen.has(text)) {
+                    seen.add(text);
+                    notes.push(`${plan.providerLabel}: ${text}`);
+                }
+            };
+            if (outcome.speed?.error) addNote(`Connections failed — ${outcome.speed.error}`);
+            outcome.speed?.warnings.forEach(addNote);
+            if (outcome.startup?.error) addNote(`Playback pipeline failed — ${outcome.startup.error}`);
+            outcome.startup?.warnings.forEach(addNote);
+            if (outcome.health?.error) addNote(`Article checks failed — ${outcome.health.error}`);
+            outcome.health?.warnings.forEach(addNote);
+        }
+        return notes;
+    }, [visiblePlans, outcomes]);
+
+    const totalDataUsedBytes = useMemo(
+        () => Object.values(outcomes).reduce(
+            (sum, o) => sum + (o.speed?.dataUsedBytes ?? 0) + (o.startup?.dataUsedBytes ?? 0),
+            0,
+        ),
+        [outcomes],
+    );
+
+    const canApply = !isRunning && (
+        resolved.changedProviderCount > 0
+        || resolved.enablePlaybackPipelining
+        || resolved.enableHealthPipelining
+    );
+
+    const overallPercent = activeStep
+        ? Math.min(
+            100,
+            Math.round(((activeStep.stepIndex + (stepProgress?.percent ?? 0) / 100) / Math.max(1, activeStep.totalSteps)) * 100),
+        )
+        : (hasRun && !isRunning ? 100 : 0);
+
+    if (!show) return null;
+
+    return (
+        <div className={styles["modal-overlay"]} onClick={handleOverlayClick}>
+            <div className={`${styles["modal-container"]} ${styles["bench-all-modal"]}`}>
+                <div className={styles["modal-header"]}>
+                    <h2 className={styles["modal-title"]}>Benchmark all providers</h2>
+                    <button className={styles["modal-close"]} onClick={onClose} aria-label="Close">
+                        ×
+                    </button>
+                </div>
+
+                <div className={styles["modal-body"]}>
+                    <div className={styles["form-hint"]} style={{ marginTop: 0 }}>
+                        Runs on the server sequentially for each enabled provider — safe to close this dialog or lock your phone while it runs.
+                        {disabledCount > 0 ? ` ${disabledCount} disabled provider${disabledCount === 1 ? "" : "s"} skipped.` : ""}
+                    </div>
+
+                    {batchError && (
+                        <div className={`${styles.alert} ${styles["alert-danger"]}`} style={{ marginTop: 12 }}>
+                            {batchError}
+                        </div>
+                    )}
+
+                    <div className={styles["benchmark-run-row"]}>
+                        <div>
+                            <div className={styles["benchmark-field-label"]}>Test length</div>
+                            <div className={styles["benchmark-duration"]} role="group" aria-label="Test length">
+                                <button
+                                    type="button"
+                                    aria-pressed={intensity === "quick"}
+                                    className={intensity === "quick" ? styles["benchmark-duration-selected"] : ""}
+                                    onClick={() => setIntensity("quick")}
+                                    disabled={isRunning}
+                                >
+                                    Fast
+                                </button>
+                                <button
+                                    type="button"
+                                    aria-pressed={intensity === "thorough"}
+                                    className={intensity === "thorough" ? styles["benchmark-duration-selected"] : ""}
+                                    onClick={() => setIntensity("thorough")}
+                                    disabled={isRunning}
+                                >
+                                    Thorough
+                                </button>
+                            </div>
+                        </div>
+                        <div className={styles["bench-controls"]}>
+                            <Button
+                                variant="primary"
+                                onClick={handleRunAll}
+                                disabled={isRunning || steps.length === 0}
+                            >
+                                {isRunning ? "Running…" : hasRun ? "Run again" : "Start benchmark"}
+                            </Button>
+                            {isRunning && (
+                                <Button variant="secondary" onClick={handleCancel} disabled={isCancelling}>
+                                    {isCancelling ? "Cancelling…" : "Cancel"}
+                                </Button>
+                            )}
+                        </div>
+                    </div>
+
+                    {hasMeteredProviders && (
+                        <label className={styles["bench-all-option-check"]}>
+                            <input
+                                type="checkbox"
+                                checked={includeMeteredBodyTests}
+                                onChange={e => setIncludeMeteredBodyTests(e.target.checked)}
+                                disabled={isRunning}
+                            />
+                            <span>
+                                Include metered/block accounts in download tests (Connections and Playback pipeline).
+                                Article checks (STAT only) always run on eligible accounts.
+                            </span>
+                        </label>
+                    )}
+
+                    {isRunning && activeStep && (
+                        <div className={styles["bench-progress"]}>
+                            <div className={styles["bench-progress-head"]}>
+                                <span>
+                                    Step {activeStep.stepIndex + 1} of {activeStep.totalSteps} · {activeStep.providerLabel} — {formatBenchmarkModeLabel(activeStep.mode)}
+                                    {stepProgress?.status ? ` (${stepProgress.status})` : ""}
+                                </span>
+                                <span>
+                                    {formatBytes(totalDataUsedBytes + (stepProgress?.dataUsedBytes ?? 0))} used
+                                </span>
+                            </div>
+                            <div className={styles["usage-bar-track"]}>
+                                <div
+                                    className={`${styles["usage-bar-fill"]} ${styles["bench-progress-fill"]}`}
+                                    style={{ width: `${Math.max(2, overallPercent)}%` }}
+                                />
+                            </div>
+                        </div>
+                    )}
+
+                    <div className={styles["bench-all-list"]}>
+                        <div className={`${styles["bench-all-row"]} ${styles["bench-all-head"]}`}>
+                            <span />
+                            <span>Provider</span>
+                            <span>Connections</span>
+                            <span>Playback</span>
+                            <span>Article checks</span>
+                            <span>Status</span>
+                        </div>
+                        {visiblePlans.map(plan => {
+                            const provider = providers[plan.providerIndex];
+                            const outcome = outcomes[plan.providerId];
+                            const appliedChange = resolved.changesByProviderId[plan.providerId];
+                            const potentialChange = potentialChanges.changesByProviderId[plan.providerId];
+                            const isActive = activeStep?.providerId === plan.providerId;
+                            const hasError = !!(outcome?.speed?.error || outcome?.startup?.error || outcome?.health?.error);
+                            const completedCount = (outcome?.speed ? 1 : 0) + (outcome?.startup ? 1 : 0) + (outcome?.health ? 1 : 0);
+                            const isComplete = plan.modes.length > 0 && completedCount === plan.modes.length;
+                            const canSelect = hasRun && !isRunning && !!potentialChange?.hasChanges;
+                            const isChecked = canSelect && selectedProviderIds.has(plan.providerId);
+
+                            const speedCell = (() => {
+                                if (!plan.modes.includes("speed")) return plan.isMetered && !includeMeteredBodyTests && provider.Type !== ProviderType.HealthChecksOnly ? "skipped" : "—";
+                                if (!outcome?.speed) return isActive && activeStep?.mode === "speed" ? "testing…" : "—";
+                                if (outcome.speed.error) return "error";
+                                if (!outcome.speed.recommendedConnections) return "—";
+                                return outcome.speed.recommendedConnections !== provider.MaxConnections
+                                    ? `${provider.MaxConnections} → ${outcome.speed.recommendedConnections}`
+                                    : `${provider.MaxConnections} (ok)`;
+                            })();
+
+                            const speedSub = outcome?.speed?.bestMbPerSec != null && outcome.speed.bestMbPerSec > 0
+                                ? `${outcome.speed.bestMbPerSec.toFixed(0)} MB/s`
+                                : null;
+
+                            const speedTooltip = outcome?.speed?.sweep && outcome.speed.sweep.length > 0
+                                ? outcome.speed.sweep
+                                    .map((p) => `${p.connections}c: ${p.mbPerSec.toFixed(1)} MB/s`)
+                                    .join(" · ")
+                                : undefined;
+
+                            const startupCell = (() => {
+                                if (!plan.modes.includes("startup")) return plan.isMetered && !includeMeteredBodyTests && !provider.PrepOnly && provider.Type !== ProviderType.HealthChecksOnly ? "skipped" : "—";
+                                if (!outcome?.startup) return isActive && activeStep?.mode === "startup" ? "testing…" : "—";
+                                if (outcome.startup.error) return "error";
+                                if (!outcome.startup.tested) return "unavailable";
+                                if (outcome.startup.recommendPlaybackPipelining) return `D${outcome.startup.recommendedDepth}`;
+                                if (appliedChange?.pinnedPlaybackOff) return "D1 (off)";
+                                return "off";
+                            })();
+
+                            const startupTooltip = (() => {
+                                const s = outcome?.startup;
+                                if (!s?.tested || !s.nonPipelinedReadyMs || s.nonPipelinedReadyMs <= 0) return undefined;
+                                const parts = [`Normal: ${Math.round(s.nonPipelinedReadyMs)} ms`];
+                                if (s.pipelined && s.pipelined.length > 0) {
+                                    for (const p of s.pipelined) {
+                                        parts.push(p.readyMs > 0
+                                            ? `D${p.depth}: ${Math.round(p.readyMs)} ms`
+                                            : `D${p.depth}: failed`);
+                                    }
+                                }
+                                return parts.join(" · ");
+                            })();
+
+                            const healthCell = (() => {
+                                if (!plan.modes.includes("health")) return "—";
+                                if (!outcome?.health) return isActive && activeStep?.mode === "health" ? "testing…" : "—";
+                                if (outcome.health.error) return "error";
+                                if (!outcome.health.tested) return "unavailable";
+                                if (outcome.health.reliable) return `D${outcome.health.recommendedDepth}`;
+                                if (!outcome.health.anyFound) return "no articles";
+                                if (appliedChange?.pinnedHealthOff) return "D1 (off)";
+                                return "off";
+                            })();
+
+                            const statusLabel = (() => {
+                                if (plan.modes.length === 0) return plan.skippedReason ?? "Skipped";
+                                if (isActive && activeStep) return formatBenchmarkModeLabel(activeStep.mode);
+                                if (!hasRun) return `${plan.modes.length} test${plan.modes.length === 1 ? "" : "s"}`;
+                                if (isComplete) return hasError ? "Partial error" : "Done";
+                                if (wasCancelled && !isRunning) return completedCount > 0 ? "Partial" : "Cancelled";
+                                return "Queued";
+                            })();
+
+                            const statusClass = isActive
+                                ? styles["bench-all-status-running"]
+                                : hasError
+                                    ? styles["bench-all-status-error"]
+                                    : plan.modes.length === 0 || (!hasRun && !isActive)
+                                        ? styles["bench-all-status-muted"]
+                                        : "";
+
+                            return (
+                                <div className={styles["bench-all-row"]} key={plan.providerId}>
+                                    <input
+                                        type="checkbox"
+                                        className={styles["bench-all-check"]}
+                                        checked={isChecked}
+                                        disabled={!canSelect}
+                                        onChange={() => toggleProviderSelection(plan.providerId)}
+                                        aria-label={`Apply recommendations for ${plan.providerLabel}`}
+                                    />
+                                    <div className={styles["bench-all-provider-cell"]}>
+                                        <span className={styles["bench-all-provider-name"]}>{plan.providerLabel}</span>
+                                        <span className={styles["bench-all-provider-sub"]}>
+                                            {getProviderRoleLabel(provider)}
+                                            {isProviderMetered(provider) ? " · metered" : ""}
+                                        </span>
+                                    </div>
+                                    <div className={styles["bench-all-metrics"]}>
+                                        <div className={styles["bench-all-metric"]} title={speedTooltip}>
+                                            <span className={styles["bench-all-cell-label"]}>Connections</span>
+                                            <span className={`${styles["bench-all-metric-value"]} ${appliedChange?.nextMaxConnections !== undefined ? styles["bench-all-cell-changed"] : ""}`}>
+                                                {speedCell}
+                                            </span>
+                                            {speedSub && (
+                                                <span className={styles["bench-all-metric-sub"]}>{speedSub}</span>
+                                            )}
+                                        </div>
+                                        <div className={styles["bench-all-metric"]} title={startupTooltip}>
+                                            <span className={styles["bench-all-cell-label"]}>Playback</span>
+                                            <span className={`${styles["bench-all-metric-value"]} ${appliedChange?.nextPipeliningDepth !== undefined ? styles["bench-all-cell-changed"] : ""}`}>
+                                                {startupCell}
+                                            </span>
+                                        </div>
+                                        <div className={styles["bench-all-metric"]}>
+                                            <span className={styles["bench-all-cell-label"]}>Article checks</span>
+                                            <span className={`${styles["bench-all-metric-value"]} ${appliedChange?.nextHealthPipeliningDepth !== undefined ? styles["bench-all-cell-changed"] : ""}`}>
+                                                {healthCell}
+                                            </span>
+                                        </div>
+                                    </div>
+                                    <span className={`${styles["bench-all-status"]} ${statusClass}`}>{statusLabel}</span>
+                                </div>
+                            );
+                        })}
+                    </div>
+
+                    {!isRunning && hasRun && (resolved.enablePlaybackPipelining || resolved.enableHealthPipelining) && (
+                        <div className={styles["pending-change"]}>
+                            <span>
+                                Applying will also enable{" "}
+                                {[
+                                    resolved.enablePlaybackPipelining ? "global playback pipelining" : null,
+                                    resolved.enableHealthPipelining ? "global STAT article-check pipelining" : null,
+                                ].filter(Boolean).join(" and ")}
+                                . Any tested provider that did not pass pipelining will be pinned to depth 1.
+                            </span>
+                        </div>
+                    )}
+
+                    {!isRunning && aggregatedNotes.length > 0 && (
+                        <div className={styles["bench-all-warnings"]}>
+                            <strong>Notes &amp; warnings</strong>
+                            <ul>
+                                {aggregatedNotes.map((note, idx) => <li key={idx}>{note}</li>)}
+                            </ul>
+                        </div>
+                    )}
+                </div>
+
+                <div className={`${styles["modal-footer"]} ${styles["bench-all-footer"]}`}>
+                    <span className={styles["modal-staged-hint"]}>
+                        {hasRun && !isRunning
+                            ? `${formatBytes(totalDataUsedBytes)} used · Apply updates the page. Save settings to keep it.`
+                            : "Apply updates the page. Save settings to keep it."}
+                    </span>
+                    <div className={styles["bench-all-footer-actions"]}>
+                        <Button variant="secondary" onClick={onClose}>Close</Button>
+                        <Button
+                            variant="primary"
+                            onClick={() => onApply(resolved)}
+                            disabled={!canApply}
+                        >
+                            Apply selected{resolved.changedProviderCount > 0 ? ` (${resolved.changedProviderCount})` : ""}
+                        </Button>
+                    </div>
+                </div>
             </div>
         </div>
     );

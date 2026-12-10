@@ -646,6 +646,35 @@ public class MultiProviderNntpClient(
             provider.CloseIdleConnections(host);
     }
 
+    public override IDisposable SuspendIdlePrewarming(string? host = null)
+    {
+        var suspensions = new List<IDisposable>(providers.Count);
+        try
+        {
+            foreach (var provider in providers)
+                suspensions.Add(provider.SuspendIdlePrewarming(host));
+            return new CompositePrewarmSuspension(suspensions);
+        }
+        catch
+        {
+            foreach (var suspension in suspensions)
+                suspension.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class CompositePrewarmSuspension(List<IDisposable> suspensions) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            foreach (var suspension in suspensions)
+                suspension.Dispose();
+        }
+    }
+
     public override async Task<UsenetDecodedBodyResponse> DecodedBodyAsync
     (
         SegmentId segmentId,

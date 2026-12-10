@@ -37,4 +37,19 @@ public class BenchmarkProfileTests
         Assert.True(sequential > minimum);
         Assert.Equal(minimum, pipelined);
     }
+
+    [Fact]
+    public void HealthResponseInactivityTimeoutScalesWithLatencyAndRespectsBounds()
+    {
+        var lowLatency = UsenetBenchmarkService.ResolveHealthResponseInactivityTimeout(
+            latencyMs: 20, roundTimeout: TimeSpan.FromSeconds(10));
+        var highLatency = UsenetBenchmarkService.ResolveHealthResponseInactivityTimeout(
+            latencyMs: 400, roundTimeout: TimeSpan.FromSeconds(15));
+        var cappedByRound = UsenetBenchmarkService.ResolveHealthResponseInactivityTimeout(
+            latencyMs: 1_000, roundTimeout: TimeSpan.FromSeconds(4));
+
+        Assert.Equal(TimeSpan.FromSeconds(3), lowLatency);
+        Assert.Equal(TimeSpan.FromSeconds(6), highLatency);
+        Assert.Equal(TimeSpan.FromSeconds(4), cappedByRound);
+    }
 }

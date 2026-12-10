@@ -121,6 +121,7 @@ class Program
             .AddSingleton(websocketManager)
             .AddSingleton(logBufferSink)
             .AddSingleton<NzbWebDAV.Services.BenchmarkGate>()
+            .AddSingleton<NzbWebDAV.Services.Benchmark.BenchmarkAllCoordinator>()
             .AddHostedService<LogBroadcaster>()
             .AddSingleton<ProviderUsageTracker>()
             .AddSingleton<ActiveReadRegistry>()

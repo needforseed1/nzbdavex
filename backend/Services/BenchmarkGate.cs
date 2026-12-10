@@ -24,6 +24,22 @@ public sealed class BenchmarkGate
         return new Scope(this);
     }
 
+    /// <summary>
+    /// Enters the gate exclusively when no other benchmark is active.
+    /// Returns false if a benchmark is already running.
+    /// </summary>
+    public bool TryEnter(out IDisposable? scope)
+    {
+        if (Interlocked.CompareExchange(ref _active, 1, 0) != 0)
+        {
+            scope = null;
+            return false;
+        }
+
+        scope = new Scope(this);
+        return true;
+    }
+
     private void Exit() => Interlocked.Decrement(ref _active);
 
     private sealed class Scope(BenchmarkGate gate) : IDisposable

@@ -46,6 +46,15 @@ public sealed class HealthRecheckCoordinator(
             if (_activeRun == runId) _activeCancellation?.Cancel();
     }
 
+    public void RequestPause()
+    {
+        lock (_sync)
+        {
+            try { _activeCancellation?.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
     public bool IsAutomaticEnabled => HealthCheckOptions.Read(config).Enabled;
 
     public string? PauseReason(bool manual, bool overrideWindow, HealthCheckOptions? options = null)

@@ -39,6 +39,9 @@ public class WrappingNntpClient(INntpClient usenetClient) : NntpClient, IQueueCo
     public override void CloseIdleConnections(string? host = null) =>
         _usenetClient.CloseIdleConnections(host);
 
+    public override IDisposable SuspendIdlePrewarming(string? host = null) =>
+        _usenetClient.SuspendIdlePrewarming(host);
+
     public override Task<UsenetDecodedBodyResponse> DecodedBodyAsync(
         SegmentId segmentId, Action<ArticleBodyResult>? onConnectionReadyAgain, CancellationToken cancellationToken) =>
         _usenetClient.DecodedBodyAsync(segmentId, onConnectionReadyAgain, cancellationToken);

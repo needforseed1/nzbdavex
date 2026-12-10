@@ -37,6 +37,8 @@ public interface INntpClient : IDisposable
 
     void CloseIdleConnections(string? host = null);
 
+    IDisposable SuspendIdlePrewarming(string? host = null);
+
     // optimized for concurrency
     Task<UsenetExclusiveConnection> AcquireExclusiveConnectionAsync(
         string segmentId, CancellationToken cancellationToken);

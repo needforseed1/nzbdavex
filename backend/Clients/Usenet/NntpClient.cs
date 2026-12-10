@@ -49,6 +49,18 @@ public abstract class NntpClient : INntpClient
     {
     }
 
+    public virtual IDisposable SuspendIdlePrewarming(string? host = null)
+    {
+        CloseIdleConnections(host);
+        return NoOpDisposable.Instance;
+    }
+
+    private sealed class NoOpDisposable : IDisposable
+    {
+        public static readonly NoOpDisposable Instance = new();
+        public void Dispose() { }
+    }
+
     public abstract void Dispose();
 
     public virtual Task<UsenetExclusiveConnection> AcquireExclusiveConnectionAsync

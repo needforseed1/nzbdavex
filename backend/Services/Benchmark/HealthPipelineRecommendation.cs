@@ -6,8 +6,10 @@ public static class HealthPipelineRecommendation
 
     public static int? Select(IReadOnlyCollection<BenchmarkHealthPipeliningPoint> points)
     {
+        // Depth 1 is sequential (non-pipelined) and serves as the correctness
+        // baseline; only pipelined depths (> 1) qualify for a pipelining recommendation.
         var reliable = points
-            .Where(x => x.Reliable && x.StatsPerSecond > 0)
+            .Where(x => x.Depth > 1 && x.Reliable && x.StatsPerSecond > 0)
             .ToList();
         if (reliable.Count == 0) return null;
 

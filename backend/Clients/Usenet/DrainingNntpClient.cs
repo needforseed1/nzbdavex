@@ -155,6 +155,33 @@ internal sealed class DrainingNntpClient : NntpClient, IQueueConnectionWarmer, I
         lease.Client.CloseIdleConnections(host);
     }
 
+    public override IDisposable SuspendIdlePrewarming(string? host = null)
+    {
+        var lease = Acquire();
+        try
+        {
+            var suspension = lease.Client.SuspendIdlePrewarming(host);
+            return new LeaseScopedDisposable(suspension, lease);
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class LeaseScopedDisposable(IDisposable inner, IDisposable lease) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            try { inner.Dispose(); }
+            finally { lease.Dispose(); }
+        }
+    }
+
     public override int PipeliningDepth
     {
         get

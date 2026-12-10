@@ -20,18 +20,19 @@ public sealed class BenchmarkCorpusProvider(DavDatabaseClient db)
     private const int MaxNzbFilesToScan = 60;
     private const int MaxQueueNzbsToScan = 10;
     private const int MaxHealthHistoryItemsToScan = 10;
+    private const int MaxStartupCandidates = 10;
 
     /// <summary>
-    /// Builds a coherent health-check corpus from one recently completed NZB.
-    /// Bulk health checks operate on one release at a time; mixing unrelated
-    /// old files can turn provider-specific retention misses into the dominant
-    /// benchmark cost and does not represent the queue path being tuned.
+    /// Builds candidate health-check corpora from recently completed NZBs so the
+    /// benchmark can probe and select the first release present on the specific
+    /// provider being tested.
     /// </summary>
-    public async Task<List<string>> GetHealthSegmentPoolAsync(
+    public async Task<List<List<string>>> GetHealthCandidatePoolsAsync(
         int maxSegments,
         CancellationToken ct)
     {
-        var best = new List<string>();
+        var fullCandidates = new List<List<string>>();
+        var partialBest = new List<string>();
         try
         {
             var recentBlobIds = await db.Ctx.HistoryItems
@@ -53,8 +54,10 @@ public sealed class BenchmarkCorpusProvider(DavDatabaseClient db)
                 {
                     var document = await NzbDocument.LoadAsync(stream).ConfigureAwait(false);
                     var candidate = SelectHealthSegments(document, maxSegments);
-                    if (candidate.Count > best.Count) best = candidate;
-                    if (candidate.Count >= maxSegments) return candidate;
+                    if (candidate.Count >= maxSegments)
+                        fullCandidates.Add(candidate);
+                    else if (candidate.Count > partialBest.Count)
+                        partialBest = candidate;
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
@@ -67,8 +70,82 @@ public sealed class BenchmarkCorpusProvider(DavDatabaseClient db)
             Log.Warning(e, "Coherent health benchmark corpus gathering failed; using fallback corpus.");
         }
 
-        if (best.Count > 0) return best;
-        return await GetSegmentPoolAsync(maxSegments, ct).ConfigureAwait(false);
+        if (fullCandidates.Count > 0) return fullCandidates;
+        if (partialBest.Count > 0) return [partialBest];
+
+        var fallback = await GetSegmentPoolAsync(maxSegments, ct).ConfigureAwait(false);
+        return fallback.Count > 0 ? [fallback] : [];
+    }
+
+    public async Task<List<string>> GetHealthSegmentPoolAsync(
+        int maxSegments,
+        CancellationToken ct)
+    {
+        var candidates = await GetHealthCandidatePoolsAsync(maxSegments, ct).ConfigureAwait(false);
+        return candidates.Count > 0 ? candidates[0] : [];
+    }
+
+    /// <summary>
+    /// Builds candidate sequential startup corpora from distinct recently
+    /// completed files so baseline and pipelined trials download equal-sized,
+    /// distinct segments from a release actually carried by the tested provider.
+    /// </summary>
+    public async Task<List<List<string>>> GetStartupCandidatePoolsAsync(
+        int maxSegments,
+        CancellationToken ct)
+    {
+        var fullCandidates = new List<List<string>>();
+        var seenFullReleases = new HashSet<Guid>();
+        var partialBest = new List<string>();
+        try
+        {
+            var recentNzbItems = await db.Ctx.Items
+                .Where(x => x.Type == DavItem.ItemType.UsenetFile && x.SubType == DavItem.ItemSubType.NzbFile)
+                .OrderByDescending(x => x.CreatedAt)
+                .Take(MaxNzbFilesToScan)
+                .ToListAsync(ct)
+                .ConfigureAwait(false);
+
+            foreach (var item in recentNzbItems)
+            {
+                ct.ThrowIfCancellationRequested();
+                var releaseKey = item.HistoryItemId ?? item.ParentId ?? item.Id;
+                if (seenFullReleases.Contains(releaseKey)) continue;
+
+                var nzbFile = await db.GetDavNzbFileAsync(item, ct).ConfigureAwait(false);
+                if (nzbFile?.SegmentIds is not { Length: > 0 } ids) continue;
+
+                var candidate = SelectStartupSegments(ids, maxSegments);
+                if (candidate.Count >= maxSegments)
+                {
+                    seenFullReleases.Add(releaseKey);
+                    fullCandidates.Add(candidate);
+                    if (fullCandidates.Count >= MaxStartupCandidates) break;
+                }
+                else if (candidate.Count > partialBest.Count)
+                {
+                    partialBest = candidate;
+                }
+            }
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            Log.Warning(e, "Coherent startup benchmark corpus gathering failed; using fallback corpus.");
+        }
+
+        if (fullCandidates.Count > 0) return fullCandidates;
+        if (partialBest.Count > 0) return [partialBest];
+
+        var fallback = await GetSegmentPoolAsync(maxSegments, ct).ConfigureAwait(false);
+        return fallback.Count > 0 ? [fallback] : [];
+    }
+
+    public async Task<List<string>> GetStartupSegmentPoolAsync(
+        int maxSegments,
+        CancellationToken ct)
+    {
+        var candidates = await GetStartupCandidatePoolsAsync(maxSegments, ct).ConfigureAwait(false);
+        return candidates.Count > 0 ? candidates[0] : [];
     }
 
     public async Task<List<string>> GetSegmentPoolAsync(int maxSegments, CancellationToken ct)
@@ -163,6 +240,14 @@ public sealed class BenchmarkCorpusProvider(DavDatabaseClient db)
             if (pool.Count >= maxSegments) break;
         }
 
+        return pool;
+    }
+
+    internal static List<string> SelectStartupSegments(IEnumerable<string> ids, int maxSegments)
+    {
+        var pool = new List<string>(Math.Max(0, maxSegments));
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        AddIds(pool, seen, ids, maxSegments);
         return pool;
     }
 
