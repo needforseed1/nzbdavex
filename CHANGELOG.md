@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.9.0](https://github.com/needforseed1/nzbdavex/compare/v1.8.0...v1.9.0) (2026-12-11)
+
+### Improvements
+
+* Releases that pack an uncompressed RAR4 or RAR5 archive inside another stored RAR archive—including classic `.rar`/`.r00` (and `.s00`–`.z99`) scene splits and `.part01.rar` sets—now import and stream directly via WebDAV and STRM without extracting to disk, and report the specific reason when an inner archive is incomplete, compressed, solid, or encrypted.
+* **Settings → Usenet** adds a server-side **Benchmark all** run that tests eligible providers one by one in the background so you can leave or refresh the page and still review and apply recommended connection and pipelining settings when it finishes.
+* Provider benchmarks now pause background library checks and idle connection warming while running, pick test articles each provider actually carries across multiple releases, use lighter sweeps for metered block accounts, and verify playback pipelining gains across two rounds before recommending them.
+* Healthy releases 30 days or older now recheck at twice your configured interval (up to 365 days) with a wider spread across large libraries, and background library checks use Primary providers first before falling back to Backup + article checks providers on missing articles.
+
+### Fixes
+
+* Generic greeting or login refusals from a Usenet provider no longer lower its connection pool cap; pools now step down only when the server explicitly reports a connection or stream limit, and refusal logs omit raw server replies so echoed credentials are never recorded.
+
 ## [1.8.0](https://github.com/needforseed1/nzbdavex/compare/v1.7.0...v1.8.0) (2026-12-09)
 
 ### Improvements
