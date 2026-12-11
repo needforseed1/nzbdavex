@@ -19,6 +19,7 @@ using NzbWebDAV.Queue.DeobfuscationSteps._2.GetPar2FileDescriptors;
 using NzbWebDAV.Queue.DeobfuscationSteps._3.GetFileInfos;
 using NzbWebDAV.Queue.FileAggregators;
 using NzbWebDAV.Queue.FileProcessors;
+using NzbWebDAV.Queue.NestedRarExpansion;
 using NzbWebDAV.Queue.PostProcessors;
 using NzbWebDAV.Services;
 using NzbWebDAV.Utils;
@@ -874,20 +875,8 @@ public class QueueItemProcessor(
         if (needsPostPrepHealthCheck && !deferHealthCheck)
             StartHealthCheck("processors", priorOverlappedHealthTask);
 
-        List<BaseProcessor.Result?> fileProcessingResultsAll;
-        try
+        async Task CancelAndDrainActiveHealthCheckAsync()
         {
-            fileProcessingResultsAll = await BoundedTaskGroup.RunAsync(
-                fileProcessors,
-                (createProcessor, processorToken) => createProcessor(processorToken)
-                    .ProcessAsync(part2Progress.SubProgress),
-                processorConcurrency,
-                ct).ConfigureAwait(false);
-        }
-        catch
-        {
-            RecordPrepProgress("processors", msPar2, msRar, stepTimer.ElapsedMilliseconds,
-                lazyRarResult is not null);
             await healthCts.CancelAsync().ConfigureAwait(false);
             if (healthCheckTask is not null)
             {
@@ -904,7 +893,23 @@ public class QueueItemProcessor(
                     _healthDurationMs = ToDurationMs(healthTimer?.ElapsedMilliseconds ?? 0);
                 }
             }
+        }
 
+        List<BaseProcessor.Result?> fileProcessingResultsAll;
+        try
+        {
+            fileProcessingResultsAll = await BoundedTaskGroup.RunAsync(
+                fileProcessors,
+                (createProcessor, processorToken) => createProcessor(processorToken)
+                    .ProcessAsync(part2Progress.SubProgress),
+                processorConcurrency,
+                ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            RecordPrepProgress("processors", msPar2, msRar, stepTimer.ElapsedMilliseconds,
+                lazyRarResult is not null);
+            await CancelAndDrainActiveHealthCheckAsync().ConfigureAwait(false);
             throw;
         }
 
@@ -913,6 +918,34 @@ public class QueueItemProcessor(
             .Select(x => x!)
             .ToList();
         if (lazyRarResult is not null) fileProcessingResults.Add(lazyRarResult);
+
+        // Expand one level of stored (m0), non-solid, unencrypted nested RAR sets
+        // during preparation (before post-prep full health checks and _preparationCompleted)
+        // so inner header reads do not contend with STAT health pools and retain prep failure semantics.
+        NestedRarExpansionOutcome nestedRarOutcome;
+        try
+        {
+            var nestedTimer = Stopwatch.StartNew();
+            nestedRarOutcome = await NestedRarExpansionStep.ExpandAsync(
+                fileProcessingResults, usenetClient, ct).ConfigureAwait(false);
+            fileProcessingResults = nestedRarOutcome.Results;
+            if (nestedRarOutcome.ExpandedFileCount > 0 || nestedRarOutcome.SkipReasons.Count > 0)
+            {
+                Log.Information(
+                    "queue-stage nzo={NzoId} job={JobName} stage=nested-rar done ms={ElapsedMs} expanded={Expanded} consumed={Consumed} skipped={Skipped}",
+                    queueItem.Id, queueItem.JobName, nestedTimer.ElapsedMilliseconds,
+                    nestedRarOutcome.ExpandedFileCount, nestedRarOutcome.ConsumedSegmentCount,
+                    nestedRarOutcome.SkipReasons.Count);
+            }
+        }
+        catch
+        {
+            RecordPrepProgress("processors", msPar2, msRar, stepTimer.ElapsedMilliseconds,
+                lazyRarResult is not null);
+            await CancelAndDrainActiveHealthCheckAsync().ConfigureAwait(false);
+            throw;
+        }
+
         var msProcessors = stepTimer.ElapsedMilliseconds;
         RecordPrepProgress("processors", msPar2, msRar, msProcessors, lazyRarResult is not null);
         // Lazy archive mounting can leave no file processors to report the
@@ -968,6 +1001,20 @@ public class QueueItemProcessor(
                 foreach (var video in multipartMkvVideos)
                 {
                     var lastPartSegments = video.Parts[^1].SegmentIds;
+                    if (lastPartSegments.Length > 0)
+                        FetchFirstSegmentsStep.TrySeedSegmentInBackground(usenetClient, lastPartSegments[^1]);
+                }
+            }
+            var nestedRarVideos = fileProcessingResults
+                .OfType<NestedRarResult>()
+                .SelectMany(r => r.Files)
+                .Where(f => FilenameUtil.IsVideoFile(f.PathWithinArchive) && f.FileParts.Length > 0)
+                .ToList();
+            if (nestedRarVideos.Count is >= 1 and <= 2)
+            {
+                foreach (var video in nestedRarVideos)
+                {
+                    var lastPartSegments = video.FileParts[^1].SegmentIds;
                     if (lastPartSegments.Length > 0)
                         FetchFirstSegmentsStep.TrySeedSegmentInBackground(usenetClient, lastPartSegments[^1]);
                 }
@@ -1049,7 +1096,10 @@ public class QueueItemProcessor(
 
             // validate video files found
             if (configManager.IsEnsureImportableVideoEnabled())
-                new EnsureImportableVideoValidator(dbClient).ThrowIfValidationFails();
+            {
+                var nestedFailureReason = nestedRarOutcome.FormatNoImportableVideoFailureMessage();
+                new EnsureImportableVideoValidator(dbClient, nestedFailureReason).ThrowIfValidationFails();
+            }
 
             // create strm files, if necessary
             if (configManager.GetImportStrategy() == "strm")

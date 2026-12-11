@@ -32,6 +32,7 @@ public class NzbFileStream(
     // describe the complete underlying volume, including archive trailers.
     private long? _verifiedSegmentSize;
     private long SegmentSearchSize => _verifiedSegmentSize ?? TryGetVerifiedVolumeSizeHint() ?? fileSize;
+    internal bool ThrowOnMissingArticle { get; set; }
 
     public void SetReadBudget(long? maxBytes)
     {
@@ -137,7 +138,7 @@ public class NzbFileStream(
                     RecordUniformPartSizeHint(guess, header);
                     return new LongRange(header.PartOffset, header.PartOffset + header.PartSize);
                 }
-                catch (UsenetArticleNotFoundException e) when (!authoritativeSize.HasValue)
+                catch (UsenetArticleNotFoundException e) when (!authoritativeSize.HasValue && !ThrowOnMissingArticle)
                 {
                     // The probe segment itself is missing — synthesize a range strictly
                     // inside the current narrowed search bounds so interpolation converges
@@ -569,7 +570,8 @@ public class NzbFileStream(
             : ExpectedSegmentSize * effectiveArticleCapacity;
         var effectiveTargetBytes = Math.Min(effectiveReadAheadBytes, capacityBytes);
         return MultiSegmentStream.Create(segmentIds, usenetClient, bufferedArticleCapacity, effectiveTargetBytes,
-            ExpectedSegmentSize, failFastOnFirstSegment, cancellationToken, urgentFirstSegment, maxBytesToRead);
+            ExpectedSegmentSize, failFastOnFirstSegment, cancellationToken, urgentFirstSegment, maxBytesToRead,
+            throwOnMissingArticle: ThrowOnMissingArticle);
     }
 
     internal static int CalculateBufferedArticleCapacity(long targetBytes, long expectedSegmentSize)

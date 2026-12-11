@@ -11,6 +11,7 @@ public class UnbufferedMultiSegmentStream : FastReadOnlyNonSeekableStream
     private readonly INntpClient _usenetClient;
     private readonly long _expectedSegmentSize;
     private readonly bool _failFastOnFirstSegment;
+    private readonly bool _throwOnMissingArticle;
     private readonly PlaybackRequestDiagnostics? _playbackDiagnostics;
     private Stream? _stream;
     private int _currentIndex;
@@ -24,12 +25,14 @@ public class UnbufferedMultiSegmentStream : FastReadOnlyNonSeekableStream
         Memory<string> segmentIds,
         INntpClient usenetClient,
         long expectedSegmentSize,
-        bool failFastOnFirstSegment = false)
+        bool failFastOnFirstSegment = false,
+        bool throwOnMissingArticle = false)
     {
         _segmentIds = segmentIds;
         _usenetClient = usenetClient;
         _expectedSegmentSize = expectedSegmentSize;
         _failFastOnFirstSegment = failFastOnFirstSegment;
+        _throwOnMissingArticle = throwOnMissingArticle;
         _playbackDiagnostics = PlaybackDiagnosticContext.Current;
     }
 
@@ -57,7 +60,7 @@ public class UnbufferedMultiSegmentStream : FastReadOnlyNonSeekableStream
                     if (body.Stream is null)
                     {
                         CompleteUpstreamOperation();
-                        if (_failFastOnFirstSegment && isFirstSegment)
+                        if (_throwOnMissingArticle || (_failFastOnFirstSegment && isFirstSegment))
                             throw new UsenetArticleNotFoundException(segmentId);
                         _stream = CreateZeroFillStream(segmentId, null);
                     }
@@ -69,7 +72,7 @@ public class UnbufferedMultiSegmentStream : FastReadOnlyNonSeekableStream
                 catch (UsenetArticleNotFoundException e)
                 {
                     CompleteUpstreamOperation();
-                    if (_failFastOnFirstSegment && isFirstSegment)
+                    if (_throwOnMissingArticle || (_failFastOnFirstSegment && isFirstSegment))
                         throw;
                     _stream = CreateZeroFillStream(e.SegmentId, e);
                 }

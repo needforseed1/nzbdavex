@@ -6,13 +6,16 @@ using NzbWebDAV.Utils;
 
 namespace NzbWebDAV.Queue.PostProcessors;
 
-public class EnsureImportableVideoValidator(DavDatabaseClient dbClient)
+public class EnsureImportableVideoValidator(DavDatabaseClient dbClient, string? failureReason = null)
 {
     public void ThrowIfValidationFails()
     {
         if (!IsValid())
         {
-            throw new NoVideoFilesFoundException("No importable videos found.");
+            var message = string.IsNullOrWhiteSpace(failureReason)
+                ? "No importable videos found."
+                : failureReason;
+            throw new NoVideoFilesFoundException(message);
         }
     }
 

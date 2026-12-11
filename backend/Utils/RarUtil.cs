@@ -159,6 +159,87 @@ public static class RarUtil
         }
     }
 
+    internal sealed record NestedVolumeHeadersResult(
+        List<IRarHeader> Headers,
+        bool HasEncryptedHeaders);
+
+    // Reads headers from an assembled virtual inner RAR volume for one-level
+    // nested RAR expansion. Unlike GetRarHeadersAsync, this:
+    // - does not throw on compressed non-video companions (letting the caller
+    //   skip them without aborting stored inner videos),
+    // - detects encrypted inner headers without attempting password decryption,
+    // - stops immediately after a split-after file header to avoid seeking past
+    //   its payload to EndArchive.
+    internal static async Task<NestedVolumeHeadersResult> ReadNestedVolumeHeadersAsync(
+        Stream stream,
+        CancellationToken ct)
+    {
+        await using var cancellableStream = new CancellableStream(stream, ct);
+        try
+        {
+            var readerOptions = new ReaderOptions { Password = null };
+            var headerFactory = new RarHeaderFactory(StreamingMode.Seekable, readerOptions);
+            var headers = new List<IRarHeader>();
+            await foreach (var header in headerFactory
+                               .ReadHeadersAsync(cancellableStream, ct)
+                               .WithCancellation(ct)
+                               .ConfigureAwait(false))
+            {
+                if (header.HeaderType == HeaderType.Crypt)
+                    return new NestedVolumeHeadersResult(headers, HasEncryptedHeaders: true);
+
+                if (header.HeaderType == HeaderType.Archive)
+                {
+                    headers.Add(header);
+                    if (header.GetArchiveIsEncrypted())
+                        return new NestedVolumeHeadersResult(headers, HasEncryptedHeaders: true);
+                    continue;
+                }
+
+                if (header.HeaderType == HeaderType.EndArchive)
+                {
+                    headers.Add(header);
+                    continue;
+                }
+
+                if (header.HeaderType == HeaderType.Service)
+                {
+                    await SkipServiceCommentAsync(cancellableStream, header, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (header.HeaderType != HeaderType.File || header.IsDirectory() ||
+                    header.GetFileName() == "QO")
+                    continue;
+
+                headers.Add(header);
+
+                // A split-after file consumes the remainder of this volume;
+                // stop scanning here rather than seeking past its payload.
+                if (header.GetIsSplitAfter())
+                    break;
+            }
+
+            return new NestedVolumeHeadersResult(headers, HasEncryptedHeaders: false);
+        }
+        catch (Exception e) when (e.TryGetCausingException(out UsenetArticleNotFoundException? missingArticleException))
+        {
+            throw missingArticleException!;
+        }
+        catch (Exception e) when (e.TryGetCausingException(out RetryableDownloadException? retryableException))
+        {
+            throw retryableException!;
+        }
+        catch (Exception e) when (e.TryGetCausingException(out UsenetArticleUnverifiableException? unverifiableException))
+        {
+            throw unverifiableException!;
+        }
+        catch (InvalidFormatException e)
+        {
+            throw AddStreamPosition(e, cancellableStream);
+        }
+    }
+
     private static List<IRarHeader> GetRarHeaders(Stream stream, string? password, CancellationToken ct)
     {
         try

@@ -54,9 +54,29 @@ public static class RarHeaderExtensions
         return (bool)header.GetReflectionProperty("IsFirstVolume")!;
     }
 
+    public static bool GetIsSplitBefore(this IRarHeader header)
+    {
+        return (bool)header.GetReflectionProperty("IsSplitBefore")!;
+    }
+
     public static bool GetIsSplitAfter(this IRarHeader header)
     {
         return (bool)header.GetReflectionProperty("IsSplitAfter")!;
+    }
+
+    public static bool GetIsVolume(this IRarHeader header)
+    {
+        return (bool)header.GetReflectionProperty("IsVolume")!;
+    }
+
+    public static bool GetArchiveIsEncrypted(this IRarHeader header)
+    {
+        return header.GetReflectionProperty("IsEncrypted") as bool? == true;
+    }
+
+    public static bool GetIsRar5(this IRarHeader header)
+    {
+        return (bool)header.GetReflectionProperty("IsRar5")!;
     }
 
     public static byte[]? GetR4Salt(this IRarHeader header)

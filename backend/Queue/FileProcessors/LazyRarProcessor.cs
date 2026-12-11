@@ -117,6 +117,15 @@ public class LazyRarProcessor(
         }
 
         var pathInArchive = fileHeader.GetFileName();
+        if (fileHeaders.Any(h => FilenameUtil.IsRarFile(h.GetFileName())))
+        {
+            var nestedMember = fileHeaders.First(h => FilenameUtil.IsRarFile(h.GetFileName())).GetFileName();
+            Log.Information(
+                "LazyRarProcessor: {File} contains nested RAR member {Inner}, falling back to eager",
+                firstInfo.FileName, nestedMember);
+            return null;
+        }
+
         var aesParams = fileHeader.GetAesParams(password, ct);
         if (fileHeader.GetIsEncrypted() && aesParams is null)
         {
@@ -319,9 +328,11 @@ public class LazyRarProcessor(
 
         bool IsSkippableLeadingCompanion(IRarHeader header)
         {
+            if (FilenameUtil.IsRarFile(header.GetFileName()))
+                return false;
             if (header.GetIsSolid() || header.GetCompressionMethod() != 0)
                 return false;
-            if ((bool)header.GetReflectionProperty("IsSplitBefore")! || header.GetIsSplitAfter())
+            if (header.GetIsSplitBefore() || header.GetIsSplitAfter())
                 return false;
 
             var aes = header.GetAesParams(password, ct);

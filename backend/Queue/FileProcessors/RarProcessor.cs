@@ -52,11 +52,14 @@ public class RarProcessor(
                     PathWithinArchive = x.GetFileName(),
                     ByteRangeWithinPart = LongRange.FromStartAndSize(
                         x.GetDataStartPosition(),
-                        x.GetAdditionalDataSize()
+                        x.GetCompressedSize()
                     ),
                     AesParams = aesParams,
                     FileUncompressedSize = x.GetUncompressedSize(),
                     ReleaseDate = fileInfo.ReleaseDate,
+                    IsSplitBefore = x.GetIsSplitBefore(),
+                    IsSplitAfter = x.GetIsSplitAfter(),
+                    IsSolid = x.GetIsSolid(),
                 };
             }).ToArray();
 
@@ -115,7 +118,7 @@ public class RarProcessor(
     {
         // remove the .rar extension and remove the .partXX if it exists
         var sansExtension = Path.GetFileNameWithoutExtension(fileInfo.FileName);
-        sansExtension = Regex.Replace(sansExtension, @"\.part\d+$", "");
+        sansExtension = Regex.Replace(sansExtension, @"\.part\d+$", "", RegexOptions.IgnoreCase);
         return sansExtension;
     }
 
@@ -199,6 +202,9 @@ public class RarProcessor(
         public required AesParams? AesParams { get; init; }
 
         public required long FileUncompressedSize { get; init; }
+        public bool IsSplitBefore { get; init; }
+        public bool IsSplitAfter { get; init; }
+        public bool IsSolid { get; init; }
     }
 
     public record PartNumber

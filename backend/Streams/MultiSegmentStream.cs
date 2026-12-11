@@ -50,12 +50,13 @@ public class MultiSegmentStream : FastReadOnlyNonSeekableStream
         bool failFastOnFirstSegment,
         CancellationToken cancellationToken,
         bool urgentFirstSegment = true,
-        long? maxBytesToRead = null
+        long? maxBytesToRead = null,
+        bool throwOnMissingArticle = false
     )
     {
         if (bufferedArticleCapacity == 0)
             return new UnbufferedMultiSegmentStream(
-                segmentIds, usenetClient, expectedSegmentSize, failFastOnFirstSegment);
+                segmentIds, usenetClient, expectedSegmentSize, failFastOnFirstSegment, throwOnMissingArticle);
 
         return new MultiSegmentStream(segmentIds, usenetClient, bufferedArticleCapacity, usenetClient.PipeliningDepth,
             readAheadTargetBytes, expectedSegmentSize, failFastOnFirstSegment, urgentFirstSegment,

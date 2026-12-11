@@ -4,6 +4,7 @@ using NzbWebDAV.Database.Models;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Models;
 using NzbWebDAV.Queue.FileProcessors;
+using NzbWebDAV.Queue.NestedRarExpansion;
 using NzbWebDAV.Utils;
 
 namespace NzbWebDAV.Queue.FileAggregators;
@@ -21,7 +22,18 @@ public class RarAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, b
             .SelectMany(x => x.StoredFileSegments)
             .ToList();
 
-        ProcessArchive(fileSegments);
+        var nestedFiles = processorResults
+            .OfType<NestedRarResult>()
+            .SelectMany(x => x.Files)
+            .ToList();
+
+        var totalEagerFiles = fileSegments
+            .Select(x => x.PathWithinArchive)
+            .Distinct()
+            .Count() + nestedFiles.Count;
+
+        ProcessArchive(fileSegments, totalEagerFiles);
+        ProcessNestedFiles(nestedFiles, totalEagerFiles);
 
         foreach (var lazy in processorResults.OfType<LazyRarProcessor.Result>())
             ProcessLazyArchive(lazy);
@@ -104,7 +116,49 @@ public class RarAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, b
         }
     }
 
-    private void ProcessArchive(List<RarProcessor.StoredFileSegment> fileSegments)
+    private void ProcessNestedFiles(List<NestedRarFile> nestedFiles, int totalEagerFiles)
+    {
+        foreach (var nestedFile in nestedFiles)
+        {
+            var pathWithinArchive = nestedFile.PathWithinArchive;
+            var parentDirectory = EnsureParentDirectory(pathWithinArchive);
+            var name = Path.GetFileName(pathWithinArchive);
+
+            if (totalEagerFiles == 1 && ObfuscationUtil.IsProbablyObfuscated(name))
+                name = mountDirectory.Name + Path.GetExtension(name);
+
+            var davMultipartFile = new DavMultipartFile
+            {
+                Id = Guid.NewGuid(),
+                Metadata = new DavMultipartFile.Meta
+                {
+                    AesParams = null,
+                    FileParts = nestedFile.FileParts,
+                    PathInArchive = pathWithinArchive,
+                }
+            };
+
+            var davItem = DavItem.New(
+                id: Guid.NewGuid(),
+                parent: parentDirectory,
+                name: name,
+                fileSize: nestedFile.FileSize,
+                type: DavItem.ItemType.UsenetFile,
+                subType: DavItem.ItemSubType.MultipartFile,
+                releaseDate: nestedFile.ReleaseDate,
+                lastHealthCheck: checkedFullHealth ? DateTimeOffset.UtcNow : null,
+                historyItemId: MountDirectory.HistoryItemId,
+                fileBlobId: davMultipartFile.Id,
+                nzbBlobId: MountDirectory.HistoryItemId,
+                healthRecheckIntervalDays: healthRecheckIntervalDays
+            );
+
+            dbClient.Ctx.Items.Add(davItem);
+            dbClient.Ctx.BlobMultipartFiles.Add(davMultipartFile);
+        }
+    }
+
+    private void ProcessArchive(List<RarProcessor.StoredFileSegment> fileSegments, int totalEagerFiles)
     {
         var archiveFiles = new Dictionary<string, List<RarProcessor.StoredFileSegment>>();
         foreach (var fileSegment in fileSegments)
@@ -130,7 +184,7 @@ public class RarAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, b
 
             // If there is only one file in the archive and the file-name is obfuscated,
             // then rename the file to the same name as the containing mount directory.
-            if (archiveFiles.Count == 1 && ObfuscationUtil.IsProbablyObfuscated(name))
+            if (totalEagerFiles == 1 && ObfuscationUtil.IsProbablyObfuscated(name))
                 name = mountDirectory.Name + Path.GetExtension(name);
 
             var davMultipartFile = new DavMultipartFile()

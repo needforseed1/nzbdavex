@@ -9,6 +9,7 @@ public class BlobStore
 {
     private static readonly int CompressionLevel = 1;
     private static readonly string ConfigPath = DavDatabaseContext.ConfigPath;
+    private static readonly AsyncLocal<string?> ConfigPathOverride = new();
     private static readonly Lock LockObj = new();
     private static readonly MemoryCache MetadataCache = new(new MemoryCacheOptions
     {
@@ -17,6 +18,18 @@ public class BlobStore
     private static readonly TimeSpan MetadataCacheSlidingExpiration = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan MetadataCacheAbsoluteExpiration = TimeSpan.FromMinutes(10);
 
+    internal static IDisposable UseConfigPathOverride(string configPath)
+    {
+        var previous = ConfigPathOverride.Value;
+        ConfigPathOverride.Value = configPath;
+        return new ConfigPathOverrideScope(previous);
+    }
+
+    private sealed class ConfigPathOverrideScope(string? previous) : IDisposable
+    {
+        public void Dispose() => ConfigPathOverride.Value = previous;
+    }
+
     private static string GetBlobPath(Guid id)
     {
         var guidStr = id.ToString("N"); // Without hyphens
@@ -24,7 +37,7 @@ public class BlobStore
         var nextTwo = guidStr.Substring(2, 2);
         var fileName = id.ToString(); // With hyphens for readability
 
-        return Path.Combine(ConfigPath, "blobs", firstTwo, nextTwo, fileName);
+        return Path.Combine(ConfigPathOverride.Value ?? ConfigPath, "blobs", firstTwo, nextTwo, fileName);
     }
 
     private static FileStream OpenTemporaryBlobWrite(string blobPath, out string temporaryPath)
