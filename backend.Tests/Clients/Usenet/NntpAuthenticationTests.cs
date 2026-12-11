@@ -12,7 +12,6 @@ public class NntpAuthenticationTests
     [Theory]
     [InlineData("502 Too many connections.")]
     [InlineData("482 Connection limit reached")]
-    [InlineData("502 Access denied")]
     [InlineData("481 Maximum connections exceeded")]
     public async Task ConnectionLimitAuthResponseIsClassifiedAsConnectionLimit(string authResponse)
     {
@@ -24,13 +23,20 @@ public class NntpAuthenticationTests
             () => client.AuthenticateAsync("user", "pass", server.Timeout));
 
         Assert.IsType<UsenetConnectionLimitException>(failure.InnerException);
+        Assert.Contains(authResponse[..3], failure.Message);
+        Assert.Contains("connection limit", failure.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Theory]
     [InlineData("481 Authentication failed")]
     [InlineData("502 Authentication rejected")]
     [InlineData("482 Invalid username or password")]
-    public async Task CredentialRejectionIsNotClassifiedAsConnectionLimit(string authResponse)
+    [InlineData("502 Access denied to your node")]
+    [InlineData("482 Temporarily unavailable")]
+    [InlineData("502 Too many connection attempts")]
+    [InlineData("502")]
+    [InlineData("482")]
+    public async Task OtherLoginRefusalsPreserveCodeWithoutReducingCapacity(string authResponse)
     {
         await using var server = ScriptedNntpServer.Start("200 ready", authResponse);
         using var client = new BaseNntpClient();
@@ -40,6 +46,29 @@ public class NntpAuthenticationTests
             () => client.AuthenticateAsync("user", "pass", server.Timeout));
 
         Assert.False(failure.TryGetCausingException(out UsenetConnectionLimitException _));
+        Assert.Contains(authResponse[..3], failure.Message);
+    }
+
+    [Theory]
+    [InlineData("502 Access denied to your node", "502", "access denied")]
+    [InlineData("Malformed response", "no code", "invalid NNTP reply")]
+    public async Task LoginRefusalRecordsSafeReasonWhenProviderEchoesCredentials(
+        string reply, string expectedCode, string expectedReason)
+    {
+        const string username = "subscriber@example.test";
+        const string password = "secret-test-value";
+        await using var server = ScriptedNntpServer.Start("200 ready",
+            $"{reply} for {username} with password {password}");
+        using var client = new BaseNntpClient();
+        await client.ConnectAsync("127.0.0.1", server.Port, false, server.Timeout);
+
+        var failure = await Assert.ThrowsAsync<CouldNotLoginToUsenetException>(
+            () => client.AuthenticateAsync(username, password, server.Timeout));
+
+        Assert.Contains(expectedCode, failure.Message);
+        Assert.Contains(expectedReason, failure.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(username, failure.ToString());
+        Assert.DoesNotContain(password, failure.ToString());
     }
 
     [Theory]
@@ -54,18 +83,24 @@ public class NntpAuthenticationTests
             () => client.ConnectAsync("127.0.0.1", server.Port, false, server.Timeout));
 
         Assert.True(failure.TryGetCausingException(out UsenetConnectionLimitException _));
+        Assert.Contains(greeting[..3], failure.Message);
+        Assert.Contains("connection limit", failure.Message, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
-    public async Task UnrelatedGreetingRejectionIsNotClassifiedAsConnectionLimit()
+    [Theory]
+    [InlineData("400 Service discontinued")]
+    [InlineData("502 Access denied to your node")]
+    [InlineData("482 Temporarily unavailable")]
+    public async Task UnrelatedGreetingRejectionIsNotClassifiedAsConnectionLimit(string greeting)
     {
-        await using var server = ScriptedNntpServer.Start("400 Service discontinued");
+        await using var server = ScriptedNntpServer.Start(greeting);
         using var client = new BaseNntpClient();
 
         var failure = await Assert.ThrowsAsync<CouldNotConnectToUsenetException>(
             () => client.ConnectAsync("127.0.0.1", server.Port, false, server.Timeout));
 
         Assert.False(failure.TryGetCausingException(out UsenetConnectionLimitException _));
+        Assert.Contains(greeting[..3], failure.Message);
     }
 
     private sealed class ScriptedNntpServer : IAsyncDisposable

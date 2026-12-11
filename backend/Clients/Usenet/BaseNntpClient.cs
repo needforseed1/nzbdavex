@@ -4,6 +4,7 @@ using NzbWebDAV.Clients.Usenet.Contexts;
 using NzbWebDAV.Clients.Usenet.Models;
 using NzbWebDAV.Exceptions;
 using NzbWebDAV.Extensions;
+using Serilog;
 using UsenetSharp.Clients;
 using UsenetSharp.Exceptions;
 using UsenetSharp.Models;
@@ -21,20 +22,24 @@ namespace NzbWebDAV.Clients.Usenet;
 public class BaseNntpClient : NntpClient
 {
     private readonly UsenetClient _client = new();
+    private string? _host;
 
     public override async Task ConnectAsync(string host, int port, bool useSsl, CancellationToken cancellationToken)
     {
         try
         {
             await _client.ConnectAsync(host, port, useSsl, cancellationToken);
+            _host = host;
         }
-        catch (UsenetConnectionException e) when (IsConnectionLimitResponse(e.ResponseCode ?? 0, e.Message))
+        catch (UsenetConnectionException e) when (e.ResponseCode is int code)
         {
-            // Some providers refuse the greeting once the account is at its
-            // connection limit. That is capacity backpressure, not an outage.
+            var refusal = RecordSetupRefusal(host, "greeting", code, e.Message);
+            throw new CouldNotConnectToUsenetException(refusal.Message, refusal.Limit);
+        }
+        catch (UsenetProtocolException)
+        {
             throw new CouldNotConnectToUsenetException(
-                "Usenet host refused the connection: connection limit reached.",
-                new UsenetConnectionLimitException($"Connection limit at greeting: {e.Message}"));
+                RecordSetupRefusal(host, "greeting", null, "").Message);
         }
         catch (Exception e) when (!e.IsCancellationException())
         {
@@ -50,27 +55,33 @@ public class BaseNntpClient : NntpClient
         CancellationToken cancellationToken
     )
     {
+        UsenetResponse response;
         try
         {
-            var response = await _client.AuthenticateAsync(user, pass, cancellationToken);
-            if (!response.Success)
-            {
-                var message = $"Could not login to usenet host: {response.ResponseMessage}";
-                if (IsConnectionLimitResponse(response.ResponseCode, response.ResponseMessage))
-                    throw new UsenetConnectionLimitException(message);
-                throw new CouldNotLoginToUsenetException(message);
-            }
-
-            return response;
+            response = await _client.AuthenticateAsync(user, pass, cancellationToken);
+        }
+        catch (UsenetProtocolException)
+        {
+            throw new CouldNotLoginToUsenetException(
+                RecordSetupRefusal(_host, "authentication", null, "").Message);
         }
         catch (Exception e) when (!e.IsCancellationException())
         {
             throw new CouldNotLoginToUsenetException("Could not login to usenet host.", e);
         }
+
+        if (response.Success) return response;
+        var refusal = RecordSetupRefusal(_host, "authentication", response.ResponseCode, response.ResponseMessage);
+        throw new CouldNotLoginToUsenetException(refusal.Message, refusal.Limit);
     }
 
+    // 482 and 502 cover several kinds of refusal. Only an explicit connection or
+    // stream quota should lower the pool's effective maximum.
     private static readonly Regex ConnectionLimitText = new(
-        @"too many connection|connection limit|max(?:imum)?[^.]*connection|exceed[^.]*connection|too many[^.]*stream",
+        @"\btoo many (?:simultaneous |concurrent |active |open )?(?:connections|streams)\b|" +
+        @"\b(?:max(?:imum)? (?:allowed |number of )?(?:simultaneous |concurrent )?(?:connections|connection count)|" +
+        @"connections? limit)\b|" +
+        @"\bexceeded (?:the |your )?(?:allowed )?(?:number of )?(?:concurrent )?connections\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private static readonly Regex CredentialRejectionText = new(
@@ -79,17 +90,22 @@ public class BaseNntpClient : NntpClient
         @"authenticat(?:ion|e)\s+(?:failed|rejected|invalid)|auth(?:entication)?\s+failure",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    /// <summary>
-    /// Providers report an exhausted account connection limit inconsistently:
-    /// by wording, or by a bare 482/502 at login or greeting. A 502 that names
-    /// bad credentials is still a credential rejection.
-    /// </summary>
-    internal static bool IsConnectionLimitResponse(int responseCode, string? responseMessage)
+    // Provider replies can echo AUTHINFO arguments. Only fixed descriptions may
+    // reach logs or the exception chain, including when the reply is malformed.
+    private static (string Message, UsenetConnectionLimitException? Limit) RecordSetupRefusal(
+        string? host, string stage, int? code, string reply)
     {
-        var text = responseMessage ?? string.Empty;
-        if (ConnectionLimitText.IsMatch(text)) return true;
-        if (CredentialRejectionText.IsMatch(text)) return false;
-        return responseCode is 482 or 502;
+        var quota = ConnectionLimitText.IsMatch(reply);
+        var reason = quota ? "connection limit"
+            : code is null ? "invalid NNTP reply"
+            : CredentialRejectionText.IsMatch(reply) ? "authentication rejected"
+            : reply.Contains("access denied", StringComparison.OrdinalIgnoreCase) ? "access denied"
+            : reply.Contains("unavailable", StringComparison.OrdinalIgnoreCase) ? "service unavailable"
+            : "provider refused request";
+        Log.Warning("NNTP provider {Provider} refused {Stage} (code={ResponseCode}, reason={Reason})",
+            host, stage, code, reason);
+        var message = $"NNTP {stage} refused ({code?.ToString() ?? "no code"}): {reason}.";
+        return (message, quota ? new UsenetConnectionLimitException(message) : null);
     }
 
     public override Task<UsenetStatResponse> StatAsync(SegmentId segmentId, CancellationToken cancellationToken)
@@ -262,7 +278,7 @@ public class BaseNntpClient : NntpClient
     {
         if (IsArticleMissingResponse(response.ResponseType))
             throw new UsenetArticleNotFoundException(segmentId);
-        if (IsConnectionLimitResponse(response.ResponseCode, response.ResponseMessage))
+        if (ConnectionLimitText.IsMatch(response.ResponseMessage))
             throw new UsenetConnectionLimitException(
                 $"NNTP {command} rejected by connection limit ({response.ResponseCode}): {response.ResponseMessage}");
         throw new UsenetProtocolException(
