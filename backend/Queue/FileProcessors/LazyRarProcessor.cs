@@ -6,7 +6,6 @@ using NzbWebDAV.Exceptions;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Models;
 using NzbWebDAV.Models.Nzb;
-using NzbWebDAV.Par2Recovery;
 using NzbWebDAV.Queue.DeobfuscationSteps._3.GetFileInfos;
 using NzbWebDAV.Queue.PostProcessors;
 using NzbWebDAV.Services;
@@ -594,73 +593,72 @@ public class LazyRarProcessor(
 
     internal readonly record struct ParsedVolume(string BaseName, VolumeScheme Scheme, int Sequence);
 
-    // Identifies a clean, unambiguous single multi-volume RAR archive from NZB
-    // subject filenames so FetchFirstSegmentsStep can fetch only volume 0 while
-    // LazyRarProcessor handles the rest. Returns false whenever any non-blocklisted
-    // non-PAR2 file looks obfuscated or the RAR filenames are mixed/incomplete.
-    internal static bool TryIdentifySingleContiguousRarArchive(
-        IReadOnlyList<NzbFile> files,
-        HashSet<string> blocklistedFiles,
-        out NzbFile? firstVolume,
-        out HashSet<NzbFile> deferredTrailingVolumes)
+    internal sealed record RarPrepPlan(string Reason, NzbFile[] OrderedVolumes)
     {
-        firstVolume = null;
-        deferredTrailingVolumes = [];
-        if (files.Count < 2) return false;
+        // Probe the first volume, first continuation and final volume. Resolve
+        // each remaining payload from its own header before reading it.
+        public HashSet<NzbFile> DeferredVolumes { get; } =
+            OrderedVolumes.Length > 3 ? OrderedVolumes[2..^1].ToHashSet() : [];
+    }
 
+    // Only the sequence has to be identifiable. A random shared basename is
+    // common and has no bearing on the order of explicitly numbered volumes.
+    internal static RarPrepPlan PlanFirstSegmentFetches(
+        IReadOnlyList<NzbFile> files,
+        HashSet<string> blocklistedFiles)
+    {
         var rarParsed = new List<(NzbFile File, ParsedVolume Volume)>();
         foreach (var file in files)
         {
             if (file.Segments.Count == 0) continue;
             var name = file.GetSubjectFileName();
-            if (string.IsNullOrWhiteSpace(name)) return false;
-            if (Par2.IsRecoveryVolumeFileName(name) ||
-                name.EndsWith(".par2", StringComparison.OrdinalIgnoreCase))
+            if (name.EndsWith(".par2", StringComparison.OrdinalIgnoreCase) ||
+                BlocklistedFilePostProcessor.MatchesAnyPattern(name, blocklistedFiles))
                 continue;
-            if (BlocklistedFilePostProcessor.MatchesAnyPattern(name, blocklistedFiles))
-                continue;
-            if (ObfuscationUtil.IsProbablyObfuscated(name))
-                return false;
 
-            var parsed = ParseVolumeFromFilename(name);
-            if (parsed is not null)
+            var parsed = ParseVolumeFromFilename(name) ?? ParseExtendedLegacyVolume(name);
+            if (parsed is null)
             {
-                rarParsed.Add((file, parsed.Value));
+                // Companions are still fetched. An opaque file without a
+                // recognizable extension could be a missing archive volume.
+                if (FilenameUtil.IsRarFile(name) || string.IsNullOrWhiteSpace(name) ||
+                    (ObfuscationUtil.IsProbablyObfuscated(name) && !IsCompanion(name)))
+                    return new("unrecognized-subject", []);
+                continue;
             }
-            else if (FilenameUtil.IsRarFile(name))
-            {
-                // Looks like a RAR file but doesn't match a supported contiguous pattern.
-                return false;
-            }
+
+            rarParsed.Add((file, parsed.Value));
         }
 
-        if (rarParsed.Count < 2) return false;
+        return OrderForPrep(rarParsed);
 
-        var firstBase = rarParsed[0].Volume.BaseName;
-        var firstScheme = rarParsed[0].Volume.Scheme;
-        foreach (var (_, volume) in rarParsed)
-        {
-            if (!string.Equals(volume.BaseName, firstBase, StringComparison.OrdinalIgnoreCase))
-                return false;
-            if (volume.Scheme != firstScheme)
-                return false;
-        }
+        static bool IsCompanion(string name) =>
+            Path.GetExtension(name).ToLowerInvariant() is ".nfo" or ".sfv" or ".srt" or ".sub" or ".idx" or ".txt";
+    }
+
+    internal static RarPrepPlan OrderForPrep(List<(NzbFile File, ParsedVolume Volume)> rarParsed,
+        string reason = "deferred")
+    {
+        if (rarParsed.Count < 2)
+            return new("no-volume-set", []);
+
+        if (rarParsed.Any(r => r.Volume.Scheme != rarParsed[0].Volume.Scheme ||
+            !string.Equals(r.Volume.BaseName, rarParsed[0].Volume.BaseName, StringComparison.OrdinalIgnoreCase)))
+            return new("mixed-archives", []);
 
         var ordered = rarParsed.OrderBy(r => r.Volume.Sequence).ToList();
+        var first = ordered[0].Volume;
+        // Classic sets must start with .rar. The extended .s00 through
+        // .z99 suffixes are only accepted after a continuous run to .r99.
+        if (first.Sequence != 0 && !(first.Scheme == VolumeScheme.PartRar && first.Sequence == 1))
+            return new("missing-start", []);
         for (var i = 1; i < ordered.Count; i++)
         {
-            if (ordered[i].Volume.Sequence != ordered[i - 1].Volume.Sequence + 1)
-                return false;
+            if (ordered[i].Volume.Sequence != first.Sequence + i)
+                return new("gap-or-duplicate", []);
         }
 
-        firstVolume = ordered[0].File;
-        // Keep vol[0], vol[1], and vol[n-1] in prep so LazyRarProcessor can prove
-        // the 3-volume uniform layout in parallel without blocking playback start;
-        // defer all middle volumes vol[2..n-2].
-        deferredTrailingVolumes = ordered.Count > 3
-            ? ordered.Skip(2).Take(ordered.Count - 3).Select(x => x.File).ToHashSet()
-            : [];
-        return true;
+        return new(ordered.Count > 3 ? reason : "small-set", ordered.Select(r => r.File).ToArray());
     }
 
     // Returns null if filenames don't all belong to the same archive basename,

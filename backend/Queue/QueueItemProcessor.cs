@@ -14,6 +14,7 @@ using NzbWebDAV.Database.Models;
 using NzbWebDAV.Exceptions;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Models.Nzb;
+using NzbWebDAV.Par2Recovery.Packets;
 using NzbWebDAV.Queue.DeobfuscationSteps._1.FetchFirstSegment;
 using NzbWebDAV.Queue.DeobfuscationSteps._2.GetPar2FileDescriptors;
 using NzbWebDAV.Queue.DeobfuscationSteps._3.GetFileInfos;
@@ -547,13 +548,11 @@ public class QueueItemProcessor(
 
         // step 1 -- get name and size of each nzb file
         var stepTimer = Stopwatch.StartNew();
-        HashSet<NzbFile> deferredRarVolumes = [];
+        var rarPrep = configManager.IsLazyRarParsingEnabled()
+            ? LazyRarProcessor.PlanFirstSegmentFetches(nzbFiles, blocklistedFiles)
+            : null;
+        var deferredRarVolumes = rarPrep?.DeferredVolumes ?? [];
         HashSet<NzbFile> deferredMultipartVolumes = [];
-        if (configManager.IsLazyRarParsingEnabled())
-        {
-            LazyRarProcessor.TryIdentifySingleContiguousRarArchive(
-                nzbFiles, blocklistedFiles, out _, out deferredRarVolumes);
-        }
         if (deferredRarVolumes.Count == 0 &&
             !SevenZipProcessor.TryIdentifySingleContiguous7zArchive(
                 nzbFiles, blocklistedFiles, out deferredMultipartVolumes))
@@ -577,9 +576,12 @@ public class QueueItemProcessor(
         var failoversBeforeFirstSegments = providerUsageTracker.GetFailoverSaves(queueItem.Id);
         Log.Information(
             "queue-stage nzo={NzoId} job={JobName} stage=first-segments start " +
-            "files={Files} skipped={Skipped} deferredRar={DeferredRar} deferredMultipart={DeferredMultipart} connections={Connections} queuedMs={QueuedMs}",
+            "files={Files} skipped={Skipped} deferredRar={DeferredRar} deferredMultipart={DeferredMultipart} connections={Connections} queuedMs={QueuedMs} rarPrep={RarPrep}",
             queueItem.Id, queueItem.JobName, prepFiles.Count,
-            nzbFiles.Count - prepFiles.Count, deferredRarVolumes.Count, deferredMultipartVolumes.Count, prepConnections, queuedMs);
+            nzbFiles.Count - prepFiles.Count, deferredRarVolumes.Count, deferredMultipartVolumes.Count, prepConnections, queuedMs,
+            rarPrep?.Reason ?? "disabled");
+        Par2RarPrep? hashPrep = null;
+        List<FileDesc>? retainedDescriptors = null;
         Volatile.Write(ref firstSegmentsStarted, 1);
         List<FetchFirstSegmentsStep.NzbFileWithFirstSegment> segments;
         using (providerUsageTracker.BeginByteCapture())
@@ -587,8 +589,36 @@ public class QueueItemProcessor(
         {
             try
             {
+                FetchFirstSegmentsStep.NzbFileWithFirstSegment? fetchedIndex = null;
+                if (rarPrep is not null && deferredRarVolumes.Count == 0 && deferredMultipartVolumes.Count == 0 &&
+                    Par2RarPrep.FindIndex(prepFiles) is { } index && index.GetTotalYencodedSize() <= 1024 * 1024)
+                {
+                    var hashTimer = Stopwatch.StartNew();
+                    fetchedIndex = (await FetchFirstSegmentsStep.FetchFirstSegments(
+                        [index], usenetClient, configManager, firstSegmentsCts.Token).ConfigureAwait(false)).Single();
+                    if (fetchedIndex.IndexBytes is not null ||
+                        fetchedIndex.Header is { PartOffset: 0, PartSize: > 0 } header &&
+                        header.PartSize <= fetchedIndex.First16KB?.Length)
+                    {
+                        retainedDescriptors = await GetPar2FileDescriptorsStep.GetPar2FileDescriptors(
+                            [fetchedIndex], usenetClient, firstSegmentsCts.Token).ConfigureAwait(false);
+                        hashPrep = Par2RarPrep.Match(prepFiles, index, retainedDescriptors);
+                    }
+                    if (hashPrep is not null)
+                    {
+                        rarPrep = hashPrep.Plan;
+                        deferredRarVolumes = rarPrep.DeferredVolumes;
+                        prepFiles = prepFiles.Where(f => !deferredRarVolumes.Contains(f)).ToList();
+                    }
+                    prepConnections = FetchFirstSegmentsStep.ResolveConcurrency(
+                        prepFiles.Count - 1, configManager.GetMaxQueueConnections());
+                    Log.Information("queue-stage nzo={NzoId} stage=par2-first done ms={ElapsedMs} " +
+                        "match={Match} files={Files} deferredRar={DeferredRar} connections={Connections}",
+                        queueItem.Id, hashTimer.ElapsedMilliseconds, hashPrep?.Plan.Reason ?? "none",
+                        prepFiles.Count, deferredRarVolumes.Count, prepConnections);
+                }
                 segments = await FetchFirstSegmentsStep.FetchFirstSegments(
-                    nzbFiles,
+                    fetchedIndex is null ? nzbFiles : nzbFiles.Where(f => f != fetchedIndex.NzbFile).ToList(),
                     usenetClient,
                     configManager,
                     firstSegmentsCts.Token,
@@ -596,6 +626,11 @@ public class QueueItemProcessor(
                     deferredRarVolumes.Count > 0 ? deferredRarVolumes : null,
                     probeDirectVideoSizes,
                     deferredMultipartVolumes.Count > 0 ? deferredMultipartVolumes : null).ConfigureAwait(false);
+                if (fetchedIndex is not null)
+                {
+                    segments.Insert(nzbFiles.IndexOf(fetchedIndex.NzbFile), fetchedIndex);
+                    part1Progress.Report(nzbFiles.Count);
+                }
             }
             catch
             {
@@ -676,17 +711,25 @@ public class QueueItemProcessor(
                 _healthQualificationDurationMs ?? 0));
         }
         RecordPrepProgress("first-segments");
-        Log.Information("queue-stage nzo={NzoId} job={JobName} stage=first-segments done ms={ElapsedMs}",
-            queueItem.Id, queueItem.JobName, msFirstSeg);
+        Log.Information("queue-stage nzo={NzoId} job={JobName} stage=first-segments done ms={ElapsedMs} " +
+            "files={Files} firstArticleEncodedBytes={EncodedBytes} retainedBytes={RetainedBytes}",
+            queueItem.Id, queueItem.JobName, msFirstSeg, firstSegmentFileCount,
+            prepFiles.Sum(f => (long)f.Segments[0].Bytes),
+            segments.Sum(s => s.IndexBytes?.LongLength ?? s.First16KB?.LongLength ?? 0));
         stepTimer.Restart();
         Log.Information("queue-stage nzo={NzoId} job={JobName} stage=par2 start",
             queueItem.Id, queueItem.JobName);
-        List<NzbWebDAV.Par2Recovery.Packets.FileDesc> par2FileDescriptors;
+        List<FileDesc> par2FileDescriptors;
         long msPar2;
         try
         {
-            par2FileDescriptors = await GetPar2FileDescriptorsStep.GetPar2FileDescriptors(
-                segments, usenetClient, ct).ConfigureAwait(false);
+            // A second, obfuscated index still needs normal multi-set discovery.
+            par2FileDescriptors = retainedDescriptors is not null && segments.All(s =>
+                s.NzbFile.GetSubjectFileName().EndsWith(".par2", StringComparison.OrdinalIgnoreCase) ||
+                !Par2Recovery.Par2.HasPar2MagicBytes(s.First16KB))
+                ? retainedDescriptors
+                : await GetPar2FileDescriptorsStep.GetPar2FileDescriptors(
+                    segments, usenetClient, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -749,6 +792,14 @@ public class QueueItemProcessor(
             fileInfos = GetFileInfosStep.GetFileInfos(segments, par2FileDescriptors);
         }
 
+        if (hashPrep is not null && !hashPrep.ConfirmProbes(fileInfos))
+        {
+            Log.Information("queue-stage nzo={NzoId} stage=par2-first fallback reason=probe-mismatch", queueItem.Id);
+            await FetchDeferredFirstSegmentsAsync(
+                "deferred-rar-first-segments", deferredRarVolumes, msPar2, rarMs: 0).ConfigureAwait(false);
+            deferredRarVolumes = [];
+        }
+
         if (deferredMultipartVolumes.Count > 0)
         {
             var expectedArchiveCount = deferredMultipartVolumes.Count + 2;
@@ -765,31 +816,44 @@ public class QueueItemProcessor(
         }
         stepTimer.Restart();
 
-        // step 2a -- try altmount-style lazy RAR mounting for the rar group
-        // when enabled. On success, the entire rar group is handled here
-        // (only the first volume gets parsed) and skipped in step 2b. On
-        // ineligibility — multi-file, compressed, solid, or first-volume
-        // parse failure — fall through to the per-part eager pipeline.
+        // Try lazy mounting only if the probed volumes still belong to one
+        // RAR group after yEnc and PAR2 name resolution. Unexpected RARs or
+        // non-RAR probes require the deferred articles before processing.
         LazyRarProcessor.Result? lazyRarResult = null;
+        DeferredRarPrefixWarmup? earlyWarmup = null;
         var rarFiles = fileInfos.Where(x => GetGroupName(x) == "rar").ToList();
         var rarFormat = GetRarFormatLabel(rarFiles);
         long msRar;
         try
         {
-            if (configManager.IsLazyRarParsingEnabled() && rarFiles.Count > 0)
+            if (rarPrep is not null && rarFiles.Count > 0)
             {
                 Log.Information(
                     "queue-stage nzo={NzoId} job={JobName} stage=lazy-rar start files={Files} format={RarFormat}",
                     queueItem.Id, queueItem.JobName, rarFiles.Count, rarFormat);
-                var lazyProc = new LazyRarProcessor(rarFiles, usenetClient, configManager, archivePassword, ct);
+                var lazyProc = new LazyRarProcessor(rarFiles, usenetClient, configManager, archivePassword, ct,
+                    deferredRarVolumes.Count > 0 ? rarPrep.OrderedVolumes : null)
+                {
+                    OnEncryptedContinuations = isDirectStream && shouldCheckHealth && deferredRarVolumes.Count > 0
+                        ? ids => earlyWarmup = DeferredRarPrefixWarmup.TryStart(
+                            ids, Volatile.Read(ref healthCheckTask), usenetClient,
+                            configManager.GetMaxQueueConnections(), ct, queueItem.Id)
+                        : null
+                };
                 lazyRarResult = await lazyProc.ProcessAsync().ConfigureAwait(false) as LazyRarProcessor.Result;
             }
         }
         finally
         {
+            if (lazyRarResult?.AesParams is null)
+            {
+                earlyWarmup?.Dispose();
+                earlyWarmup = null;
+            }
             msRar = stepTimer.ElapsedMilliseconds;
             RecordPrepProgress("rar", msPar2, msRar, lazyRarMounted: lazyRarResult is not null);
         }
+        using var prefixWarmup = earlyWarmup;
         if (rarFiles.Count > 0)
             Log.Information(
                 "queue-stage nzo={NzoId} job={JobName} stage=lazy-rar done ms={ElapsedMs} mounted={Mounted} format={RarFormat}",
@@ -963,8 +1027,8 @@ public class QueueItemProcessor(
         stepTimer.Restart();
 
         if (deferHealthCheck) StartHealthCheck("none", priorOverlappedHealthTask);
-        using var cachedRarWarmup = CachedRarHeaderWarmup.TryStart(
-            lazyRarResult, healthCheckTask, ct, queueItem.Id);
+        using var cachedRarWarmup = prefixWarmup is null ? CachedRarHeaderWarmup.TryStart(
+            lazyRarResult, healthCheckTask, ct, queueItem.Id) : null;
         if (isDirectStream)
         {
             var directVideos = fileProcessingResults
@@ -1060,6 +1124,8 @@ public class QueueItemProcessor(
         var msHealthWait = healthWaitTimer.ElapsedMilliseconds;
         var msHealth = healthTimer?.ElapsedMilliseconds ?? 0;
         _prepDurationMs = ToDurationMs(msFirstSeg + msPar2 + msRar + msProcessors);
+        if (completedHealthCheck && lazyRarResult is not null && prefixWarmup is not null)
+            lazyRarResult.PrefetchedPrefixes = prefixWarmup.TakeCompleted();
         _healthDurationMs = completedHealthCheck && healthCheckTask is not null ? ToDurationMs(msHealth) : _healthDurationMs;
         _healthWaitDurationMs = completedHealthCheck && healthCheckTask is not null ? ToDurationMs(msHealthWait) : _healthWaitDurationMs;
         if (completedHealthCheck && healthCheckTask is not null)

@@ -33,12 +33,11 @@ public class PrepOptimizationTests
             MakeFile("\"Movie.2025.nfo\"", 1, 500),
         };
 
-        var matched = LazyRarProcessor.TryIdentifySingleContiguousRarArchive(
-            files, ["*.nfo", "*.par2"], out var firstVolume, out var deferred);
+        var plan = LazyRarProcessor.PlanFirstSegmentFetches(files, ["*.nfo", "*.par2"]);
+        var deferred = plan.DeferredVolumes;
 
-        Assert.True(matched);
-        Assert.Same(files[0], firstVolume);
-        // Keeps vol[0], vol[1], and vol[n-1] for 3-volume uniform layout; defers vol[2..n-2].
+        Assert.Same(files[0], plan.OrderedVolumes[0]);
+        // Keeps vol[0], vol[1], and vol[n-1] for header verification; defers vol[2..n-2].
         Assert.Equal(2, deferred.Count);
         Assert.DoesNotContain(files[0], deferred);
         Assert.DoesNotContain(files[1], deferred);
@@ -59,11 +58,10 @@ public class PrepOptimizationTests
             MakeFile("\"Show.S01E01.r00\"", 10, 1000),
         };
 
-        var matched = LazyRarProcessor.TryIdentifySingleContiguousRarArchive(
-            files, [], out var firstVolume, out var deferred);
+        var plan = LazyRarProcessor.PlanFirstSegmentFetches(files, []);
+        var deferred = plan.DeferredVolumes;
 
-        Assert.True(matched);
-        Assert.Same(files[2], firstVolume);
+        Assert.Same(files[2], plan.OrderedVolumes[0]);
         // Keeps .rar (0), .r00 (1), and .r03 (n-1); defers .r01 and .r02.
         Assert.Equal(2, deferred.Count);
         Assert.DoesNotContain(files[2], deferred);
@@ -74,7 +72,7 @@ public class PrepOptimizationTests
     }
 
     [Fact]
-    public void RejectsDeferralWhenObfuscatedOrGappedOrMultiArchive()
+    public void RejectsDeferralWhenUnnumberedOrGappedOrMultiArchive()
     {
         var obfuscated = new List<NzbFile>
         {
@@ -82,14 +80,14 @@ public class PrepOptimizationTests
             MakeFile("\"Movie.part02.rar\"", 10, 1000),
             MakeFile("\"a8f91c2d4e6b7019f3a2\"", 10, 1000),
         };
-        Assert.False(LazyRarProcessor.TryIdentifySingleContiguousRarArchive(obfuscated, [], out _, out _));
+        Assert.Equal("unrecognized-subject", LazyRarProcessor.PlanFirstSegmentFetches(obfuscated, []).Reason);
 
         var gapped = new List<NzbFile>
         {
             MakeFile("\"Movie.part01.rar\"", 10, 1000),
             MakeFile("\"Movie.part03.rar\"", 10, 1000),
         };
-        Assert.False(LazyRarProcessor.TryIdentifySingleContiguousRarArchive(gapped, [], out _, out _));
+        Assert.Equal("gap-or-duplicate", LazyRarProcessor.PlanFirstSegmentFetches(gapped, []).Reason);
 
         var multiArchive = new List<NzbFile>
         {
@@ -98,7 +96,34 @@ public class PrepOptimizationTests
             MakeFile("\"Ep2.part01.rar\"", 10, 1000),
             MakeFile("\"Ep2.part02.rar\"", 10, 1000),
         };
-        Assert.False(LazyRarProcessor.TryIdentifySingleContiguousRarArchive(multiArchive, [], out _, out _));
+        Assert.Equal("mixed-archives", LazyRarProcessor.PlanFirstSegmentFetches(multiArchive, []).Reason);
+    }
+
+    [Theory]
+    [InlineData("part02.rar", "part03.rar", "part04.rar", "part05.rar")]
+    [InlineData("part01.rar", "part02.rar", "part2.rar", "part03.rar")]
+    [InlineData("r00", "r01", "r02", "r03")]
+    [InlineData("rar", "r00", "r01", "s00")]
+    [InlineData("rar", "r00", "r01", "part03.rar")]
+    public void AmbiguousNumberingNeverSkipsProbes(params string[] suffixes)
+    {
+        var files = suffixes.Select(s => MakeFile($"\"qxz.{s}\"", 1, 1000)).ToArray();
+        Assert.Empty(LazyRarProcessor.PlanFirstSegmentFetches(files, []).DeferredVolumes);
+    }
+
+    [Fact]
+    public void ObfuscatedClassicSetContinuesAcrossR99AndStillFetchesCompanions()
+    {
+        const string prefix = "b082fa0beaa644d3aa01045d5b8d0b36";
+        var files = new[] { "rar" }
+            .Concat(Enumerable.Range(0, 100).Select(n => $"r{n:D2}"))
+            .Concat(["s00", "s01", "nfo", "par2"])
+            .Select(s => MakeFile($"\"{prefix}.{s}\"", 1, 1000)).Reverse().ToList();
+
+        var deferred = LazyRarProcessor.PlanFirstSegmentFetches(files, []).DeferredVolumes;
+        var selected = FetchFirstSegmentsStep.SelectFilesForPrep(files, [], deferred);
+        Assert.Equal([".nfo", ".par2", ".r00", ".rar", ".s01"],
+            selected.Select(f => Path.GetExtension(f.GetSubjectFileName())).Order());
     }
 
     [Fact]
