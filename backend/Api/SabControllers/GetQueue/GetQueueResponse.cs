@@ -62,6 +62,9 @@ public class GetQueueResponse : SabBaseResponse
         [JsonPropertyName("mbleft")]
         public string SizeLeftInMB { get; init; }
 
+        [JsonPropertyName("nzb_blob_id")]
+        public string? NzbBlobId { get; init; }
+
         [JsonPropertyName("indexer")]
         public string? Indexer { get; init; }
 
@@ -102,6 +105,7 @@ public class GetQueueResponse : SabBaseResponse
                 TimeLeft = TimeSpan.Zero,
                 SizeInMB = FormatSizeMB(queueItem.TotalSegmentBytes),
                 SizeLeftInMB = FormatSizeMB(remainingBytes),
+                NzbBlobId = queueItem.Id.ToString(),
                 Indexer = queueItem.IndexerName,
                 Providers = providerUsage is { Count: > 0 }
                     ? providerUsage

@@ -154,6 +154,8 @@ public class BlobStore
         }
     }
 
+    public static bool Exists(Guid id) => File.Exists(GetBlobPath(id));
+
     public static Stream? ReadBlob(Guid id)
     {
         var blobPath = GetBlobPath(id);

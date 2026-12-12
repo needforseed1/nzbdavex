@@ -51,6 +51,18 @@ public class GetHistoryResponse : SabBaseResponse
         [JsonPropertyName("download_time")]
         public int DownloadTimeSeconds { get; set; }
 
+        [JsonPropertyName("created_at_unix")]
+        public long CreatedAtUnix { get; set; }
+
+        [JsonPropertyName("prep_duration_ms")]
+        public int? PrepDurationMs { get; set; }
+
+        [JsonPropertyName("health_duration_ms")]
+        public int? HealthDurationMs { get; set; }
+
+        [JsonPropertyName("health_wait_duration_ms")]
+        public int? HealthWaitDurationMs { get; set; }
+
         [JsonPropertyName("fail_message")]
         public string FailMessage { get; set; }
 
@@ -88,6 +100,10 @@ public class GetHistoryResponse : SabBaseResponse
                 SizeInBytes = historyItem.TotalSegmentBytes,
                 DownloadPath = GetDownloadPath(historyItem, downloadFolder, configManager),
                 DownloadTimeSeconds = historyItem.DownloadTimeSeconds,
+                CreatedAtUnix = new DateTimeOffset(DateTime.SpecifyKind(historyItem.CreatedAt, DateTimeKind.Local)).ToUnixTimeSeconds(),
+                PrepDurationMs = historyItem.PrepDurationMs,
+                HealthDurationMs = historyItem.HealthDurationMs,
+                HealthWaitDurationMs = historyItem.HealthWaitDurationMs,
                 FailMessage = historyItem.FailMessage ?? "",
                 NzbBlobId = historyItem.NzbBlobId?.ToString(),
                 Indexer = historyItem.IndexerName,

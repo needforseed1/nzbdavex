@@ -27,12 +27,6 @@ export function LeftNavigation({ isFrontendAuthDisabled, isWatchdogEnabled }: Le
                 <div className={styles["queue-icon"]} />
                 <div className={styles.title}>Queue</div>
             </Item>
-            {isWatchdogEnabled && (
-                <Item target="/watchdog">
-                    <div className={styles["watchdog-icon"]} />
-                    <div className={styles.title}>Watchdog</div>
-                </Item>
-            )}
             <Item target="/playback">
                 <div className={styles["playback-icon"]} />
                 <div className={styles.title}>Activity</div>

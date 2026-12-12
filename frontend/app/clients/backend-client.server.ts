@@ -481,6 +481,7 @@ export type QueueSlot = {
     status: string,
     mb: string,
     mbleft: string,
+    nzb_blob_id?: string | null,
     indexer?: string | null,
     providers?: ProviderUsage[] | null,
     recovery_notice?: QueueRecoveryNotice | null,
@@ -513,10 +514,68 @@ export type HistorySlot = {
     bytes: number,
     storage: string,
     download_time: number,
+    created_at_unix?: number,
+    prep_duration_ms?: number | null,
+    health_duration_ms?: number | null,
+    health_wait_duration_ms?: number | null,
     fail_message: string,
     nzb_blob_id?: string,
     indexer?: string | null,
     providers?: ProviderUsage[] | null,
+}
+
+export type HistoryItemDetail = {
+    id: string,
+    jobName: string,
+    fileName: string,
+    category: string,
+    displayCategory: string,
+    status: string,
+    sizeBytes: number,
+    createdAtUnix: number,
+    downloadTimeSeconds: number,
+    prepDurationMs?: number | null,
+    healthDurationMs?: number | null,
+    healthWaitDurationMs?: number | null,
+    failMessage?: string | null,
+    indexer?: string | null,
+    nzbBlobId?: string | null,
+    lastPlayedAtUnix?: number | null,
+    mountPath?: string | null,
+    explorePath?: string | null,
+    health?: HistoryItemDetailHealth | null,
+    files: HistoryItemDetailFile[],
+    totalFileCount: number,
+    totalMountedSizeBytes: number,
+    reads?: HistoryItemDetailReads | null,
+    watchdogClickId?: string | null,
+    watchdogAttempts: WatchdogEntry[],
+}
+
+export type HistoryItemDetailHealth = {
+    status: "Healthy" | "Unhealthy" | "Unverified" | "Unchecked" | string,
+    lastCheckUnix?: number | null,
+    nextCheckUnix?: number | null,
+    unhealthyFileCount: number,
+    recheckItemIds: string[],
+}
+
+export type HistoryItemDetailFile = {
+    id: string,
+    name: string,
+    path: string,
+    sizeBytes: number,
+    subType: string,
+    lastHealthCheckUnix?: number | null,
+    nextHealthCheckUnix?: number | null,
+    streamUrl?: string | null,
+}
+
+export type HistoryItemDetailReads = {
+    count: number,
+    lastReadAtUnix?: number | null,
+    totalBytesServed: number,
+    lastClient?: string | null,
 }
 
 export type WatchdogOutcome =
@@ -551,6 +610,8 @@ export type WatchdogEntry = {
     isWinner: boolean,
     providerHost?: string | null,
     providerNickname?: string | null,
+    queueItemId?: string | null,
+    nzbBlobId?: string | null,
     retryQueueItemId?: string | null,
 }
 

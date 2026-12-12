@@ -36,6 +36,8 @@ public partial class GetWatchdogEntriesController(
             .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
         var recent = await watchdogLog.GetRecentAsync(limit, HttpContext.RequestAborted).ConfigureAwait(false);
+        var downloadableNzbBlobs = await ResolveDownloadableNzbBlobsAsync(
+            dbClient.Ctx, recent, HttpContext.RequestAborted).ConfigureAwait(false);
         var retrySources = await dbClient.Ctx.QueueItems.AsNoTracking()
             .Where(x => x.SubmissionSource != null && x.SubmissionSource.StartsWith(WatchdogNzbRetryService.SubmissionSourcePrefix))
             .Select(x => new { x.Id, x.SubmissionSource })
@@ -71,6 +73,8 @@ public partial class GetWatchdogEntriesController(
             IsWinner = a.IsWinner,
             ProviderHost = a.ProviderHost,
             ProviderNickname = ResolveNickname(a.ProviderHost, nicknamesByHost),
+            QueueItemId = a.QueueItemId,
+            NzbBlobId = downloadableNzbBlobs.TryGetValue(a.Id, out var blobId) ? blobId : null,
             RetryQueueItemId = retriesByEvent.GetValueOrDefault(a.Id),
         }).ToList();
 
@@ -81,7 +85,59 @@ public partial class GetWatchdogEntriesController(
         });
     }
 
-    private static GetWatchdogEntriesResponse.PrepStatsDto? BuildPrepStats(
+    internal static async Task<Dictionary<long, Guid>> ResolveDownloadableNzbBlobsAsync(
+        DavDatabaseContext ctx,
+        IReadOnlyList<Database.Models.WatchdogEntry> entries,
+        CancellationToken ct,
+        Func<Guid, bool>? blobExists = null)
+    {
+        if (entries.Count == 0) return [];
+
+        var candidateByEntry = new Dictionary<long, Guid>(entries.Count);
+        var candidateIds = new HashSet<Guid>();
+        foreach (var entry in entries)
+        {
+            var candidate = entry.QueueItemId ?? entry.ClickId;
+            if (candidate == Guid.Empty) continue;
+            candidateByEntry[entry.Id] = candidate;
+            candidateIds.Add(candidate);
+        }
+
+        if (candidateIds.Count == 0) return [];
+
+        var historyBlobById = await ctx.HistoryItems.AsNoTracking()
+            .Where(x => candidateIds.Contains(x.Id) && x.NzbBlobId != null)
+            .Select(x => new { x.Id, NzbBlobId = x.NzbBlobId!.Value })
+            .ToDictionaryAsync(x => x.Id, x => x.NzbBlobId, ct)
+            .ConfigureAwait(false);
+
+        var blobIdsToCheck = new HashSet<Guid>(candidateIds);
+        foreach (var mapped in historyBlobById.Values)
+            blobIdsToCheck.Add(mapped);
+
+        var existingNameIds = (await ctx.NzbNames.AsNoTracking()
+            .Where(x => blobIdsToCheck.Contains(x.Id))
+            .Select(x => x.Id)
+            .ToListAsync(ct)
+            .ConfigureAwait(false)).ToHashSet();
+
+        if (existingNameIds.Count == 0) return [];
+
+        var exists = blobExists ?? BlobStore.Exists;
+        var downloadableIds = existingNameIds.Where(exists).ToHashSet();
+        if (downloadableIds.Count == 0) return [];
+
+        var result = new Dictionary<long, Guid>();
+        foreach (var (entryId, candidate) in candidateByEntry)
+        {
+            var blobId = historyBlobById.TryGetValue(candidate, out var mapped) ? mapped : candidate;
+            if (downloadableIds.Contains(blobId))
+                result[entryId] = blobId;
+        }
+        return result;
+    }
+
+    internal static GetWatchdogEntriesResponse.PrepStatsDto? BuildPrepStats(
         string? json,
         IReadOnlyDictionary<string, UsenetProviderConfig.ConnectionDetails> providersById)
     {
@@ -130,7 +186,7 @@ public partial class GetWatchdogEntriesController(
         };
     }
 
-    private static GetWatchdogEntriesResponse.HealthStatsDto? BuildHealthStats(
+    internal static GetWatchdogEntriesResponse.HealthStatsDto? BuildHealthStats(
         string? json,
         IReadOnlyDictionary<string, UsenetProviderConfig.ConnectionDetails> providersById)
     {
@@ -182,7 +238,7 @@ public partial class GetWatchdogEntriesController(
     // nickname (or kept as-is when no nickname is configured). Returns null
     // when no part has a nickname, so the frontend can fall back to its own
     // formatProviderShort for the host string.
-    private static string? ResolveNickname(string? providerHost, IReadOnlyDictionary<string, string?> nicknamesByHost)
+    internal static string? ResolveNickname(string? providerHost, IReadOnlyDictionary<string, string?> nicknamesByHost)
     {
         if (string.IsNullOrWhiteSpace(providerHost) || nicknamesByHost.Count == 0) return null;
         var parts = providerHost.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);

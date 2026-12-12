@@ -6,9 +6,12 @@ export function useQueueDropzone(
     setUploadingFiles: (value: React.SetStateAction<UploadingFile[]>) => void,
     uploadQueueRef: React.RefObject<UploadingFile[]>,
     manualCategoryRef: React.RefObject<string>,
+    onFilesAdded?: (category: string) => void,
 ) {
 
     const onDrop = useCallback((acceptedFiles: File[]) => {
+        if (acceptedFiles.length === 0) return;
+        const category = manualCategoryRef.current;
         const newFiles: UploadingFile[] = acceptedFiles.map(file => ({
             file,
             queueSlot: {
@@ -16,7 +19,7 @@ export function useQueueDropzone(
                 nzo_id: `upload-${Date.now()}-${Math.random()}`,
                 priority: 'Normal',
                 filename: file.name,
-                cat: manualCategoryRef.current,
+                cat: category,
                 percentage: "0",
                 true_percentage: "0",
                 status: "pending",
@@ -27,7 +30,8 @@ export function useQueueDropzone(
 
         setUploadingFiles(files => [...files, ...newFiles]);
         uploadQueueRef.current = [...uploadQueueRef.current, ...newFiles];
-    }, []);
+        onFilesAdded?.(category);
+    }, [setUploadingFiles, uploadQueueRef, manualCategoryRef, onFilesAdded]);
 
     return useDropzone({
         accept: { 'application/x-nzb': ['.nzb'] },

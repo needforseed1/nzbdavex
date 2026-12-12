@@ -8,9 +8,10 @@ export type SimpleDropdownProps = {
     value?: string,
     onChange?: (value: string) => void,
     valueRef?: React.RefObject<string>,
+    ariaLabel?: string,
 }
 
-export const SimpleDropdown = memo(({ type, options, value, onChange, valueRef }: SimpleDropdownProps) => {
+export const SimpleDropdown = memo(({ type, options, value, onChange, valueRef, ariaLabel }: SimpleDropdownProps) => {
     // validation
     if (!valueRef && (!value || !onChange)) {
         throw new Error("SimpleDropdown requires either the valueRef prop or both the value and onChange props.")
@@ -52,7 +53,7 @@ export const SimpleDropdown = memo(({ type, options, value, onChange, valueRef }
     const handleOptionClick = useCallback((option: string) => {
         handleSelectedOptionChange(option);
         setIsOpen(false);
-    }, [onChange]);
+    }, [handleSelectedOptionChange]);
 
     const handleNativeChange = useCallback((e: ChangeEvent<HTMLSelectElement>) => {
         handleSelectedOptionChange(e.target.value);
@@ -79,7 +80,12 @@ export const SimpleDropdown = memo(({ type, options, value, onChange, valueRef }
     return (
         <div className={containerClassNames} ref={dropdownRef}>
             {/* hidden native select for mobile devices */}
-            <select className={styles.nativeSelect} value={renderedValue} onChange={handleNativeChange}>
+            <select
+                className={styles.nativeSelect}
+                value={renderedValue}
+                onChange={handleNativeChange}
+                aria-label={ariaLabel}
+            >
                 {options.map(option => (
                     <option key={option} value={option}>{option}</option>
                 ))}

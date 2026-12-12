@@ -32,6 +32,8 @@ public class GetWatchdogEntriesResponse : BaseApiResponse
         [JsonPropertyName("isWinner")] public required bool IsWinner { get; init; }
         [JsonPropertyName("providerHost")] public string? ProviderHost { get; init; }
         [JsonPropertyName("providerNickname")] public string? ProviderNickname { get; init; }
+        [JsonPropertyName("queueItemId")] public Guid? QueueItemId { get; init; }
+        [JsonPropertyName("nzbBlobId")] public Guid? NzbBlobId { get; init; }
         [JsonPropertyName("retryQueueItemId")] public Guid? RetryQueueItemId { get; init; }
     }
 

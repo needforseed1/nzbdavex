@@ -1,13 +1,18 @@
 export const HISTORY_CATEGORY_PARAM = "hc";
+export const ALL_CATEGORIES_OPTION = "All";
 export const STREAMING_HISTORY_CATEGORIES = ["streaming-movie", "streaming-series"] as const;
 
 export function normalizeHistoryCategory(value: string | null | undefined): string | null {
     const normalized = value?.trim();
-    return normalized ? normalized : null;
+    if (!normalized || normalized.toLowerCase() === ALL_CATEGORIES_OPTION.toLowerCase()) {
+        return null;
+    }
+    return normalized;
 }
 
 export function matchesHistoryCategory(category: string, selectedCategory: string | null): boolean {
-    return selectedCategory === null || category === selectedCategory;
+    const normalizedSelected = normalizeHistoryCategory(selectedCategory);
+    return normalizedSelected === null || category === normalizedSelected;
 }
 
 export function historyCategorySearchParams(
@@ -23,11 +28,31 @@ export function historyCategorySearchParams(
 }
 
 export function historyCategoryOptions(categories: string[], selectedCategory: string | null): string[] {
+    const normalizedSelected = normalizeHistoryCategory(selectedCategory);
     const uniqueCategories = categories
         .map(category => category.trim())
-        .filter((category, index, all) => category.length > 0 && all.indexOf(category) === index);
-    if (selectedCategory !== null && !uniqueCategories.includes(selectedCategory)) {
-        return [selectedCategory, ...uniqueCategories];
+        .filter((category, index, all) =>
+            category.length > 0
+            && category.toLowerCase() !== ALL_CATEGORIES_OPTION.toLowerCase()
+            && all.indexOf(category) === index,
+        );
+    if (normalizedSelected !== null && !uniqueCategories.includes(normalizedSelected)) {
+        return [normalizedSelected, ...uniqueCategories];
     }
     return uniqueCategories;
+}
+
+export function queueCategoryOptions(categories: string[], selectedCategory: string | null): string[] {
+    return [ALL_CATEGORIES_OPTION, ...historyCategoryOptions(categories, selectedCategory)];
+}
+
+export function resolveUploadCategory(
+    selectedCategory: string | null,
+    uploadableCategories: string[],
+    fallbackManualCategory: string,
+): string {
+    const normalized = normalizeHistoryCategory(selectedCategory);
+    if (normalized === null) return fallbackManualCategory;
+    if (uploadableCategories.includes(normalized)) return normalized;
+    return fallbackManualCategory;
 }

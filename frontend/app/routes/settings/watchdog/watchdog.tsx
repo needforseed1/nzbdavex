@@ -53,7 +53,7 @@ export function WatchdogSettings({ config, setNewConfig }: WatchdogSettingsProps
                 <p className={styles.hint}>
                     When off, a request just processes the single chosen release (legacy behavior).
                     When on, the watchdog tries alternative releases on failure and dedupes in-flight queue items.
-                    {enabled && <> Live reports appear in the <Link to="/watchdog">Watchdog</Link> tab in the sidebar.</>}
+                    {enabled && <> Live reports and routing details appear in the <Link to="/queue">Queue</Link> page.</>}
                 </p>
             </Form.Group>
 

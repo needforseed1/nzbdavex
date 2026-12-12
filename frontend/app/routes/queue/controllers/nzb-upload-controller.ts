@@ -64,7 +64,7 @@ async function processUploadQueue(
             xhr.addEventListener('error', () => reject(new Error('Upload failed')));
             xhr.addEventListener('abort', () => reject(new Error('Upload aborted')));
 
-            xhr.open('POST', `/api?mode=addfile&cat=${fileToUpload.queueSlot.cat}&priority=0&pp=0`);
+            xhr.open('POST', `/api?mode=addfile&cat=${encodeURIComponent(fileToUpload.queueSlot.cat)}&priority=0&pp=0`);
             xhr.send(formData);
         });
 
