@@ -16,6 +16,11 @@ public partial class AesParams
     [MemoryPackOrder(2)]
     public byte[] Key { get; set; } = [];
 
+    // Solid 7z members can start inside a CBC block. Their mapping includes
+    // the preceding ciphertext block when available, plus any leading bytes.
+    [MemoryPackOrder(3)]
+    public byte DecodedPrefixLength { get; set; }
+
     [MemoryPackConstructor]
     public AesParams()
     {

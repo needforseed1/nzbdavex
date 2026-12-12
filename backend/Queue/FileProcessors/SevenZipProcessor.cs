@@ -89,13 +89,6 @@ public class SevenZipProcessor : BaseProcessor
                     compressedEntries.Count, sevenZipEntries.Count, archiveName, uncompressedEntries.Count, compressedSummary);
             }
 
-            if (uncompressedEntries.Any(x => x.IsEncrypted && x.IsSolid))
-            {
-                // TODO: Add support for solid 7z archives
-                const string message = "Password-protected 7z archives cannot be solid.";
-                throw new NonRetryableDownloadException(message);
-            }
-
             if (uncompressedEntries.Any(x => x.IsEncrypted && x.AesParams is null))
             {
                 const string message = "Encrypted 7z archive requires a password.";

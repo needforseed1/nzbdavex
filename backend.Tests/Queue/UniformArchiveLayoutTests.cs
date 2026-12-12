@@ -359,6 +359,67 @@ public class UniformArchiveLayoutTests
         Assert.Equal(payload[1350..1450], acrossBoundary);
     }
 
+    // Real 7z archives generated with -m0=Copy -mtm=off -pfixture and
+    // -ms=1g or -ms=off. The three inputs are the byte sequences below.
+    private const string SolidAesArchive =
+        "N3q8ryccAATgMKqCmQEAAAAAAAAiAAAAAAAAAH5mzqOO6DoNViZry9jI5sigYM0FMx7WDmrMD3POnzzE1i5+JhJWGqNHB2SOGtgdhCHh7FZul7l9kBfi2NeeM2yfcrilkZaLmvCf0i+z++XdIAYkt/cVonlAi4oWkze1ed/vU16zLTLEcjXbSDEm1xo26/xMHn3Mhq+ghhRb3SYMkyN9w6XVSlvMo28VR/bbo4PRhCo2fvFpch7n+aHagK+mZ2LpQcHVOXtdRH5Rnp1XN/fysJsOucqY/uisNO5mxp8zmeOOxM3ct5I23h8jBwtF2wpn9FTGdeILyvyXlEMhi9NUV8dAId7umg2ASuZe52By8Z/Ss1kQ46LkAKXxWbu851GWSaWGkXP5bXRvQp5EPin5w48I7ttTtOj1MsRlrTi5hfcAAIEzB64P1TiHWRck0c/kBCuQMyzjAVSuN2mh1Z7S0NCTi7CBjeRPixlu5qL4+Ga9pSqSCd9OgFCihoarYTSBEYjutCVVGiCahqb3v7yjw45IDxACMgd26SKpZu9dMMedTB7i6UgEdSCBmH41x1UyVey9y7c8Xn0AFwaBIAEJeQAHCwEAASMDAQEFXQAQAAAMgIYKAYDUjpsAAA==";
+    private const string SeparateAesArchive =
+        "N3q8ryccAATcOha/0wEAAAAAAAAjAAAAAAAAAD20OHefQvlCHcIHHlb7ipoM2qIKQ3co5Q1dAbZyjALs5KqqrwVUJw7XjIGwIvVTXJJ2hT9cVvKSYY9pKnF/8ixr5lFzut987yTQQJoUwM7vGOo+bLo88pfH1XYqCuDz0vTPPUgk7dGX0co0jghtZE7c94vudUXga1N5kmYqhMNSU2Ie1kW0z7WSjvXd3fQAv99GSyOTYriwU0UCizF1uUIs9Ym39LG3AKvikzLE5wcWsSHWakLvzQ3IBjqwa9qxDZ0VvGBMSdbPJyT1goWdP9YE0zH/4nAh3wKLH9TLIp2XCpECEa06T0/ife4q4upC15283daE9Mu9SwE6ujHopctruoRpup/Q1a3zPl6JCkJuKZaeiIW+l0wyFNcCi2S8Zur6xhw2RO1926xVpPOvn4HT5fF0AACBMweuT6FPN+pTwggHjKxOyjMoA1SD7h96l2SMbKbGMhdBTUD1lZNE/6UvnAgtAne5/2GsjSYSF1tgiR4WZIC+DfeYqjO3gexWd0mCSdqNOtf/R79ntBjvaAQfnPMPDwoTdQ+b3xu5enBvt7NGbnlhy6Ojy1ydRX16Eok9bpeeX36+yTw1gJBqVHSuUMm6vphF/dH4nrK8mEcu9qDZQiOAABcGgTABCYCjAAcLAQABIwMBAQVdABAAAAyAxgoBqwY2vgAA";
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EncryptedSevenZipStreamsOnlyTheRequestedMemberAcrossVolumes(bool solid)
+    {
+        var archive = Convert.FromBase64String(solid ? SolidAesArchive : SeparateAesArchive);
+        var volumes = SplitArchive(archive, [55, 80, 138, archive.Length - 273]);
+        using var client = new InMemoryVolumeClient(volumes);
+        var infos = volumes.Select((bytes, i) => new FileInfo
+        {
+            FileName = $"Movie.7z.{i + 1:D3}",
+            First16KB = i == 0 ? bytes : null,
+            FileSize = bytes.Length,
+            ReleaseDate = DateTimeOffset.UnixEpoch,
+            NzbFile = new NzbFile
+            {
+                Subject = $"Movie.7z.{i + 1:D3}",
+                Segments = { new NzbSegment { MessageId = $"vol-{i}", Bytes = bytes.Length } },
+            }
+        }).ToList();
+        var progress = new InlineProgress<int>(_ => { });
+        var missing = new SevenZipProcessor(infos, client, new ConfigManager(), null, CancellationToken.None);
+        await Assert.ThrowsAsync<NzbWebDAV.Exceptions.NonRetryableDownloadException>(
+            () => missing.ProcessAsync(progress));
+
+        var processor = new SevenZipProcessor(infos, client, new ConfigManager(), "fixture", CancellationToken.None);
+        var result = Assert.IsType<SevenZipProcessor.Result>(await processor.ProcessAsync(progress));
+        Assert.Equal(3, result.SevenZipFiles.Count);
+        foreach (var (name, size, seed, prefix) in new[]
+                 { ("a.nfo", 37, 1, 0), ("b.mkv", 219, 2, 21), ("c.srt", 17, 3, 16) })
+        {
+            var member = result.SevenZipFiles.Single(f => f.PathWithinArchive == name);
+            var serialized = MemoryPack.MemoryPackSerializer.Serialize(member.DavMultipartFileMeta);
+            var meta = MemoryPack.MemoryPackSerializer.Deserialize<DavMultipartFile.Meta>(serialized)!;
+            var aes = Assert.IsType<AesParams>(meta.AesParams);
+            Assert.Equal(solid ? prefix : 0, aes.DecodedPrefixLength);
+            Assert.Equal(size, aes.DecodedSize);
+            var file = new DavMultipartFile { Metadata = meta };
+            await using var stream = new AesDecoderStream(new DavMultipartFileStream(file, client, 0, null), aes);
+            var expected = Enumerable.Range(0, size).Select(i => (byte)(i + seed)).ToArray();
+            var actual = new byte[size];
+            await stream.ReadExactlyAsync(actual);
+            Assert.Equal(expected, actual);
+            Assert.Equal(-1, stream.ReadByte());
+            foreach (var pos in new[] { size - 1, 11, 0, 16, 1, size / 2 })
+            {
+                stream.Seek(pos - size, SeekOrigin.End);
+                var range = new byte[Math.Min(47, size - pos)];
+                await stream.ReadExactlyAsync(range);
+                Assert.Equal(expected[pos..(pos + range.Length)], range);
+            }
+        }
+    }
+
     [Fact]
     public async Task MultipartFileStreamServesPrefixFromMemoryBeforeOpeningUnderlyingStream()
     {

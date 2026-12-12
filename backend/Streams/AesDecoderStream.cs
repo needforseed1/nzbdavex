@@ -17,6 +17,7 @@ namespace NzbWebDAV.Streams
 
         private long _mWritten; // number of decoded bytes returned already
         private readonly long _mLimit;
+        private readonly int _decodedPrefixLength;
         private bool _isDisposed;
         private long? _pendingSeekPosition = null;
 
@@ -31,6 +32,14 @@ namespace NzbWebDAV.Streams
         {
             _mStream = input ?? throw new ArgumentNullException(nameof(input));
             _mLimit = aesParams.DecodedSize;
+            _decodedPrefixLength = aesParams.DecodedPrefixLength;
+            if (_decodedPrefixLength != 0)
+            {
+                if (_decodedPrefixLength >= 2 * BlockSize || _mLimit < 0 ||
+                    _mLimit > input.Length - _decodedPrefixLength)
+                    throw new InvalidDataException("Invalid encrypted member range.");
+                _pendingSeekPosition = 0;
+            }
             _mKey = aesParams.Key ?? throw new ArgumentNullException(nameof(aesParams.Key));
             _mBaseIv = aesParams.Iv ?? throw new ArgumentNullException(nameof(aesParams.Iv));
 
@@ -298,8 +307,11 @@ namespace NzbWebDAV.Streams
             if (offset < 0 || offset > _mLimit) throw new ArgumentOutOfRangeException(nameof(offset));
 
             using var discardZeroFill = new PlaybackZeroFillScope(discard: true);
-            long blockIndex = offset / BlockSize;
-            int blockOffset = (int)(offset % BlockSize);
+            // Position and Length stay relative to the member. Only CBC
+            // block selection uses the offset within the mapped ciphertext.
+            long decodedOffset = checked(offset + _decodedPrefixLength);
+            long blockIndex = decodedOffset / BlockSize;
+            int blockOffset = (int)(decodedOffset % BlockSize);
 
             long cipherPosForRead = (blockIndex > 0) ? (blockIndex - 1) * BlockSize : 0L;
             _mStream.Seek(cipherPosForRead, SeekOrigin.Begin);
@@ -331,9 +343,6 @@ namespace NzbWebDAV.Streams
             // reset plain buffer
             _plainStart = _plainEnd = 0;
 
-            // logical written position is start of block
-            _mWritten = offset - blockOffset;
-
             // If seeking into middle of block, decrypt that block and store remainder
             if (blockOffset > 0)
             {
@@ -359,10 +368,8 @@ namespace NzbWebDAV.Streams
                     _plainStart = 0;
                     _plainEnd = remainder;
                 }
-
-                // set written to match requested offset
-                _mWritten = offset; // offset - blockOffset + blockOffset
             }
+            _mWritten = offset;
         }
 
         public override void Close()

@@ -77,6 +77,14 @@ public static class SevenZipArchiveEntryExtensions
         return (bool?)header?.GetReflectionProperty("HasStream") ?? false;
     }
 
+    internal static bool IsStoredAesStream(this SevenZipArchiveEntry entry)
+    {
+        if (entry.GetFolder()?.GetReflectionField("_packStreams") is not IList { Count: 1 })
+            return false;
+        var methods = entry.GetCoders()?.Select(GetCoderMethodId).ToArray();
+        return methods is [0x06F10701] or [0x06F10701, 0] or [0, 0x06F10701];
+    }
+
     public static byte[]? GetAesCoderInfoProps(this SevenZipArchiveEntry entry)
     {
         const ulong aesMethodId = 0x06F10701;
@@ -116,8 +124,8 @@ public static class SevenZipArchiveEntryExtensions
 
         if (entry.IsEncrypted)
         {
-            // Non-solid encrypted 7z entries occupy their own folder with AES
-            // ciphertext padded to a 16-byte multiple (stored in _packSizes).
+            // The packed span belongs to the whole encrypted folder.
+            // SevenZipUtil narrows this to each stored member after grouping.
             return (folderStart, packSizes[folderFirstPackStreamId]);
         }
 
@@ -152,7 +160,7 @@ public static class SevenZipArchiveEntryExtensions
         return coders?.Cast<object?>();
     }
 
-    private static object? GetFolder(this SevenZipArchiveEntry entry)
+    internal static object? GetFolder(this SevenZipArchiveEntry entry)
     {
         return entry
             ?.GetReflectionProperty("FilePart")
