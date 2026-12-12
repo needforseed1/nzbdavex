@@ -120,3 +120,28 @@ this overlay nor deployment scripts rewrite service URLs or proxy routing.
 A still-unpatched core01 nzbdavex continues to work via ordinary DAV fallback.
 Rollback of this overlay alone is an image change back to stock v2.36.0; the
 extension adds no database migrations or persisted AIOStreams configuration.
+
+## Range reuse for the local v2.39.0 image
+
+Build this incremental overlay on the existing manifest image. The build runs
+the real AIOStreams proxy against loopback fixtures, including stale-link
+recovery, session isolation, expiry and cancellation.
+
+```sh
+docker build --network none -f integrations/aiostreams/Dockerfile.range \
+  -t local/aiostreams:v2.39.0-davex-range.1 .
+```
+
+The proxy still authenticates and admits each GET. For encrypted proxy requests
+to its own playback route, a single 307 to a DavEx file under `/.ids/` followed
+by a matching 206 can establish a 30-second binding. Subsequent byte ranges
+in that session can go straight from the proxy to that file. Each request
+still runs the normal outbound routing and header logic. A failed connection,
+unexpected response, or changed size discards the binding and retries normal
+resolution once before sending headers to the player.
+
+The proxy holds at most 256 bindings in process memory. A session change, a
+different proxy token, or another replica requires fresh resolution. The
+first successful reuse per binding logs `reused nzbdav range target`. Multi-hop
+redirect chains, conditional requests, and plain proxy tokens use the original
+path. To roll back, select the previous manifest image.

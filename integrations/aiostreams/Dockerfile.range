@@ -1,0 +1,16 @@
+# Incremental overlay for the already patched 2.39.0 image.
+ARG BASE=local/aiostreams:v2.39.0-davex-manifest.2
+FROM ${BASE} AS verify
+COPY integrations/aiostreams/patch-range.mjs /tmp/patch-range.mjs
+COPY integrations/aiostreams/dav-range.mjs /app/packages/server/dist/routes/api/dav-range.mjs
+COPY integrations/aiostreams/proxy.test.mjs integrations/aiostreams/range.test.mjs /tmp/
+ENV BASE_URL=http://127.0.0.1:3000 SECRET_KEY=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+    AIOSTREAMS_AUTH=test-user:test-pass LOG_LEVEL=error
+USER root
+RUN ["/nodejs/bin/node", "/tmp/patch-range.mjs", "/app/packages/server/dist/routes/api/proxy.js"]
+RUN ["/nodejs/bin/node", "--test", "--test-force-exit", "/tmp/proxy.test.mjs", "/tmp/range.test.mjs"]
+
+FROM ${BASE}
+COPY --from=verify /app/packages/server/dist/routes/api/proxy.js /app/packages/server/dist/routes/api/proxy.js
+COPY --from=verify /app/packages/server/dist/routes/api/dav-range.mjs /app/packages/server/dist/routes/api/dav-range.mjs
+LABEL org.nzbdavex.aiostreams-patch="completion-manifest-v1,proxy-upstream-cleanup-v1,dav-range-v1"
