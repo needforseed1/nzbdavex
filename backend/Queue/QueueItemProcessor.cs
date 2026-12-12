@@ -380,6 +380,10 @@ public class QueueItemProcessor(
                         }
                         if (configManager.IsHealthPipeliningEnabled())
                         {
+                            using var sampledQueueScope = useSampledHealthCheck
+                                ? MultiProviderNntpClient.BeginSampledQueueHealthScope(healthPipelineLanes) : null;
+                            using var sampledStreamScope = isDirectStream && useSampledHealthCheck
+                                ? MultiProviderNntpClient.BeginSampledStreamHealthScope() : null;
                             if (healthQualification?.State is not null && connectionWarmer is not null)
                             {
                                 await connectionWarmer.CheckAllSegmentsPipelinedAfterQualificationAsync(
@@ -450,6 +454,8 @@ public class QueueItemProcessor(
                     var healthPipelineLanes = Math.Min(
                         configManager.GetHealthCheckConnections(),
                         configManager.GetHealthPipeliningLanes());
+                    using var admissionScope = useSampledHealthCheck
+                        ? MultiProviderNntpClient.BeginSampledQueueHealthScope(healthPipelineLanes) : null;
                     healthQualification = await connectionWarmer.QualifyHealthCheckAsync(
                             healthAdmissionSegmentIds,
                             healthPipelineDepth,
@@ -461,9 +467,9 @@ public class QueueItemProcessor(
                                 canaryPassedTcs.TrySetResult();
                             })
                         .ConfigureAwait(false);
-                    verifiedPrePrepSegmentIds = healthQualification.VerifiedSegmentIds.Count > 0
-                        ? healthQualification.VerifiedSegmentIds.ToHashSet(StringComparer.Ordinal)
-                        : healthAdmissionSegmentIds.ToHashSet(StringComparer.Ordinal);
+                    // A client may bypass qualification entirely. Only subtract
+                    // articles it actually verified from the sampled pass.
+                    verifiedPrePrepSegmentIds = healthQualification.VerifiedSegmentIds.ToHashSet(StringComparer.Ordinal);
                     // For full checks, if qualification bypassed probing (e.g., single
                     // healthy provider), start prewarm now before prep begins.
                     if (!useSampledHealthCheck) StartHealthPrewarm();

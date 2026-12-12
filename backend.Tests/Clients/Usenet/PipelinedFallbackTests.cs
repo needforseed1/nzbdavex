@@ -607,6 +607,101 @@ public class PipelinedFallbackTests
     }
 
     [Fact]
+    public async Task BackgroundHealthScanSkipsBackupOnlyWhenPrimaryHasArticlesAndFallsBackOnMiss()
+    {
+        var primary = new CoveragePipelineClient(id => !id.StartsWith("miss-", StringComparison.Ordinal));
+        var backupOnly = new CoveragePipelineClient(_ => true);
+        var backupProvider = CreateProvider(backupOnly, ProviderType.BackupOnly, "backup-only", 1);
+        using var client = new MultiProviderNntpClient([
+            CreateProvider(primary, ProviderType.Pooled, "primary", 0),
+            backupProvider,
+        ], new ProviderUsageTracker());
+
+        using (MultiProviderNntpClient.BeginHealthCheckBackupScope())
+        {
+            var foundMissing = await client.CheckSegmentsCollectMissingPipelinedAsync(
+                ["ok-1", "ok-2", "ok-3"], depth: 8, CancellationToken.None);
+            var foundSeq = await client.StatAsync("ok-seq", CancellationToken.None);
+
+            Assert.Empty(foundMissing);
+            Assert.Equal(223, foundSeq.ResponseCode);
+            Assert.Empty(backupOnly.Batches);
+            Assert.Equal(0, backupOnly.SequentialStatCalls);
+
+            var rescuedMissing = await client.CheckSegmentsCollectMissingPipelinedAsync(
+                ["miss-1", "ok-4"], depth: 8, CancellationToken.None);
+            var rescuedSeq = await client.StatAsync("miss-seq", CancellationToken.None);
+
+            Assert.Empty(rescuedMissing);
+            Assert.Equal(223, rescuedSeq.ResponseCode);
+            Assert.Equal(["miss-1"], backupOnly.Batches.SelectMany(b => b).ToArray());
+            Assert.Equal(1, backupOnly.SequentialStatCalls);
+        }
+
+        // Scope exit closes BackupOnly idle connections opened during both pipelined and sequential fallback.
+        Assert.Equal(0, backupProvider.IdleConnections);
+    }
+
+    [Fact]
+    public async Task BackgroundHealthScanDoesNotPromoteBackupOnlyAheadOfPrimaryAfterRepeatedMisses()
+    {
+        // Primary misses the first 64 articles (triggering LacksCurrentFile >= 95%),
+        // then carries the remaining articles. BackupOnly must never displace Primary
+        // into first-try selection.
+        var primary = new CoveragePipelineClient(id => id.StartsWith("present-", StringComparison.Ordinal));
+        var backupOnly = new CoveragePipelineClient(_ => true);
+        using var client = new MultiProviderNntpClient([
+            CreateProvider(primary, ProviderType.Pooled, "primary", 0),
+            CreateProvider(backupOnly, ProviderType.BackupOnly, "backup-only", 1),
+        ], new ProviderUsageTracker());
+
+        var firstHole = Enumerable.Range(0, 64).Select(i => $"miss-{i}").ToArray();
+        var laterPresent = Enumerable.Range(0, 16).Select(i => $"present-{i}").ToArray();
+
+        using (StatCoverageTracker.BeginFile())
+        using (MultiProviderNntpClient.BeginHealthCheckBackupScope())
+        {
+            Assert.Empty(await client.CheckSegmentsCollectMissingPipelinedAsync(
+                firstHole, depth: 32, CancellationToken.None));
+            Assert.True(client.StatCoverage.LacksCurrentFile("primary"));
+
+            var backupCallsBefore = backupOnly.Batches.Count;
+            Assert.Empty(await client.CheckSegmentsCollectMissingPipelinedAsync(
+                laterPresent, depth: 32, CancellationToken.None));
+
+            // Primary still answered the later batch; BackupOnly was not queried.
+            Assert.Equal(backupCallsBefore, backupOnly.Batches.Count);
+        }
+    }
+
+    [Fact]
+    public async Task BackgroundHealthRecoveryTriesSilentPrimaryBeforeBackupOnly()
+    {
+        var missingPrimary = new RecordingPipelineClient([false, false]);
+        var trippedPrimaryClient = new RecordingPipelineClient([true, true]);
+        var trippedBreaker = new ProviderCircuitBreaker("primary-2");
+        for (var i = 0; i < 3; i++) trippedBreaker.RecordFailure();
+        var backupOnly = new RecordingPipelineClient([true, true]);
+
+        using var client = new MultiProviderNntpClient([
+            CreateProvider(missingPrimary, ProviderType.Pooled, "primary-1", 0),
+            CreateProvider(trippedPrimaryClient, ProviderType.Pooled, "primary-2", 1, circuitBreaker: trippedBreaker),
+            CreateProvider(backupOnly, ProviderType.BackupOnly, "backup-only", 2),
+        ], new ProviderUsageTracker());
+
+        using (MultiProviderNntpClient.BeginHealthCheckBackupScope())
+        {
+            var missing = await client.CheckSegmentsCollectMissingPipelinedAsync(
+                ["seg-1", "seg-2"], depth: 8, CancellationToken.None);
+            Assert.Empty(missing);
+        }
+
+        Assert.Single(missingPrimary.Batches);
+        Assert.Single(trippedPrimaryClient.Batches);
+        Assert.Empty(backupOnly.Batches);
+    }
+
+    [Fact]
     public async Task DedicatedHealthMissesStillFallBackToPooledProvider()
     {
         var healthClient = new RecordingPipelineClient([false]);
@@ -714,6 +809,74 @@ public class PipelinedFallbackTests
             Assert.Equal(4, wave2Batches.Length);
             Assert.Equal(128, wave1Batches.Concat(wave2Batches).SelectMany(batch => batch).Distinct().Count());
         }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SampledStreamTailOnlyCancelsStalledStatOnPeerHit(bool hit)
+    {
+        var releasePrimary = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peerAnswered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var primary = new CoveragePipelineClient(_ => true, (batch, token) =>
+            batch == 1 ? releasePrimary.Task.WaitAsync(token) : Task.CompletedTask);
+        var peer = new CoveragePipelineClient(id =>
+        {
+            if (id != "segment-0") return true;
+            peerAnswered.TrySetResult();
+            return hit;
+        });
+        var first = CreateProvider(primary, ProviderType.Pooled, "first", 0);
+        var second = CreateProvider(peer, ProviderType.HealthChecksOnly, "second", 1);
+        using var client = new MultiProviderNntpClient([first, second], new ProviderUsageTracker());
+        await Task.WhenAll(first.PrewarmAsync(1, CancellationToken.None),
+            second.PrewarmAsync(1, CancellationToken.None));
+        var ids = Enumerable.Range(0, 128).Select(i => $"segment-{i}").ToArray();
+        var progress = new MaximumProgress();
+        using var scope = MultiProviderNntpClient.BeginSampledStreamHealthScope();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        var run = client.CheckAllSegmentsPipelinedAsync(ids, 1, 2, progress, timeout.Token, qualifyProviders: false);
+        await peerAnswered.Task.WaitAsync(timeout.Token);
+        if (!hit)
+        {
+            Assert.False(run.IsCompleted);
+            releasePrimary.SetResult();
+        }
+        await run;
+        Assert.Equal(hit, primary.ProbeCancelled);
+        Assert.Equal(ids.Length, progress.Maximum);
+        Assert.Equal(129, primary.Batches.Count + peer.Batches.Count);
+        Assert.Equal(0, first.PendingSelections + second.PendingSelections);
+    }
+
+    [Fact]
+    public async Task CancellingSampledStreamDrainsBothOutstandingStatAttempts()
+    {
+        var hedgeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var primary = new CoveragePipelineClient(_ => true,
+            (_, token) => Task.Delay(Timeout.InfiniteTimeSpan, token));
+        var peer = new CoveragePipelineClient(_ => true, (batch, token) =>
+        {
+            if (batch < 128) return Task.CompletedTask;
+            hedgeStarted.TrySetResult();
+            return Task.Delay(Timeout.InfiniteTimeSpan, token);
+        });
+        var first = CreateProvider(primary, ProviderType.Pooled, "first", 0);
+        var second = CreateProvider(peer, ProviderType.HealthChecksOnly, "second", 1);
+        using var client = new MultiProviderNntpClient([first, second], new ProviderUsageTracker());
+        await Task.WhenAll(first.PrewarmAsync(1, CancellationToken.None),
+            second.PrewarmAsync(1, CancellationToken.None));
+        var ids = Enumerable.Range(0, 128).Select(i => $"segment-{i}").ToArray();
+        using var scope = MultiProviderNntpClient.BeginSampledStreamHealthScope();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        var run = client.CheckAllSegmentsPipelinedAsync(ids, 1, 2, null, timeout.Token, qualifyProviders: false);
+        await hedgeStarted.Task.WaitAsync(timeout.Token);
+        await timeout.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        Assert.True(primary.ProbeCancelled);
+        Assert.True(peer.ProbeCancelled);
+        Assert.Equal(0, first.PendingSelections + second.PendingSelections);
+        Assert.Equal(0, first.ActiveConnections + second.ActiveConnections);
     }
 
     [Fact]
@@ -903,7 +1066,8 @@ public class PipelinedFallbackTests
                 progress: null, CancellationToken.None)
             .WaitAsync(TimeSpan.FromSeconds(2));
 
-        Assert.Contains(rescue.Batches, batch => batch.Length == 8);
+        Assert.Single(rescue.Batches.First());
+        Assert.DoesNotContain(rescue.Batches.Take(2).SelectMany(batch => batch), SparseCoverage);
         Assert.Contains(rescue.Batches, batch => batch.Length > 100 && batch.Length < 128);
         Assert.Contains(rescue.Batches, batch => batch.Length > 128);
     }
@@ -926,7 +1090,8 @@ public class PipelinedFallbackTests
                 progress: null, CancellationToken.None)
             .WaitAsync(TimeSpan.FromSeconds(2));
 
-        Assert.Contains(rescue.Batches, batch => batch.Length == 8);
+        Assert.Single(rescue.Batches.First());
+        Assert.Equal(7, rescue.Batches.ElementAt(1).Length);
         Assert.Contains(rescue.Batches, batch => batch.Length == 120);
     }
 
@@ -1703,9 +1868,11 @@ public class PipelinedFallbackTests
         TimeSpan responseDelay = default) : NntpClient
     {
         private int _batchCount;
+        private int _sequentialStatCalls;
 
         public ConcurrentQueue<string[]> Batches { get; } = [];
         public ConcurrentQueue<(int Call, string[] Segments)> CallBatches { get; } = [];
+        public int SequentialStatCalls => Volatile.Read(ref _sequentialStatCalls);
         public bool ProbeCancelled { get; private set; }
         public TaskCompletionSource ProbeCancellation { get; } = new(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1747,7 +1914,18 @@ public class PipelinedFallbackTests
         public override Task<UsenetResponse> AuthenticateAsync(string user, string pass, CancellationToken cancellationToken)
             => throw new NotSupportedException();
         public override Task<UsenetStatResponse> StatAsync(SegmentId segmentId, CancellationToken cancellationToken)
-            => throw new NotSupportedException();
+        {
+            Interlocked.Increment(ref _sequentialStatCalls);
+            var found = exists((string)segmentId);
+            return Task.FromResult(new UsenetStatResponse
+            {
+                ResponseCode = found
+                    ? (int)UsenetResponseType.ArticleExists
+                    : (int)UsenetResponseType.NoArticleWithThatMessageId,
+                ResponseMessage = found ? "223 article exists" : "430 no such article",
+                ArticleExists = found,
+            });
+        }
         public override Task<UsenetHeadResponse> HeadAsync(SegmentId segmentId, CancellationToken cancellationToken)
             => throw new NotSupportedException();
         public override Task<UsenetDecodedBodyResponse> DecodedBodyAsync(SegmentId segmentId, CancellationToken cancellationToken)
