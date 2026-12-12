@@ -32,7 +32,7 @@ public class CachedRarWarmupMeasurementTests(ITestOutputHelper output)
         var packed = fixture.Encrypt(clear);
         int[] sizes = [16389, 17103, packed.Length - 33492];
         var prefixes = sizes.Select((size, i) => fixture.Volume(size, clear.Length,
-            first: i == 0, last: i == 2, encryptedPayload: true, encryptedHeaders: true)).ToArray();
+            first: i == 0, last: i == 2, encryptedPayload: true, encryptedHeaders: true, volumeNumber: i)).ToArray();
         var volumes = new Dictionary<string, byte[]>();
         var offset = 0;
         for (var i = 0; i < sizes.Length; i++)

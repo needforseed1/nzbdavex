@@ -17,9 +17,8 @@ using SharpCompress.Common.Rar.Headers;
 
 namespace NzbWebDAV.Queue.FileProcessors;
 
-// Altmount-style lazy RAR processor: parses only the first volume at import
-// to learn the inner file name + size, and defers parsing of trailing
-// volumes to first read (see LazyRarResolver). Returns null whenever the
+// Verify the first and final volumes at import. Interior volumes without
+// retained headers resolve on demand (see LazyRarResolver). Return null when the
 // archive doesn't match the supported shape — caller falls back to the
 // per-part eager RarProcessor in that case.
 public class LazyRarProcessor(
@@ -27,9 +26,12 @@ public class LazyRarProcessor(
     INntpClient usenetClient,
     ConfigManager configManager,
     string? password,
-    CancellationToken ct
+    CancellationToken ct,
+    IReadOnlyList<NzbFile>? expectedVolumeOrder = null
 ) : BaseProcessor
 {
+    internal Action<IEnumerable<string>>? OnEncryptedContinuations { get; init; }
+
     // Conservative upper bound for the RAR continuation header at the start
     // of trailing volumes. Real values are typically 30-70 bytes. Wrong
     // estimates only affect seek targeting before resolution; the lazy
@@ -56,6 +58,17 @@ public class LazyRarProcessor(
             Log.Information(
                 "LazyRarProcessor: filename ordering unavailable ({Reason}), falling back to eager",
                 filenameOrderFailure ?? "no RAR volumes");
+            return null;
+        }
+
+        // Subject names only decide which headers to fetch. If the probed
+        // signatures or resolved names disagree, fetch the remaining headers
+        // before allowing a different grouping or order.
+        if (expectedVolumeOrder is not null &&
+            (sorted.Any(info => !info.IsRar) ||
+             !sorted.Select(info => info.NzbFile).SequenceEqual(expectedVolumeOrder)))
+        {
+            Log.Information("LazyRarProcessor: RAR probes disagree with the subject sequence, falling back to eager");
             return null;
         }
 
@@ -126,6 +139,16 @@ public class LazyRarProcessor(
             return null;
         }
 
+        // Key derivation and the final-volume check can outlast sampled health.
+        // Only speculate on missing interior articles after verifying the first
+        // member and volume order. The last header is checked here regardless.
+        if (OnEncryptedContinuations is not null && password is not null && sorted.Count > 2 &&
+            fileHeader.GetIsEncrypted() && fileHeader.GetIsSplitAfter() && !fileHeader.GetIsSplitBefore())
+        {
+            OnEncryptedContinuations(sorted.Skip(1).Take(sorted.Count - 2)
+                .Where(v => v.First16KB is not { Length: > 0 } && v.NzbFile.Segments.Count > 0)
+                .Select(v => v.NzbFile.Segments[0].MessageId));
+        }
         var aesParams = fileHeader.GetAesParams(password, ct);
         if (fileHeader.GetIsEncrypted() && aesParams is null)
         {
@@ -185,54 +208,49 @@ public class LazyRarProcessor(
             FilePartByteRange = firstPartByteRange,
         };
 
-        var uniformParts = aesParams is null
-            ? await TryBuildUniformFilePartsAsync(sorted, firstPart, fileHeader, pathInArchive, totalFileSize)
-                .ConfigureAwait(false)
-            : null;
-        if (uniformParts is not null)
+        var fingerprint = TryCaptureWarmupFingerprint(fileHeader);
+        if (fingerprint is null || totalFileSize <= 0 || fingerprint.IsSplitBefore ||
+            fingerprint.IsSplitAfter != (sorted.Count > 1) ||
+            firstPartByteRange.StartInclusive < 0 || firstPartByteRange.Count <= 0 ||
+            firstPartByteRange.EndExclusive <= firstPartByteRange.StartInclusive)
+            return null;
+
+        // A matching total alone cannot prove the offsets or ordering of interior
+        // volumes. Only publish a complete map when every range came from its header.
+        var verified = new DavMultipartFile.FilePart?[sorted.Count];
+        verified[0] = firstPart;
+        try
         {
-            Log.Information(
-                "LazyRarProcessor: verified uniform {Format} layout for {File} across {Volumes} volumes (leadingCompanions={Leading})",
-                (bool)fileHeader.GetReflectionProperty("IsRar5")! ? "rar5" : "rar4",
-                firstInfo.FileName,
-                uniformParts.Length,
-                leadingFiles.Length);
-            return new Result
-            {
-                PathInArchive = pathInArchive,
-                TotalFileSize = totalFileSize,
-                Password = password,
-                AesParams = null,
-                FirstPart = firstPart,
-                PendingParts = [],
-                LeadingFiles = leadingFiles,
-                ReleaseDate = firstInfo.ReleaseDate,
-                ArchiveName = GetArchiveName(firstInfo.FileName),
-                FirstHeaderFingerprint = TryCaptureWarmupFingerprint(fileHeader),
-                UniformCompleteFileParts = uniformParts,
-            };
+            if (!await VerifyLayoutAsync(sorted, verified, fingerprint, pathInArchive, fileHeaders.Count)
+                    .ConfigureAwait(false))
+                return null;
+        }
+        catch (Exception e) when (!e.IsCancellationException())
+        {
+            Log.Debug("Lazy RAR layout could not be verified for {File} ({ErrorType}), falling back to eager",
+                firstInfo.FileName, e.GetType().Name);
+            return null;
         }
 
-        var trailingInfos = sorted.Skip(1).ToList();
-        var partSizes = trailingInfos
-            .Select(pi => pi.FileSize ?? (long)(pi.NzbFile.GetTotalYencodedSize() * YencDecodeRatio))
-            .ToArray();
-
-        var pending = new List<DavMultipartFile.PendingPart>(trailingInfos.Count);
+        var complete = verified.All(part => part is not null);
+        var pending = new List<DavMultipartFile.PendingPart>();
         var pendingSum = 0L;
-        for (var i = 0; i < trailingInfos.Count; i++)
+        for (var i = 1; !complete && i < sorted.Count; i++)
         {
-            var partInfo = trailingInfos[i];
-            var partSize = partSizes[i];
-            var estimate = Math.Max(0, partSize - ContinuationHeaderGuess);
+            var partInfo = sorted[i];
+            var known = verified[i];
+            var partSize = known?.SegmentIdByteRange.Count ?? partInfo.FileSize
+                ?? (long)(partInfo.NzbFile.GetTotalYencodedSize() * YencDecodeRatio);
+            var estimate = known?.FilePartByteRange.Count ?? Math.Max(0, partSize - ContinuationHeaderGuess);
             pending.Add(new DavMultipartFile.PendingPart
             {
                 SegmentIds = partInfo.NzbFile.GetSegmentIds(),
                 SegmentIdByteRange = LongRange.FromStartAndSize(0, partSize),
                 EstimatedDataSize = estimate,
                 HeaderPrefix = partInfo.First16KB,
+                ExpectedPrefixHash = partInfo.ExpectedPrefixHash,
             });
-            pendingSum += estimate;
+            pendingSum = checked(pendingSum + estimate);
         }
 
         // Force the sum of estimates to match the inner file size exactly by
@@ -265,7 +283,8 @@ public class LazyRarProcessor(
             LeadingFiles = leadingFiles,
             ReleaseDate = firstInfo.ReleaseDate,
             ArchiveName = GetArchiveName(firstInfo.FileName),
-            FirstHeaderFingerprint = TryCaptureWarmupFingerprint(fileHeader),
+            FirstHeaderFingerprint = fingerprint,
+            UniformCompleteFileParts = complete ? verified.Select(part => part!).ToArray() : null,
         };
     }
 
@@ -476,212 +495,80 @@ public class LazyRarProcessor(
         }
     }
 
-    // Mirrors Ether's 3-volume uniform RAR layout model: probe vol[1] and
-    // vol[n-1] (already prefetched into First16KB when clean/contiguous),
-    // project middle volumes vol[2..n-2] from vol[1] (accounting for RAR5's
-    // vint volume-number byte growth at 128 and 16384), and accept the map
-    // only when the summed payload bytes match totalFileSize byte-for-byte.
-    private async Task<DavMultipartFile.FilePart[]?> TryBuildUniformFilePartsAsync(
+    private async Task<bool> VerifyLayoutAsync(
         List<GetFileInfosStep.FileInfo> sorted,
-        DavMultipartFile.FilePart firstPart,
-        IRarHeader firstFileHeader,
-        string pathInArchive,
-        long totalFileSize)
+        DavMultipartFile.FilePart?[] verified,
+        CachedRarHeaderParser.HeaderFingerprint first,
+        string path,
+        int firstFileCount)
     {
-        if (firstFileHeader.GetIsEncrypted() || totalFileSize <= 0)
-            return null;
-
-        var isSplitBefore = (bool)firstFileHeader.GetReflectionProperty("IsSplitBefore")!;
-        var isSplitAfter = firstFileHeader.GetIsSplitAfter();
-        if (isSplitBefore) return null;
-
-        var n = sorted.Count;
-        if (n == 1)
+        var total = verified[0]!.FilePartByteRange.Count;
+        var expected = RarVolumeBounds.ExpectedPackedSize(first.UncompressedSize, first.IsEncrypted);
+        var missing = 0;
+        for (var i = 1; i < sorted.Count; i++)
         {
-            return !isSplitAfter && firstPart.FilePartByteRange.Count == totalFileSize
-                ? [firstPart]
-                : null;
-        }
-        if (!isSplitAfter) return null;
-
-        if (sorted[1].First16KB is not { Length: > 0 } ||
-            (n > 2 && sorted[n - 1].First16KB is not { Length: > 0 }))
-            return null;
-
-        var isRar5 = (bool)firstFileHeader.GetReflectionProperty("IsRar5")!;
-
-        try
-        {
-            var probe1Task = ReadVolumeHeadersFromPrefixAsync(sorted[1]);
-            var probeLastTask = n > 2
-                ? ReadVolumeHeadersFromPrefixAsync(sorted[n - 1])
-                : Task.FromResult<List<IRarHeader>?>(null);
-            await Task.WhenAll(probe1Task, probeLastTask).ConfigureAwait(false);
-
-            var v1Headers = await probe1Task.ConfigureAwait(false);
-            var f1 = ValidateContinuationVolume(
-                v1Headers, expectedVolumeIndex: 1, isLastVolume: n == 2,
-                isRar5, pathInArchive, totalFileSize);
-            if (f1 is null) return null;
-
-            IRarHeader? fl = f1;
-            if (n > 2)
+            ct.ThrowIfCancellationRequested();
+            var volume = sorted[i];
+            var last = i == sorted.Count - 1;
+            // Keep expensive encrypted interior headers on the bounded warmup /
+            // resolver path. The last header is mandatory even for encrypted sets.
+            if (!last && (volume.First16KB is not { Length: > 0 } || password is not null))
             {
-                var vlHeaders = await probeLastTask.ConfigureAwait(false);
-                fl = ValidateContinuationVolume(
-                    vlHeaders, expectedVolumeIndex: n - 1, isLastVolume: true,
-                    isRar5, pathInArchive, totalFileSize);
-                if (fl is null) return null;
+                missing++;
+                continue;
             }
-
-            var v1DataOff = f1.GetDataStartPosition();
-            var v1DataSize = f1.GetAdditionalDataSize();
-            if (v1DataOff < 0 || v1DataSize <= 0) return null;
-            var v1PayloadEnd = checked(v1DataOff + v1DataSize);
-
-            var vlDataOff = fl.GetDataStartPosition();
-            var vlDataSize = fl.GetAdditionalDataSize();
-            if (vlDataOff < 0 || vlDataSize <= 0) return null;
-            var vlPayloadEnd = checked(vlDataOff + vlDataSize);
-
-            var v1VolSizeTask = ResolveVolumeSizeAsync(sorted[1], v1PayloadEnd);
-            var vlVolSizeTask = n > 2
-                ? ResolveVolumeSizeAsync(sorted[n - 1], vlPayloadEnd)
-                : v1VolSizeTask;
-            await Task.WhenAll(v1VolSizeTask, vlVolSizeTask).ConfigureAwait(false);
-
-            var v1VolSize = await v1VolSizeTask.ConfigureAwait(false);
-            var vlVolSize = await vlVolSizeTask.ConfigureAwait(false);
-
-            var parts = new DavMultipartFile.FilePart[n];
-            parts[0] = firstPart;
-            parts[1] = new DavMultipartFile.FilePart
+            if (volume.First16KB is not { Length: > 0 } prefix) return false;
+            await using var stream = new LongSeekablePrefixStream(prefix);
+            var headers = await RarUtil.ReadHeadersUntilFirstFileAsync(stream, password, ct).ConfigureAwait(false);
+            var archive = headers.FirstOrDefault(h => h.HeaderType == HeaderType.Archive);
+            if (archive is null || archive.GetIsFirstVolume() ||
+                archive.GetVolumeNumber() is { } number && number != i)
+                return false;
+            var file = headers.LastOrDefault(h => h.HeaderType == HeaderType.File && !h.IsDirectory());
+            if (file is null || file.GetFileName() != path || file.GetIsSolid() ||
+                file.GetCompressionMethod() != 0 || file.GetCompressedSize() != file.GetAdditionalDataSize())
+                return false;
+            var fingerprint = CachedRarHeaderParser.CaptureFingerprint(file);
+            if (fingerprint != (first with { IsSplitBefore = true, IsSplitAfter = !last })) return false;
+            var start = file.GetDataStartPosition();
+            var size = file.GetAdditionalDataSize();
+            if (start < 0 || size <= 0 || start > prefix.Length) return false;
+            var end = checked(start + size);
+            total = checked(total + size);
+            // For an interior volume an unknown or underestimated size can
+            // be repaired on demand. Never probe every last article serially.
+            if (!last && !(volume.FileSize >= end)) continue;
+            var ids = volume.NzbFile.GetSegmentIds();
+            var volumeSize = await RarVolumeBounds.EnsureContainsPayloadAsync(
+                ids, volume.FileSize ?? 0, end, usenetClient, ct).ConfigureAwait(false);
+            verified[i] = new DavMultipartFile.FilePart
             {
-                SegmentIds = sorted[1].NzbFile.GetSegmentIds(),
-                SegmentIdByteRange = LongRange.FromStartAndSize(0, v1VolSize),
-                FilePartByteRange = LongRange.FromStartAndSize(v1DataOff, v1DataSize),
+                SegmentIds = ids,
+                SegmentIdByteRange = new LongRange(0, volumeSize),
+                FilePartByteRange = new LongRange(start, end),
             };
-            if (n > 2)
-            {
-                parts[n - 1] = new DavMultipartFile.FilePart
-                {
-                    SegmentIds = sorted[n - 1].NzbFile.GetSegmentIds(),
-                    SegmentIdByteRange = LongRange.FromStartAndSize(0, vlVolSize),
-                    FilePartByteRange = LongRange.FromStartAndSize(vlDataOff, vlDataSize),
-                };
-            }
-
-            var baseVintLen = Rar5VintLength(1UL);
-            for (var k = 2; k < n - 1; k++)
-            {
-                if (sorted[k].FileSize is { } knownSize && knownSize != v1VolSize)
-                    return null;
-
-                var delta = isRar5 ? Rar5VintLength((ulong)k) - baseVintLen : 0;
-                var dataOff = checked(v1DataOff + delta);
-                var dataSize = checked(v1DataSize - delta);
-                if (dataOff < 0 || dataSize <= 0 || checked(dataOff + dataSize) > v1VolSize)
-                    return null;
-
-                parts[k] = new DavMultipartFile.FilePart
-                {
-                    SegmentIds = sorted[k].NzbFile.GetSegmentIds(),
-                    SegmentIdByteRange = LongRange.FromStartAndSize(0, v1VolSize),
-                    FilePartByteRange = LongRange.FromStartAndSize(dataOff, dataSize),
-                };
-            }
-
-            long totalMapped = 0;
-            for (var i = 0; i < parts.Length; i++)
-                totalMapped = checked(totalMapped + parts[i].FilePartByteRange.Count);
-
-            if (totalMapped != totalFileSize)
-            {
-                Log.Debug(
-                    "LazyRarProcessor: uniform layout rejected for {File} (mapped={Mapped} != unpacked={Unpacked}); keeping lazy resolution",
-                    sorted[0].FileName, totalMapped, totalFileSize);
-                return null;
-            }
-
-            return parts;
-        }
-        catch (Exception e) when (!e.IsCancellationException())
-        {
-            Log.Debug(e,
-                "LazyRarProcessor: uniform layout probe fell back to lazy resolution for {File}",
-                sorted[0].FileName);
-            return null;
-        }
-    }
-
-    private async Task<List<IRarHeader>?> ReadVolumeHeadersFromPrefixAsync(GetFileInfosStep.FileInfo volumeInfo)
-    {
-        ct.ThrowIfCancellationRequested();
-        if (volumeInfo.First16KB is not { Length: > 0 } prefixBytes)
-            return null;
-
-        try
-        {
-            await using var prefix = new LongSeekablePrefixStream(prefixBytes);
-            var headers = await RarUtil.ReadHeadersUntilFirstFileAsync(prefix, password, ct)
-                .ConfigureAwait(false);
-            if (headers.Any(h => h.HeaderType == HeaderType.Archive)
-                && headers.Any(h => h.HeaderType == HeaderType.File && !h.IsDirectory()))
-                return headers;
-        }
-        catch (Exception e) when (!e.IsCancellationException())
-        {
-            Log.Debug("LazyRarProcessor: retained prefix unavailable for {File} ({ErrorType}); skipping uniform layout",
-                volumeInfo.FileName, e.GetType().Name);
         }
 
-        return null;
-    }
+        if (missing == 0 ? total != expected : total >= expected) return false;
+        var final = verified[^1]!;
+        var tailBytes = final.SegmentIdByteRange.EndExclusive - final.FilePartByteRange.EndExclusive;
+        // RAR4 file headers require at least 32 bytes. Even a RAR5 file header
+        // needs a CRC, size, type, flags and file metadata. A short EndArchive
+        // trailer cannot contain another member, so keep that path network-free.
+        if (tailBytes < (first.IsRar5 ? 13 : 32)) return true;
 
-    private async Task<long> ResolveVolumeSizeAsync(GetFileInfosStep.FileInfo volumeInfo, long payloadEnd)
-    {
-        if (volumeInfo.FileSize is { } known && known >= payloadEnd)
-            return known;
-        return await RarVolumeBounds.EnsureContainsPayloadAsync(
-            volumeInfo.NzbFile.GetSegmentIds(), volumeInfo.FileSize ?? 0, payloadEnd, usenetClient, ct)
-            .ConfigureAwait(false);
-    }
-
-    private static IRarHeader? ValidateContinuationVolume(
-        List<IRarHeader>? headers,
-        int expectedVolumeIndex,
-        bool isLastVolume,
-        bool expectedIsRar5,
-        string expectedPathInArchive,
-        long expectedTotalFileSize)
-    {
-        if (headers is null || headers.Count == 0) return null;
-        var archive = headers.FirstOrDefault(h => h.HeaderType == HeaderType.Archive);
-        if (archive is null) return null;
-        if (archive.GetIsFirstVolume()) return null;
-        var volNum = archive.GetVolumeNumber();
-        if (volNum is >= 0 && volNum.Value != expectedVolumeIndex) return null;
-
-        var file = headers.LastOrDefault(h => h.HeaderType == HeaderType.File && !h.IsDirectory());
-        if (file is null) return null;
-        if (file.GetFileName() != expectedPathInArchive) return null;
-        if (file.GetCompressionMethod() != 0 || file.GetIsSolid() || file.GetIsEncrypted()) return null;
-        if ((bool)file.GetReflectionProperty("IsRar5")! != expectedIsRar5) return null;
-        if (file.GetUncompressedSize() != expectedTotalFileSize) return null;
-        if (!(bool)file.GetReflectionProperty("IsSplitBefore")!) return null;
-        if (file.GetIsSplitAfter() != !isLastVolume) return null;
-        return file;
-    }
-
-    internal static int Rar5VintLength(ulong value)
-    {
-        var len = 1;
-        while (value >= 0x80)
-        {
-            value >>= 7;
-            len++;
-        }
-        return len;
+        // A large main file may still be followed by subtitles, other media or
+        // another archive. Inspect only the final volume, stopping at the first
+        // extra member. Let eager processing handle the entire set in that case.
+        var expectedFiles = sorted.Count == 1 ? firstFileCount : 1;
+        var seen = 0;
+        var finalInfo = sorted[^1];
+        await using Stream finalStream = finalInfo.First16KB is { } bytes && bytes.Length >= final.SegmentIdByteRange.Count
+            ? new MemoryStream(bytes, writable: false)
+            : usenetClient.GetFileStream(finalInfo.NzbFile, final.SegmentIdByteRange.Count, readAheadBytes: 0);
+        await RarUtil.ReadHeadersUntilMatchingFileAsync(finalStream, password,
+            _ => ++seen > expectedFiles, ct).ConfigureAwait(false);
+        return seen == expectedFiles;
     }
 
     private static CachedRarHeaderParser.HeaderFingerprint? TryCaptureWarmupFingerprint(IRarHeader header)
@@ -692,9 +579,7 @@ public class LazyRarProcessor(
         }
         catch (Exception error)
         {
-            // Optional evidence must never make an otherwise supported lazy
-            // import fail. The warmup declines if this fingerprint is absent.
-            Log.Debug("Cached RAR fingerprint unavailable: {ErrorType}", error.GetType().Name);
+            Log.Debug("RAR fingerprint unavailable, falling back to eager parsing: {ErrorType}", error.GetType().Name);
             return null;
         }
     }
@@ -791,7 +676,8 @@ public class LazyRarProcessor(
             return null;
         }
 
-        var parsed = infos.Select(x => (Info: x, Volume: ParseVolumeFromFilename(x.FileName))).ToList();
+        var parsed = infos.Select(x => (Info: x, Volume: ParseVolumeFromFilename(x.FileName)
+            ?? (x.IsRar ? ParseExtendedLegacyVolume(x.FileName) : null))).ToList();
         var unknown = parsed.Where(r => r.Volume is null).ToList();
         if (unknown.Count > 0)
         {
@@ -915,12 +801,13 @@ public class LazyRarProcessor(
 
         internal CachedRarHeaderParser.HeaderFingerprint? FirstHeaderFingerprint { get; init; }
 
+        internal IReadOnlyDictionary<string, byte[]>? PrefetchedPrefixes { get; set; }
+
         // Transient, exclusively owned map; populated only at successful full
         // verification. No background worker mutates processor results.
         internal DavMultipartFile.FilePart[]? CompleteFileParts { get; set; }
 
-        // Byte-exact map proved directly by the 3-volume uniform RAR layout model
-        // (vol[0], vol[1], vol[n-1] summing exactly to TotalFileSize).
+        // Complete import-time map verified against every volume header.
         internal DavMultipartFile.FilePart[]? UniformCompleteFileParts { get; init; }
     }
 }

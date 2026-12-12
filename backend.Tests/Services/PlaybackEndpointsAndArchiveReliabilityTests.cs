@@ -310,7 +310,7 @@ public class PlaybackEndpointsAndArchiveReliabilityTests
         var fixture = new RarPrefixFixture(rar5: true);
         var vol0 = fixture.Volume(37, 110, true, false, encryptedPayload: true, encryptedHeaders: true);
         var vol1 = fixture.Volume(41, 110, false, false, encryptedPayload: true, encryptedHeaders: true);
-        var vol2 = fixture.Volume(34, 110, false, true, encryptedPayload: true, encryptedHeaders: true);
+        var vol2 = fixture.Volume(34, 110, false, true, encryptedPayload: true, encryptedHeaders: true, volumeNumber: 2);
 
         await using var s0 = new LongSeekablePrefixStream(vol0);
         var headers0 = await RarUtil.ReadHeadersUntilFirstFileAsync(s0, RarPrefixFixture.Password, CancellationToken.None);

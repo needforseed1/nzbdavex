@@ -29,7 +29,7 @@ public class CachedRarHeaderParserTests
         var packed = payloadEncrypted ? fixture.Encrypt(clear) : clear;
         int[] sizes = [37, 41, packed.Length - 78]; // deliberately split within AES blocks
         var prefixes = sizes.Select((size, i) => fixture.Volume(size, clear.Length, i == 0, i == 2,
-            payloadEncrypted, headersEncrypted)).ToArray();
+            payloadEncrypted, headersEncrypted, volumeNumber: i)).ToArray();
         var source = await Source(fixture, prefixes, sizes, clear.Length, payloadEncrypted);
         var before = MemoryPackSerializer.Serialize(source.PendingParts);
         var outcome = await CachedRarHeaderParser.BuildCompleteMapAsync(source, CancellationToken.None);

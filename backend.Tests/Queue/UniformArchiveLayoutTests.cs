@@ -28,7 +28,7 @@ public class UniformArchiveLayoutTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task LazyRarProcessorBuildsUniformMapFromThreeRetainedPrefixesWithoutProviderReads(bool rar5)
+    public async Task LazyRarProcessorBuildsCompleteMapOnlyFromAllRetainedPrefixesWithoutProviderReads(bool rar5)
     {
         var fixture = new RarPrefixFixture(rar5);
         const int volumeCount = 5;
@@ -53,8 +53,8 @@ public class UniformArchiveLayoutTests
         {
             MakeRarFile("Movie.part01.rar", "seg-0", prefix0, volSize),
             MakeRarFile("Movie.part02.rar", "seg-1", prefix1, volSize),
-            MakeRarFile("Movie.part03.rar", "seg-2", null, volSize),
-            MakeRarFile("Movie.part04.rar", "seg-3", null, volSize),
+            MakeRarFile("Movie.part03.rar", "seg-2", fixture.Volume(data1, totalSize, false, false, volumeNumber: 2), volSize),
+            MakeRarFile("Movie.part04.rar", "seg-3", fixture.Volume(data1, totalSize, false, false, volumeNumber: 3), volSize),
             MakeRarFile("Movie.part05.rar", "seg-4", prefixLast, lastVolSize),
         };
 
@@ -127,7 +127,8 @@ public class UniformArchiveLayoutTests
         var files = new List<FileInfo>(volumeCount);
         for (var i = 0; i < volumeCount; i++)
         {
-            byte[]? prefix = i == 0 ? prefix0 : i == 1 ? prefix1 : i == volumeCount - 1 ? prefixLast : null;
+            var prefix = i == 0 ? prefix0 : i == 1 ? prefix1 : i == volumeCount - 1 ? prefixLast :
+                fixture.Volume(i < 128 ? data1 : data128, totalSize, false, false, volumeNumber: i);
             var size = i == volumeCount - 1 ? lastVolSize : volSize;
             files.Add(MakeRarFile($"Release.part{i + 1:D3}.rar", $"seg-{i}", prefix, size));
         }
@@ -149,7 +150,7 @@ public class UniformArchiveLayoutTests
     }
 
     [Fact]
-    public async Task LazyRarProcessorFallsBackToLazyWhenUniformProjectionDisagreesWithTotalOrPar2()
+    public async Task LazyRarProcessorDoesNotProjectAcrossDeferredVolumesEvenWhenSizesMatch()
     {
         var fixture = new RarPrefixFixture(rar5: true);
         const long volSize = 2000;
@@ -162,14 +163,13 @@ public class UniformArchiveLayoutTests
         var exactTotal = data0 + data1 * 2 + dataLast;
         var lastVolSize = probeLast.Length + dataLast;
 
-        // Case 1: Total unpacked size off by 1 byte -> must reject uniform and fall back to lazy PendingParts.
-        var badTotal = exactTotal + 1;
+        // Even an exact total plus uniform PAR2 sizes does not prove the missing offset.
         var mismatchFiles = new List<FileInfo>
         {
-            MakeRarFile("Movie.part01.rar", "seg-0", fixture.Volume(data0, badTotal, true, false, volumeNumber: 0), volSize),
-            MakeRarFile("Movie.part02.rar", "seg-1", fixture.Volume(data1, badTotal, false, false, volumeNumber: 1), volSize),
+            MakeRarFile("Movie.part01.rar", "seg-0", fixture.Volume(data0, exactTotal, true, false, volumeNumber: 0), volSize),
+            MakeRarFile("Movie.part02.rar", "seg-1", fixture.Volume(data1, exactTotal, false, false, volumeNumber: 1), volSize),
             MakeRarFile("Movie.part03.rar", "seg-2", null, volSize),
-            MakeRarFile("Movie.part04.rar", "seg-3", fixture.Volume(dataLast, badTotal, false, true, volumeNumber: 3), lastVolSize),
+            MakeRarFile("Movie.part04.rar", "seg-3", fixture.Volume(dataLast, exactTotal, false, true, volumeNumber: 3), lastVolSize),
         };
         using var client = new StrictNoNetworkClient();
         var mismatchResult = Assert.IsType<LazyRarProcessor.Result>(
@@ -177,7 +177,7 @@ public class UniformArchiveLayoutTests
         Assert.Null(mismatchResult.UniformCompleteFileParts);
         Assert.Equal(3, mismatchResult.PendingParts.Length);
 
-        // Case 2: Middle volume PAR2 FileSize disagrees with vol[1] size -> must reject uniform.
+        // A different PAR2 size also leaves the middle volume pending.
         var par2MismatchFiles = new List<FileInfo>
         {
             MakeRarFile("Movie.part01.rar", "seg-0", fixture.Volume(data0, exactTotal, true, false, volumeNumber: 0), volSize),
@@ -535,8 +535,8 @@ public class UniformArchiveLayoutTests
         {
             MakeRarFile("Movie.part01.rar", "seg-0", prefix0, volSize),
             MakeRarFile("Movie.part02.rar", "seg-1", prefix1, volSize),
-            MakeRarFile("Movie.part03.rar", "seg-2", null, volSize),
-            MakeRarFile("Movie.part04.rar", "seg-3", null, volSize),
+            MakeRarFile("Movie.part03.rar", "seg-2", fixture.Volume(data1, totalSize, false, false, name: mainName, volumeNumber: 2), volSize),
+            MakeRarFile("Movie.part04.rar", "seg-3", fixture.Volume(data1, totalSize, false, false, name: mainName, volumeNumber: 3), volSize),
             MakeRarFile("Movie.part05.rar", "seg-4", prefixLast, lastVolSize),
         };
 
@@ -602,8 +602,8 @@ public class UniformArchiveLayoutTests
         {
             MakeRarFile("Movie.part01.rar", "vol-0", prefix0First16K, volSize),
             MakeRarFile("Movie.part02.rar", "vol-1", prefix1, volSize),
-            MakeRarFile("Movie.part03.rar", "vol-2", null, volSize),
-            MakeRarFile("Movie.part04.rar", "vol-3", null, volSize),
+            MakeRarFile("Movie.part03.rar", "vol-2", fixture.Volume(data1, totalSize, false, false, volumeNumber: 2), volSize),
+            MakeRarFile("Movie.part04.rar", "vol-3", fixture.Volume(data1, totalSize, false, false, volumeNumber: 3), volSize),
             MakeRarFile("Movie.part05.rar", "vol-4", prefixLast, lastVolSize),
         };
 

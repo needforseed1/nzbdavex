@@ -20,8 +20,20 @@ namespace NzbWebDAV.Services;
 // the segment for older blobs); subsequent readers reuse the resolved
 // FilePart. The whole resolved archive is written back to the blob-store so
 // restarts also reuse it.
-public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager configManager) : IDisposable
+public class LazyRarResolver : IDisposable
 {
+    private readonly INntpClient usenetClient;
+    private readonly ConfigManager configManager;
+
+    public LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager configManager)
+        : this((INntpClient)usenetClient, configManager) { }
+
+    internal LazyRarResolver(INntpClient usenetClient, ConfigManager configManager)
+    {
+        this.usenetClient = usenetClient;
+        this.configManager = configManager;
+    }
+
     private const int MaxConcurrentPasswordedHeaderParses = 1;
     private const int MaxConcurrentPasswordedNetworkFetches = 8;
     private const int MaxConcurrentPasswordedNetworkHeaderParses = 2;
@@ -112,7 +124,7 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
                 using var batchCts = ContextualCancellationTokenSource.CreateLinkedTokenSource(ct);
                 var batchToken = batchCts.Token;
 
-                var resolveTasks = partsToResolve.Select(async part =>
+                var resolveTasks = partsToResolve.Select(async (part, index) =>
                 {
                     await semaphore.WaitAsync(batchToken).ConfigureAwait(false);
                     try
@@ -120,6 +132,7 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
                         return await GetOrStartResolutionAsync(
                             mpf,
                             part,
+                            (meta.FileParts?.Length ?? 0) + index,
                             rar3DerivedKeyCache,
                             rar5DerivedKeyCache,
                             evidence, metrics, batchToken).ConfigureAwait(false);
@@ -215,7 +228,7 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
         try
         {
             var resolved = await GetOrStartResolutionAsync(
-                mpf, pending[0], rar3DerivedKeyCache, rar5DerivedKeyCache,
+                mpf, pending[0], meta.FileParts?.Length ?? 0, rar3DerivedKeyCache, rar5DerivedKeyCache,
                 CachedRarHeaderEvidenceCache.Shared.ForArchive(meta), metrics, ct).ConfigureAwait(false);
             var result = CommitResolvedBatch(mpf, [resolved]);
             outcome = "resolved";
@@ -229,12 +242,13 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
         finally { metrics.Finish(outcome); }
     }
 
-    // Coalesce by the part's first segment ID. Two concurrent readers
+    // Coalesce by absolute ordinal and first segment ID. Two concurrent readers
     // asking for the same volume share one resolution regardless of where
     // it currently sits in PendingParts.
     private Task<DavMultipartFile.FilePart> GetOrStartResolutionAsync(
         DavMultipartFile mpf,
         DavMultipartFile.PendingPart pending,
+        int volumeIndex,
         Rar3DerivedKeyCache? rar3DerivedKeyCache,
         Rar5DerivedKeyCache? rar5DerivedKeyCache,
         CachedRarHeaderEvidenceCache.Scope? evidence,
@@ -250,7 +264,7 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
         var callerPriority = callerCt.GetContext<DownloadPriorityContext>();
         return _resolutionCache.GetOrCreateAsync(
             mpf.Id,
-            firstSeg,
+            $"{volumeIndex}:{firstSeg}",
             async () =>
             {
                 using var workCts = ContextualCancellationTokenSource.CreateLinkedTokenSource(CancellationToken.None);
@@ -262,7 +276,7 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
                     pending,
                     rar3DerivedKeyCache,
                     rar5DerivedKeyCache,
-                    workCts.Token, evidence, metrics).ConfigureAwait(false);
+                    workCts.Token, evidence, metrics, volumeIndex).ConfigureAwait(false);
             },
             callerCt);
     }
@@ -274,36 +288,52 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
         Rar5DerivedKeyCache? rar5DerivedKeyCache,
         CancellationToken ct,
         CachedRarHeaderEvidenceCache.Scope? evidence = null,
-        LazyRarResolutionMetrics? metrics = null)
+        LazyRarResolutionMetrics? metrics = null,
+        int? volumeIndex = null)
     {
         using var work = metrics?.StartWork();
         ct.ThrowIfCancellationRequested();
-        if (evidence?.TryGet(pending, out var reused) == true)
+        if (pending.ExpectedPrefixHash is null && evidence?.TryGet(pending, out var reused) == true)
         {
             metrics?.RecordWarmupReuse();
             return reused;
         }
 
         var meta = mpf.Metadata;
+        var filePartsCount = meta.FileParts?.Length ?? 0;
+        var pendingParts = meta.PendingParts ?? [];
+        var expectedVolume = volumeIndex ?? (filePartsCount + Array.IndexOf(pendingParts, pending));
+        var isLastVolume = expectedVolume == filePartsCount + pendingParts.Length - 1;
         var pathInArchive = meta.PathInArchive
             ?? throw new InvalidOperationException("Lazy RAR meta missing PathInArchive.");
 
         IRarHeader? match = null;
-        if (pending.HeaderPrefix is { Length: > 0 } prefix)
+        var retainedPrefix = pending.HeaderPrefix;
+        var warmed = retainedPrefix is null && meta.AesParams is not null
+            ? DeferredRarPrefixWarmup.Find(mpf.Id, pending.SegmentIds[0]) : null;
+        if (warmed is not null) metrics?.RecordWarmupReuse();
+        if (pending.ExpectedPrefixHash is { } expectedHash)
+        {
+            retainedPrefix ??= warmed ?? await FetchHeaderPrefixAsync(usenetClient, pending.SegmentIds[0], ct).ConfigureAwait(false);
+            if (retainedPrefix is null ||
+                !System.Security.Cryptography.MD5.HashData(retainedPrefix).AsSpan().SequenceEqual(expectedHash))
+                throw new InvalidDataException($"RAR volume {expectedVolume} failed its PAR2 prefix check.");
+        }
+        if (retainedPrefix is { Length: > 0 } prefix)
         {
             try
             {
                 using var prefixTiming = metrics?.CachedPrefix();
                 await using var prefixStream = new LongSeekablePrefixStream(prefix);
-                match = await FindContinuationHeaderAsync(
+                match = await RarUtil.FindContinuationHeaderAsync(
                     prefixStream,
                     meta.ArchivePassword,
                     pathInArchive,
                     rar3DerivedKeyCache,
                     rar5DerivedKeyCache,
-                    ct).ConfigureAwait(false);
+                    ct, expectedVolume).ConfigureAwait(false);
             }
-            catch (Exception e) when (!e.IsCancellationException())
+            catch (Exception e) when (e is not InvalidDataException && !e.IsCancellationException())
             {
                 // Prefix parsing is an optimization. Unusual oversized headers
                 // and old/corrupt cached prefixes remain supported by opening
@@ -314,23 +344,26 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
             }
         }
 
-        if (match is null && meta.ArchivePassword is not null && pending.HeaderPrefix is not { Length: > 0 })
+        if (match is null && (meta.ArchivePassword is not null || warmed is not null) && retainedPrefix is not { Length: > 0 })
         {
             // Deferred passworded volume: fetch only the 16 KB header prefix over
             // NNTP in parallel, then serialize the CPU header decryption behind
             // _passwordedCpuHeaderParses so network RTTs overlap without spiking CPU.
-            byte[]? fetchedPrefix = null;
-            try
+            byte[]? fetchedPrefix = warmed;
+            if (fetchedPrefix is null)
             {
-                using var networkTiming = metrics?.NetworkHeader();
-                using var discardZeroFill = new PlaybackZeroFillScope(discard: true);
-                fetchedPrefix = await FetchHeaderPrefixAsync(pending.SegmentIds[0], ct).ConfigureAwait(false);
-            }
-            catch (Exception e) when (!e.IsCancellationException())
-            {
-                Log.Debug(e,
-                    "Network prefix fetch failed for lazy RAR {Id}; falling back to full volume stream.",
-                    mpf.Id);
+                try
+                {
+                    using var networkTiming = metrics?.NetworkHeader();
+                    using var discardZeroFill = new PlaybackZeroFillScope(discard: true);
+                    fetchedPrefix = await FetchHeaderPrefixAsync(usenetClient, pending.SegmentIds[0], ct).ConfigureAwait(false);
+                }
+                catch (Exception e) when (!e.IsCancellationException())
+                {
+                    Log.Debug(e,
+                        "Network prefix fetch failed for lazy RAR {Id}; falling back to full volume stream.",
+                        mpf.Id);
+                }
             }
 
             if (fetchedPrefix is { Length: > 0 })
@@ -339,15 +372,15 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
                 try
                 {
                     await using var prefixStream = new LongSeekablePrefixStream(fetchedPrefix);
-                    match = await FindContinuationHeaderAsync(
+                    match = await RarUtil.FindContinuationHeaderAsync(
                         prefixStream,
                         meta.ArchivePassword,
                         pathInArchive,
                         rar3DerivedKeyCache,
                         rar5DerivedKeyCache,
-                        ct).ConfigureAwait(false);
+                        ct, expectedVolume).ConfigureAwait(false);
                 }
-                catch (Exception e) when (!e.IsCancellationException())
+                catch (Exception e) when (e is not InvalidDataException && !e.IsCancellationException())
                 {
                     Log.Debug(e,
                         "Fetched 16 KB lazy RAR header prefix was insufficient for {Id}; retrying full volume stream.",
@@ -374,13 +407,13 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
                 {
                     await using var stream = usenetClient.GetFileStream(
                         pending.SegmentIds, initialSize, readAheadBytes: 0);
-                    match = await FindContinuationHeaderAsync(
+                    match = await RarUtil.FindContinuationHeaderAsync(
                         stream,
                         meta.ArchivePassword,
                         pathInArchive,
                         rar3DerivedKeyCache,
                         rar5DerivedKeyCache,
-                        ct).ConfigureAwait(false);
+                        ct, expectedVolume).ConfigureAwait(false);
                 }
 
                 // If the stored SegmentIdByteRange was underestimated and caused
@@ -395,13 +428,13 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
                     {
                         await using var retryStream = usenetClient.GetFileStream(
                             pending.SegmentIds, probedSize, readAheadBytes: 0);
-                        match = await FindContinuationHeaderAsync(
+                        match = await RarUtil.FindContinuationHeaderAsync(
                             retryStream,
                             meta.ArchivePassword,
                             pathInArchive,
                             rar3DerivedKeyCache,
                             rar5DerivedKeyCache,
-                            ct).ConfigureAwait(false);
+                            ct, expectedVolume).ConfigureAwait(false);
                     }
                 }
             }
@@ -419,10 +452,15 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
             throw new InvalidDataException(
                 $"Lazy RAR resolution: trailing volume for '{pathInArchive}' is solid and unsupported.");
 
-        var isSplitBefore = (bool)match.GetReflectionProperty("IsSplitBefore")!;
-        if (!isSplitBefore)
+        if (!match.GetIsSplitBefore() || match.GetIsSplitAfter() == isLastVolume)
             throw new InvalidDataException(
-                $"Lazy RAR resolution: volume header for '{pathInArchive}' is not a split continuation.");
+                $"Lazy RAR resolution: invalid split flags for '{pathInArchive}' in volume {expectedVolume}.");
+        var expectedSize = meta.ExpectedRarFileSize ?? meta.AesParams?.DecodedSize;
+        if (expectedSize is { } size && match.GetUncompressedSize() != size ||
+            match.GetIsEncrypted() != (meta.AesParams is not null) ||
+            meta.RarHeaderIdentity is { } identity && CachedRarHeaderParser.CaptureFingerprint(match).Identity != identity)
+            throw new InvalidDataException(
+                $"Lazy RAR resolution: inconsistent member header for '{pathInArchive}' in volume {expectedVolume}.");
 
         var dataStart = match.GetDataStartPosition();
         var dataSize = match.GetAdditionalDataSize();
@@ -445,7 +483,7 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
         };
     }
 
-    private async Task<byte[]?> FetchHeaderPrefixAsync(string firstSegmentId, CancellationToken ct)
+    internal static async Task<byte[]?> FetchHeaderPrefixAsync(INntpClient usenetClient, string firstSegmentId, CancellationToken ct)
     {
         var response = await usenetClient.DecodedBodyAsync(firstSegmentId, ct).ConfigureAwait(false);
         if (response.Stream is null) return null;
@@ -465,21 +503,6 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
         if (totalRead == 0) return null;
         return totalRead == buffer.Length ? buffer : buffer.AsSpan(0, totalRead).ToArray();
     }
-
-    private static Task<IRarHeader?> FindContinuationHeaderAsync(
-        Stream stream,
-        string? archivePassword,
-        string pathInArchive,
-        Rar3DerivedKeyCache? rar3DerivedKeyCache,
-        Rar5DerivedKeyCache? rar5DerivedKeyCache,
-        CancellationToken ct) =>
-        RarUtil.FindContinuationHeaderAsync(
-            stream,
-            archivePassword,
-            pathInArchive,
-            rar3DerivedKeyCache,
-            rar5DerivedKeyCache,
-            ct);
 
     // Atomically appends consecutive resolveds that match the head of
     // PendingParts. Race-safe: another reader's concurrent commit may have
@@ -531,6 +554,13 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
             var newPending = new DavMultipartFile.PendingPart[pendingParts.Length - matchedCount];
             Array.Copy(pendingParts, matchedCount, newPending, 0, newPending.Length);
 
+            if (meta.ExpectedRarFileSize is { } expected)
+            {
+                var packed = RarVolumeBounds.ExpectedPackedSize(expected, meta.AesParams is not null);
+                var mapped = newParts.Sum(p => p.FilePartByteRange.Count);
+                if (newPending.Length == 0 ? mapped != packed : mapped >= packed)
+                    throw new InvalidDataException("Resolved RAR payload length does not match its file header.");
+            }
             if (newPending.Length == 0)
                 ValidateCompleteEncryptedMap(meta.AesParams, newParts);
 
@@ -541,6 +571,8 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
                 IsLazy = newPending.Length > 0,
                 PathInArchive = meta.PathInArchive,
                 ArchivePassword = meta.ArchivePassword,
+                ExpectedRarFileSize = meta.ExpectedRarFileSize,
+                RarHeaderIdentity = meta.RarHeaderIdentity,
                 PendingParts = newPending,
             };
 
@@ -566,7 +598,7 @@ public class LazyRarResolver(UsenetStreamingClient usenetClient, ConfigManager c
                     throw new InvalidDataException("Encrypted RAR has an invalid payload range.");
                 total = checked(total + part.FilePartByteRange.Count);
             }
-            var expected = checked((aes.DecodedSize + 15) / 16 * 16);
+            var expected = RarVolumeBounds.ExpectedPackedSize(aes.DecodedSize, encrypted: true);
             if (total != expected)
                 throw new InvalidDataException("Encrypted RAR packed length does not match its decoded length.");
         }

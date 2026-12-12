@@ -3,6 +3,7 @@ using NzbWebDAV.Clients.Usenet.Models;
 using NzbWebDAV.Config;
 using NzbWebDAV.Models.Nzb;
 using NzbWebDAV.Queue.FileProcessors;
+using NzbWebDAV.Services;
 using NzbWebDAV.Streams;
 using NzbWebDAV.Tests.Services;
 using UsenetSharp.Models;
@@ -12,6 +13,55 @@ namespace NzbWebDAV.Tests.Queue;
 
 public class LazyRarPrefixPreparationTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OnlyEncryptedMissingInteriorsStartBeforeFinalVolumeRepair(bool encrypted)
+    {
+        var fixture = new RarPrefixFixture(true);
+        byte[] Volume(int ordinal) => fixture.Volume(4096, 16384, ordinal == 0, ordinal == 3,
+            encrypted, encrypted, volumeNumber: ordinal);
+        var first = Volume(0);
+        var last = Volume(3);
+        var files = new List<FileInfo>
+        {
+            File("release.part001.rar", "first", first, first.Length + 4096),
+            File("release.part002.rar", "retained", Volume(1), 4200),
+            File("release.part003.rar", "deferred", null, 4200),
+            File("release.part004.rar", "last", last, 100)
+        };
+        using var client = new ProbeClient(last.Length + 4096);
+        DeferredRarPrefixWarmup? warmup = null;
+        var processor = new LazyRarProcessor(files, client, new ConfigManager(),
+            encrypted ? RarPrefixFixture.Password : null, default,
+            files.Select(f => f.NzbFile).ToArray())
+        {
+            OnEncryptedContinuations = ids =>
+            {
+                Assert.Empty(client.HeaderReads);
+                warmup = DeferredRarPrefixWarmup.TryStart(ids, Task.CompletedTask,
+                    (_, _) => Task.FromResult<byte[]?>(Volume(2)), 8, default, Guid.NewGuid());
+            }
+        };
+        try
+        {
+            var result = Assert.IsType<LazyRarProcessor.Result>(await processor.ProcessAsync());
+            Assert.Equal(new[] { "last" }, client.HeaderReads);
+            Assert.Null(result.UniformCompleteFileParts);
+            if (!encrypted)
+            {
+                Assert.Null(warmup);
+                return;
+            }
+            Assert.NotNull(warmup);
+            await warmup.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+            var fetched = Assert.Single(warmup.TakeCompleted());
+            Assert.Equal("deferred", fetched.Key);
+            Assert.Equal(Volume(2), fetched.Value);
+        }
+        finally { warmup?.Dispose(); }
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -24,7 +74,7 @@ public class LazyRarPrefixPreparationTests
             encryptedPayload: encrypted, encryptedHeaders: encrypted);
         var volume = new byte[prefix.Length + 4096];
         prefix.CopyTo(volume, 0);
-        var files = Files(prefix, volume.Length);
+        var files = Files(prefix, volume.Length, rar5: rar5, encrypted: encrypted);
         using var cachedClient = new CachedRarImportTests.VolumeClient(new() { ["first"] = volume });
         var cached = await Process(files, cachedClient, encrypted);
         Assert.Empty(cachedClient.BodyReads);
@@ -94,7 +144,7 @@ public class LazyRarPrefixPreparationTests
     {
         var prefix = new RarPrefixFixture(true).Volume(int.MaxValue, 2L * int.MaxValue, true, false);
         using var client = new ProbeClient(prefix.LongLength + int.MaxValue);
-        var result = await Process(Files(prefix, prefix.LongLength + int.MaxValue), client, false);
+        var result = await Process(Files(prefix, prefix.LongLength + int.MaxValue, packed: int.MaxValue), client, false);
         Assert.Equal(0, client.StreamOpens);
         Assert.Empty(client.HeaderReads);
         Assert.Equal(int.MaxValue, result.FirstPart.FilePartByteRange.Count);
@@ -105,11 +155,17 @@ public class LazyRarPrefixPreparationTests
         Assert.IsType<LazyRarProcessor.Result>(await new LazyRarProcessor(files, client, new ConfigManager(),
             encrypted ? RarPrefixFixture.Password : null, CancellationToken.None).ProcessAsync());
 
-    private static List<FileInfo> Files(byte[] prefix, long firstSize) =>
-    [
-        File("release.part001.rar", "first", prefix, firstSize),
-        File("release.part002.rar", "last", null, firstSize),
-    ];
+    private static List<FileInfo> Files(byte[] prefix, long firstSize, bool rar5 = true,
+        bool encrypted = false, long packed = 4096)
+    {
+        var last = new RarPrefixFixture(rar5).Volume(packed, packed * 2, first: false, last: true,
+            encryptedPayload: encrypted, encryptedHeaders: encrypted);
+        return
+        [
+            File("release.part001.rar", "first", prefix, firstSize),
+            File("release.part002.rar", "last", last, last.Length + packed),
+        ];
+    }
 
     private static FileInfo File(string name, string id, byte[]? prefix, long size) => new()
     {
@@ -136,12 +192,12 @@ public class LazyRarPrefixPreparationTests
         Assert.Equal(expected.AesParams?.Key, actual.AesParams?.Key);
         Assert.Equal(expected.AesParams?.Iv, actual.AesParams?.Iv);
         Assert.Equal(expected.AesParams?.DecodedSize, actual.AesParams?.DecodedSize);
-        var pending = Assert.Single(actual.PendingParts);
-        var expectedPending = Assert.Single(expected.PendingParts);
-        Assert.Equal(expectedPending.SegmentIds, pending.SegmentIds);
-        Assert.Equal(expectedPending.SegmentIdByteRange.EndExclusive, pending.SegmentIdByteRange.EndExclusive);
-        Assert.Equal(expectedPending.EstimatedDataSize, pending.EstimatedDataSize);
-        Assert.Equal(expectedPending.HeaderPrefix, pending.HeaderPrefix);
+        Assert.Empty(actual.PendingParts);
+        var last = actual.UniformCompleteFileParts![1];
+        var expectedLast = expected.UniformCompleteFileParts![1];
+        Assert.Equal(expectedLast.SegmentIds, last.SegmentIds);
+        Assert.Equal(expectedLast.SegmentIdByteRange, last.SegmentIdByteRange);
+        Assert.Equal(expectedLast.FilePartByteRange, last.FilePartByteRange);
         Assert.Equal(expected.FirstHeaderFingerprint, actual.FirstHeaderFingerprint);
     }
 

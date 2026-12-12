@@ -790,15 +790,18 @@ public class NestedRarStreamingTests
         Assert.Equal(videoBytes, actual);
     }
 
-    [Fact]
-    public async Task NormalSingleLayerVideoArchiveKeepsLazyFastPathAndStreamsExactBytes()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1000)]
+    public async Task NormalSingleLayerVideoArchiveKeepsLazyFastPathAndStreamsExactBytes(int shift)
     {
-        var videoBytes = SyntheticRarArchiveBuilder.CreateDeterministicBytes(10_500, seed: 901);
+        var videoBytes = SyntheticRarArchiveBuilder.CreateDeterministicBytes(13_500, seed: 901);
         var outerVols = SyntheticRarArchiveBuilder.BuildMultiVolume(
-            ["Movie.part01.rar", "Movie.part02.rar", "Movie.part03.rar", "Movie.part04.rar"],
+            ["Movie.part01.rar", "Movie.part02.rar", "Movie.part03.rar", "Movie.part04.rar", "Movie.part05.rar"],
             rar5: true,
             entries: [new SyntheticRarArchiveBuilder.EntrySpec("Movie.2026.mkv", videoBytes)],
-            payloadLimitsPerVolume: [3_000, 3_000, 3_000]);
+            // Opposing changes leave the total unchanged but move a boundary.
+            payloadLimitsPerVolume: [3_000, 3_000, 3_000 + shift, 3_000 - shift]);
 
         using var client = new SyntheticNntpClient();
         var nzbFiles = outerVols
@@ -813,12 +816,22 @@ public class NestedRarStreamingTests
         Assert.Equal("Movie.2026.mkv", videoItem.Name);
         Assert.Equal(videoBytes.Length, videoItem.FileSize);
 
-        // Middle volume (normal-2-0) was deferred by TryIdentifySingleContiguousRarArchive and never fetched during import!
+        // Interior volumes stay deferred until playback.
         Assert.DoesNotContain("normal-2-0@test.nzb", client.BodyReads);
 
+        Assert.DoesNotContain("normal-3-0@test.nzb", client.BodyReads);
+        using var scope = harness.UseBlobStore();
         var mpf = await harness.LoadMultipartFileAsync(videoItem);
-        var actual = await ReadAllAsync(mpf, client);
+        Assert.True(mpf.Metadata.IsLazy);
+        Assert.Equal(videoBytes.Length, mpf.Metadata.ExpectedRarFileSize);
+        using var resolver = new NzbWebDAV.Services.LazyRarResolver(client, harness.ConfigManager);
+        await using var stream = new DavMultipartFileStream(mpf, client, readAheadBytes: 0, resolver);
+        var actual = new byte[stream.Length];
+        await stream.ReadExactlyAsync(actual);
         Assert.Equal(videoBytes, actual);
+        Assert.False(mpf.Metadata.IsLazy);
+        Assert.Equal(3_000 + shift, mpf.Metadata.FileParts[2].FilePartByteRange.Count);
+        Assert.Equal(3_000 - shift, mpf.Metadata.FileParts[3].FilePartByteRange.Count);
     }
 
     [Fact]

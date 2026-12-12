@@ -11,6 +11,7 @@ using NzbWebDAV.Queue;
 using NzbWebDAV.Queue.DeobfuscationSteps._3.GetFileInfos;
 using NzbWebDAV.Queue.FileAggregators;
 using NzbWebDAV.Queue.FileProcessors;
+using NzbWebDAV.Services;
 using NzbWebDAV.Streams;
 using UsenetSharp.Models;
 using UsenetSharp.Streams;
@@ -168,6 +169,28 @@ public class CachedRarImportTests
             Assert.Equal(expected.SegmentIdByteRange, actual.SegmentIdByteRange);
             Assert.Equal(expected.EstimatedDataSize, actual.EstimatedDataSize);
         }
+    }
+
+    [Fact]
+    public void SampledImportHandsOffNetworkPrefixesByBlobIdWithoutPersistingThem()
+    {
+        var fixture = CreateFixture(256);
+        fixture.Result.CompleteFileParts = null;
+        var pending = fixture.Result.PendingParts[0];
+        var id = pending.SegmentIds[0];
+        var bytes = pending.HeaderPrefix!;
+        pending.HeaderPrefix = null;
+        fixture.Result.PrefetchedPrefixes = new Dictionary<string, byte[]> { [id] = bytes };
+        using var context = CreateContext();
+        new RarAggregator(new DavDatabaseClient(context), MountDirectory(),
+            checkedFullHealth: false, allowCompleteLazyMap: true).UpdateDatabase([fixture.Result]);
+
+        var blob = Assert.Single(context.BlobMultipartFiles);
+        var reloaded = MemoryPackSerializer.Deserialize<DavMultipartFile>(MemoryPackSerializer.Serialize(blob))!;
+        Assert.True(reloaded.Metadata.IsLazy);
+        Assert.Null(reloaded.Metadata.PendingParts[0].HeaderPrefix);
+        Assert.Equal(bytes, DeferredRarPrefixWarmup.Find(reloaded.Id, id));
+        Assert.Null(Assert.Single(context.Items.Local).LastHealthCheck);
     }
 
     [Fact]

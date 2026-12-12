@@ -8,6 +8,40 @@ namespace NzbWebDAV.Tests.Services;
 public class LazyRarResolverTests
 {
     [Theory]
+    [InlineData(false, 90)] // The last supplied volume still needs a successor.
+    [InlineData(true, 89)]  // The chain ends one byte short.
+    [InlineData(true, 91)]  // The chain exceeds the advertised size.
+    public async Task InvalidUnencryptedContinuationCannotCompleteTheMap(bool last, int payloadSize)
+    {
+        var prefix = new RarPrefixFixture(true).Volume(payloadSize, 180, first: false, last: last);
+        var pending = new DavMultipartFile.PendingPart
+        {
+            SegmentIds = ["last"],
+            SegmentIdByteRange = LongRange.FromStartAndSize(0, prefix.Length + payloadSize),
+            EstimatedDataSize = 90,
+            HeaderPrefix = prefix,
+        };
+        var file = new DavMultipartFile
+        {
+            Id = Guid.NewGuid(),
+            Metadata = new DavMultipartFile.Meta
+            {
+                IsLazy = true,
+                FileParts = [FilePart("first")],
+                PendingParts = [pending],
+                PathInArchive = "movie.mkv",
+                ExpectedRarFileSize = 180,
+            },
+        };
+        var original = file.Metadata;
+        using var resolver = new LazyRarResolver(null!, new NzbWebDAV.Config.ConfigManager());
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            resolver.EnsureResolvedThroughAsync(file, long.MaxValue, CancellationToken.None));
+        Assert.Same(original, file.Metadata);
+        Assert.Single(file.Metadata.PendingParts);
+    }
+
+    [Theory]
     [InlineData(64, null, 64)]
     [InlineData(64, "secret", 1)]
     [InlineData(2, "secret", 1)]

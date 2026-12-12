@@ -1,11 +1,11 @@
-﻿using System.Diagnostics.CodeAnalysis;
-using NzbWebDAV.Database;
+﻿using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Models;
 using NzbWebDAV.Queue.FileProcessors;
 using NzbWebDAV.Queue.NestedRarExpansion;
 using NzbWebDAV.Utils;
+using NzbWebDAV.Services;
 
 namespace NzbWebDAV.Queue.FileAggregators;
 
@@ -67,9 +67,14 @@ public class RarAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, b
                 IsLazy = completeParts is null,
                 PathInArchive = pathInArchive,
                 ArchivePassword = result.Password,
+                ExpectedRarFileSize = result.TotalFileSize,
+                RarHeaderIdentity = result.FirstHeaderFingerprint?.Identity,
                 PendingParts = completeParts is null ? result.PendingParts : [],
             }
         };
+
+        if (completeParts is null && result.PrefetchedPrefixes is { } prefixes)
+            DeferredRarPrefixWarmup.Publish(davMultipartFile.Id, prefixes);
 
         var davItem = DavItem.New(
             id: Guid.NewGuid(),

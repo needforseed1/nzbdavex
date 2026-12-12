@@ -40,6 +40,14 @@ public partial class DavMultipartFile
 
         [MemoryPackOrder(5)]
         public PendingPart[] PendingParts { get; set; } = [];
+
+        // Preserve the first header's authoritative values across partial
+        // resolution and reloads. Older blobs do not contain these fields.
+        [MemoryPackOrder(6)]
+        public long? ExpectedRarFileSize { get; set; }
+
+        [MemoryPackOrder(7)]
+        public string? RarHeaderIdentity { get; set; }
     }
 
     [MemoryPackable(GenerateType.VersionTolerant)]
@@ -83,5 +91,9 @@ public partial class DavMultipartFile
         // deserialize it as null and transparently use the network fallback.
         [MemoryPackOrder(3)]
         public byte[]? HeaderPrefix { get; set; }
+
+        // Verify hash-named volumes against PAR2 before using their payload.
+        [MemoryPackOrder(4)]
+        public byte[]? ExpectedPrefixHash { get; set; }
     }
 }

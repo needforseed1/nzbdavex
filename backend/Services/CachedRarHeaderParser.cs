@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using NzbWebDAV.Database.Models;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Exceptions;
@@ -31,7 +33,12 @@ internal static class CachedRarHeaderParser
     // single key/IV representation remains appropriate for the entire map.
     internal sealed record HeaderFingerprint(
         bool IsRar5, bool IsEncrypted, bool IsSplitBefore, bool IsSplitAfter,
-        long UncompressedSize, string CryptoParameters);
+        long UncompressedSize, string CryptoParameters)
+    {
+        // Do not persist salt, IV and password-check material a second time.
+        internal string Identity => (IsRar5 ? "rar5" : "rar4") +
+            (IsEncrypted ? ":" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(CryptoParameters))) : "");
+    }
 
     internal static HeaderFingerprint CaptureFingerprint(IRarHeader header)
     {
@@ -114,8 +121,12 @@ internal static class CachedRarHeaderParser
             {
                 await using var stream = new LongSeekablePrefixStream(pending.HeaderPrefix!);
                 header = await RarUtil.FindContinuationHeaderAsync(
-                    stream, source.Password, source.PathInArchive, rar3, rar5, ct).ConfigureAwait(false);
+                    stream, source.Password, source.PathInArchive, rar3, rar5, ct, expectedVolumeNumber: i + 1).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
+            }
+            catch (InvalidDataException)
+            {
+                return Decline(SkipReason.InvalidSplit);
             }
             catch (UnsupportedRarCompressionMethodException)
             {
@@ -168,11 +179,11 @@ internal static class CachedRarHeaderParser
         {
             // RAR stored AES is one CBC ciphertext stream. Volume splits may
             // occur within a block; only its complete packed sum must align.
-            var expected = encrypted ? checked((source.TotalFileSize + 15) / 16 * 16) : source.TotalFileSize;
+            var expected = RarVolumeBounds.ExpectedPackedSize(source.TotalFileSize, encrypted);
             if (total != expected || (encrypted && total % 16 != 0))
                 return Decline(SkipReason.InvalidTotal);
         }
-        catch (OverflowException) { return Decline(SkipReason.InvalidTotal); }
+        catch (InvalidDataException) { return Decline(SkipReason.InvalidTotal); }
         return new Outcome(parts, SkipReason.None, attempted);
     }
 

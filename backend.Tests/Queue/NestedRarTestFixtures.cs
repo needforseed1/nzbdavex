@@ -778,6 +778,8 @@ internal sealed class QueueImportHarness : IAsyncDisposable
             .ToListAsync();
     }
 
+    public IDisposable UseBlobStore() => BlobStore.UseConfigPathOverride(_tempConfigDir);
+
     public async Task<DavMultipartFile> LoadMultipartFileAsync(DavItem item)
     {
         using var blobScope = BlobStore.UseConfigPathOverride(_tempConfigDir);

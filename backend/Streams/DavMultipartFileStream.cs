@@ -244,6 +244,11 @@ public class DavMultipartFileStream : Stream, IPlaybackRangeHintStream
     // every iteration with ?? [] to stay safe.
     private static long ComputeLength(DavMultipartFile.Meta meta)
     {
+        // Resolving one part replaces its estimate with the true payload size.
+        // The remaining estimates can then drift from the original file size.
+        if (meta.IsLazy && meta.AesParams is null && meta.ExpectedRarFileSize is { } expected)
+            return expected;
+
         var sum = 0L;
         foreach (var p in meta.FileParts ?? []) sum += p.FilePartByteRange.Count;
         foreach (var p in meta.PendingParts ?? []) sum += p.EstimatedDataSize;

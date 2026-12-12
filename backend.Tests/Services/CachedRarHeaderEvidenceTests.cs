@@ -23,7 +23,7 @@ public class CachedRarHeaderEvidenceTests
         var packed = fixture.Encrypt(clear);
         int[] sizes = [37, 41, packed.Length - 78];
         var prefixes = sizes.Select((size, i) => fixture.Volume(size, clear.Length, i == 0, i == 2,
-            encryptedPayload: true, encryptedHeaders: true)).ToArray();
+            encryptedPayload: true, encryptedHeaders: true, volumeNumber: i)).ToArray();
         var source = await Source(fixture, prefixes, sizes, clear.Length);
         using var cache = new CachedRarHeaderEvidenceCache();
         using var cancellation = new CancellationTokenSource();
@@ -183,6 +183,80 @@ public class CachedRarHeaderEvidenceTests
             CancellationToken.None, evidence);
         Assert.Equal(1, rar5.DerivationCount);
         Assert.Equal(MemoryPackSerializer.Serialize(completed.FileParts![1]), MemoryPackSerializer.Serialize(parsed));
+    }
+
+    [Fact]
+    public async Task HealthBoundaryRetainsCompletedNetworkWorkWithoutWaitingForRemainingArticles()
+    {
+        var fixture = new RarPrefixFixture(true);
+        var source = await Source(fixture,
+            [fixture.Volume(37, 109, true, false, true, true),
+             fixture.Volume(41, 109, false, false, true, true),
+             fixture.Volume(34, 109, false, true, true, true, volumeNumber: 2)],
+            [37, 41, 34], 109);
+        var expected = await CachedRarHeaderParser.BuildCompleteMapAsync(source, CancellationToken.None);
+        var first = source.PendingParts[0].HeaderPrefix!;
+        foreach (var part in source.PendingParts) part.HeaderPrefix = null;
+        var health = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<byte[]?> Fetch(string id, CancellationToken token)
+        {
+            if (id == "volume-1") return first;
+            started.SetResult();
+            await release.Task;
+            token.ThrowIfCancellationRequested();
+            return null;
+        }
+        using var warmup = DeferredRarPrefixWarmup.TryStart(["volume-1", "volume-2"], health.Task, Fetch, 2,
+            CancellationToken.None, Guid.NewGuid())!;
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        health.SetResult();
+        var prefixes = warmup.TakeCompleted();
+        Assert.False(warmup.Completion.IsCompleted);
+        release.SetResult();
+        await warmup.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Single(prefixes);
+        var mpf = Multipart(source);
+        DeferredRarPrefixWarmup.Publish(mpf.Id, prefixes);
+        Assert.Null(DeferredRarPrefixWarmup.Find(Guid.NewGuid(), "volume-1"));
+        Assert.Null(DeferredRarPrefixWarmup.Find(mpf.Id, "volume-2"));
+        var pending = mpf.Metadata.PendingParts[0];
+        Assert.Null(pending.HeaderPrefix);
+        using var resolver = new LazyRarResolver(null!, null!);
+        using var rar5 = new Rar5DerivedKeyCache();
+        var resolved = await resolver.DoResolveAsync(mpf, pending, null, rar5, CancellationToken.None);
+        Assert.Equal(MemoryPackSerializer.Serialize(expected.FileParts![1]), MemoryPackSerializer.Serialize(resolved));
+        pending.ExpectedPrefixHash = new byte[16];
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            resolver.DoResolveAsync(mpf, pending, null, rar5, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task DeferredNetworkWarmupCancelsOnFailedHealth()
+    {
+        var source = await ExampleSource();
+        var health = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<byte[]?> Fetch(string id, CancellationToken token)
+        {
+            started.SetResult();
+            using var registration = token.Register(() => cancelled.TrySetResult());
+            await Task.Delay(Timeout.Infinite, token);
+            return null;
+        }
+        Assert.Null(DeferredRarPrefixWarmup.TryStart([], health.Task, Fetch, 8, default, Guid.NewGuid()));
+        source.PendingParts[0].HeaderPrefix = null;
+        var ids = source.PendingParts[0].SegmentIds;
+        Assert.Null(DeferredRarPrefixWarmup.TryStart(ids, Task.FromCanceled(new CancellationToken(true)), Fetch, 8, default, Guid.NewGuid()));
+        using var warmup = DeferredRarPrefixWarmup.TryStart(ids, health.Task, Fetch, 8, default, Guid.NewGuid())!;
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        health.SetCanceled();
+        warmup.Dispose();
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await warmup.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Null(source.PendingParts[0].HeaderPrefix);
     }
 
     private static Task<LazyRarProcessor.Result> ExampleSource()
