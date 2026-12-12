@@ -87,6 +87,7 @@ public class BenchmarkAllCoordinatorTests
         {
             MakeProvider("primary", ProviderType.Pooled, maxConnections: 50),
             MakeProvider("block", ProviderType.BackupAndStats, isMetered: true, maxConnections: 20),
+            MakeProvider("backup-only", ProviderType.BackupOnly, isMetered: true, maxConnections: 15),
             MakeProvider("disabled", ProviderType.Disabled),
         };
 
@@ -99,18 +100,19 @@ public class BenchmarkAllCoordinatorTests
         await coordinator.CurrentRunTask;
 
         Assert.False(gate.IsPaused);
-        Assert.Equal(4, observedSteps.Count);
+        Assert.Equal(5, observedSteps.Count);
         Assert.All(observedSteps, s => Assert.True(s.GatePaused));
         // Primary runs speed (50), startup (chained to recommended 12, clamped by 15), health (50).
         Assert.Equal(("primary.example.test", BenchmarkMode.Speed, 50), (observedSteps[0].Host, observedSteps[0].Mode, observedSteps[0].MaxConns));
         Assert.Equal(("primary.example.test", BenchmarkMode.Startup, 12), (observedSteps[1].Host, observedSteps[1].Mode, observedSteps[1].MaxConns));
         Assert.Equal(("primary.example.test", BenchmarkMode.Health, 50), (observedSteps[2].Host, observedSteps[2].Mode, observedSteps[2].MaxConns));
-        // Metered BackupAndStats skips body tests and runs health only.
+        // Metered BackupAndStats and BackupOnly skip body tests and run 0-byte health STAT tests.
         Assert.Equal(("block.example.test", BenchmarkMode.Health, 20), (observedSteps[3].Host, observedSteps[3].Mode, observedSteps[3].MaxConns));
+        Assert.Equal(("backup-only.example.test", BenchmarkMode.Health, 15), (observedSteps[4].Host, observedSteps[4].Mode, observedSteps[4].MaxConns));
 
         var snapshot = coordinator.GetSnapshot();
         Assert.Equal("completed", snapshot.State);
-        Assert.Equal(4, snapshot.CompletedSteps);
+        Assert.Equal(5, snapshot.CompletedSteps);
         Assert.Equal(12, snapshot.Outcomes["primary"].Speed!.RecommendedConnections);
         Assert.Equal(95, snapshot.Outcomes["primary"].Speed!.BestMbPerSec);
         Assert.Single(snapshot.Outcomes["primary"].Speed!.Sweep);

@@ -158,6 +158,7 @@ export function buildBenchmarkAllPlan(
         );
         const canHealth = provider.Type === PROVIDER_TYPE.Pooled
             || provider.Type === PROVIDER_TYPE.BackupAndStats
+            || provider.Type === PROVIDER_TYPE.BackupOnly
             || provider.Type === PROVIDER_TYPE.HealthChecksOnly;
 
         const allowBodyTests = !isMetered || options.includeMeteredBodyTests;

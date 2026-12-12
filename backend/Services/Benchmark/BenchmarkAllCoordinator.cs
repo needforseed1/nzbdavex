@@ -573,7 +573,9 @@ public sealed class BenchmarkAllCoordinator
             var canPlayback = !normalized.PrepOnly && normalized.Type is ProviderType.Pooled
                 or ProviderType.BackupAndStats or ProviderType.BackupOnly;
             var canHealth = normalized.Type is ProviderType.Pooled
-                or ProviderType.BackupAndStats or ProviderType.HealthChecksOnly;
+                or ProviderType.BackupAndStats
+                or ProviderType.BackupOnly
+                or ProviderType.HealthChecksOnly;
             var allowBody = !normalized.IsMetered || includeMeteredBodyTests;
 
             if (canSpeed && allowBody) steps.Add(new PlannedStep(normalized, BenchmarkMode.Speed));

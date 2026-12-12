@@ -312,7 +312,7 @@ function getProviderRoleHint(role: ProviderRole): string {
         case "backup-health":
             return "Handles import article checks and recovers articles missing from Primary providers (including background scans).";
         case "backup":
-            return "Used only when playback or preparation cannot retrieve an article elsewhere.";
+            return "Used only when Primary providers cannot retrieve or verify an article (playback, preparation, and article checks).";
         case "health":
             return "Legacy article-check-only role; use Backup + article checks for new providers.";
         case "disabled":
@@ -1351,6 +1351,7 @@ function ProviderModal({
             || type === ProviderType.BackupOnly);
     const canServeArticleChecks = type === ProviderType.Pooled
         || type === ProviderType.BackupAndStats
+        || type === ProviderType.BackupOnly
         || type === ProviderType.HealthChecksOnly;
     const connectionSignature = getProviderConnectionSignature(currentConnectionDetails);
     const connectionTestRequired = requiresProviderConnectionTest(

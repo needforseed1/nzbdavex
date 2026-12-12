@@ -41,16 +41,15 @@ test("plan matches provider roles and protects metered block accounts by default
     assert.deepEqual(defaultPlan[0].modes, ["speed", "startup", "health"]);
     assert.deepEqual(defaultPlan[1].modes, ["speed", "health"]);
     assert.deepEqual(defaultPlan[2].modes, ["health"]);
-    assert.deepEqual(defaultPlan[3].modes, []);
-    assert.match(defaultPlan[3].skippedReason ?? "", /Metered block/);
+    assert.deepEqual(defaultPlan[3].modes, ["health"]);
     assert.deepEqual(defaultPlan[4].modes, ["health"]);
     assert.deepEqual(defaultPlan[5].modes, []);
     assert.equal(defaultPlan[5].skippedReason, "Disabled");
 
     const withMetered = buildBenchmarkAllPlan(providers, { includeMeteredBodyTests: true });
     assert.deepEqual(withMetered[2].modes, ["speed", "startup", "health"]);
-    assert.deepEqual(withMetered[3].modes, ["speed", "startup"]);
-    assert.equal(flattenBenchmarkAllSteps(withMetered).length, 11);
+    assert.deepEqual(withMetered[3].modes, ["speed", "startup", "health"]);
+    assert.equal(flattenBenchmarkAllSteps(withMetered).length, 12);
 });
 
 test("mixed pipelining results enable global pipelining and pin failing providers to depth 1", () => {
