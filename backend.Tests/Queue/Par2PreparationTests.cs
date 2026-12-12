@@ -1,5 +1,8 @@
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 using System.Text;
+using NzbWebDAV.Config;
+using NzbWebDAV.Exceptions;
 using NzbWebDAV.Models.Nzb;
 using NzbWebDAV.Par2Recovery;
 using NzbWebDAV.Par2Recovery.Packets;
@@ -11,6 +14,67 @@ namespace NzbWebDAV.Tests.Queue;
 
 public class Par2PreparationTests
 {
+    [Fact]
+    public async Task IndependentIndexesContributeDescriptorsWithoutRepeatingPackets()
+    {
+        var first = Descriptor("episode1.mkv", 101);
+        var second = Descriptor("episode2.mkv", 102, set: 1);
+        using var client = new CachedRarImportTests.VolumeClient(new());
+
+        var descriptors = await GetPar2FileDescriptorsStep.GetPar2FileDescriptors(
+            [.. Files(first, first.Length), .. Files(second, second.Length), .. Files(first, first.Length)], client);
+
+        Assert.Equal(["episode1.mkv", "episode2.mkv"], descriptors.Select(d => d.FileName));
+        Assert.Empty(client.BodyReads);
+    }
+
+    [Fact]
+    public async Task OnlySmallestOversizedFilePerRecoverySetIsDownloaded()
+    {
+        using var client = new SyntheticNntpClient();
+        var recovery = client.AddFile("obfuscated1", Packet("PAR 2.0\0RecvSlic", new byte[48_000]), 65536, "recovery");
+        var index = client.AddFile("obfuscated2",
+            Join(Packet("PAR 2.0\0Main", new byte[20_000]), Descriptor("movie.mkv", 100)), 65536, "index");
+        var other = client.AddFile("obfuscated3",
+            Join(Descriptor("other.mkv", 100, set: 1), Packet("PAR 2.0\0Main", new byte[24_000])), 65536, "other");
+        var files = await FetchFirstSegmentsStep.FetchFirstSegments(
+            [recovery, other, index], client, new ConfigManager(), CancellationToken.None);
+        var probeReads = client.BodyReads.Count;
+
+        var descriptors = await GetPar2FileDescriptorsStep.GetPar2FileDescriptors(files, client);
+
+        Assert.Equal(["movie.mkv", "other.mkv"], descriptors.Select(d => d.FileName));
+        Assert.Equal([index.Segments[0].MessageId, other.Segments[0].MessageId], client.BodyReads.Skip(probeReads));
+    }
+
+    [Fact]
+    public async Task CorruptDescriptorIsSkippedWithoutLosingFollowingPacket()
+    {
+        var damaged = Descriptor("damaged.mkv", 42);
+        damaged[96] ^= 1; // First 16 KiB digest inside a now invalid packet.
+        using var stream = new MemoryStream(Join(damaged, Descriptor("good.mkv", 42)));
+        Assert.Equal("good.mkv", Assert.Single(await ReadAll(stream)).FileName);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task MissingMiddleOrLastIndexArticleDoesNotDiscardAnotherIndex(int missing)
+    {
+        using var client = new SyntheticNntpClient();
+        var incomplete = client.AddFile("incomplete.par2", Descriptor("damaged.mkv", 42), 64, "incomplete");
+        var complete = client.AddFile("complete.par2", Descriptor("good.mkv", 42, set: 1), 512, "complete");
+        var files = await FetchFirstSegmentsStep.FetchFirstSegments(
+            [incomplete, complete], client, new ConfigManager(), CancellationToken.None);
+        client.OnBodyRead = id => id == incomplete.Segments[missing].MessageId
+            ? new UsenetArticleNotFoundException(id) : null;
+
+        var descriptors = await GetPar2FileDescriptorsStep.GetPar2FileDescriptors(files, client);
+
+        Assert.Contains(incomplete.Segments[missing].MessageId, client.BodyReads);
+        Assert.Equal("good.mkv", Assert.Single(descriptors).FileName);
+    }
+
     [Fact]
     public async Task CompleteRetainedIndexAvoidsProviderReadsAndMatchesStreamFallback()
     {
@@ -157,23 +221,25 @@ public class Par2PreparationTests
         Assert.Equal(expected.File16kHash, actual.File16kHash);
     }
 
-    private static byte[] Descriptor(string name, ulong size)
+    private static byte[] Descriptor(string name, ulong size, byte set = 0)
     {
         var nameBytes = Encoding.UTF8.GetBytes(name);
         var body = new byte[56 + (nameBytes.Length + 3) / 4 * 4];
         for (var i = 0; i < 48; i++) body[i] = (byte)(i + 1);
         BinaryPrimitives.WriteUInt64LittleEndian(body.AsSpan(48), size);
         nameBytes.CopyTo(body, 56);
-        return Packet(FileDesc.PacketType, body);
+        return Packet(FileDesc.PacketType, body, set);
     }
 
-    private static byte[] Packet(string type, byte[] body)
+    internal static byte[] Packet(string type, byte[] body, byte set = 0)
     {
         var bytes = new byte[64 + body.Length];
         Encoding.ASCII.GetBytes("PAR2\0PKT").CopyTo(bytes, 0);
         BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(8), (ulong)bytes.Length);
+        bytes[32] = set;
         Encoding.ASCII.GetBytes(type).CopyTo(bytes, 48);
         body.CopyTo(bytes, 64);
+        MD5.HashData(bytes.AsSpan(32)).CopyTo(bytes, 16);
         return bytes;
     }
 

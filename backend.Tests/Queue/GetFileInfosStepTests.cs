@@ -9,6 +9,42 @@ namespace NzbWebDAV.Tests.Queue;
 public class GetFileInfosStepTests
 {
     [Fact]
+    public void OverlappingSizeWindowsUseExactSizeAndNameRegardlessOfOrder()
+    {
+        var prefix = new byte[16 * 1024];
+        var results = GetFileInfosStep.GetFileInfos(
+            [FileWithPrefix(prefix, 100_000, exactSize: 99_000), FileWithPrefix(prefix, 100_000, "alpha.mkv")],
+            [new TestFileDesc(prefix, "alpha.mkv", 98_000), new TestFileDesc(prefix, "beta.mkv", 99_000)]);
+
+        Assert.Equal(["beta.mkv", "alpha.mkv"], results.Select(file => file.FileName));
+        Assert.Equal(new long?[] { 99_000, 98_000 }, results.Select(file => file.FileSize));
+    }
+
+    [Fact]
+    public void AmbiguousPrefixFallsBackToArticleMetadata()
+    {
+        var prefix = new byte[16 * 1024];
+        var result = Assert.Single(GetFileInfosStep.GetFileInfos(
+            [FileWithPrefix(prefix, 100_000, "original.mkv")],
+            [new TestFileDesc(prefix, "alpha.mkv", 98_000), new TestFileDesc(prefix, "beta.mkv", 99_000)]));
+
+        Assert.Equal("original.mkv", result.FileName);
+        Assert.Null(result.FileSize);
+    }
+
+    [Fact]
+    public void SingleDescriptorCannotBeReusedForAnotherFileWithTheSamePrefix()
+    {
+        var prefix = new byte[16 * 1024];
+        var results = GetFileInfosStep.GetFileInfos(
+            [FileWithPrefix(prefix, 100_000, "other.mkv"), FileWithPrefix(prefix, 100_000, "movie.mkv")],
+            [new TestFileDesc(prefix, "movie.mkv", 98_000)]);
+
+        Assert.Equal(["other.mkv", "movie.mkv"], results.Select(file => file.FileName));
+        Assert.Equal(new long?[] { null, 98_000 }, results.Select(file => file.FileSize));
+    }
+
+    [Fact]
     public void SharedPrefixesMatchDescriptorsBySizeRegardlessOfNzbOrder()
     {
         var prefix = new byte[16 * 1024];
@@ -51,15 +87,17 @@ public class GetFileInfosStepTests
         Assert.Equal(98_000, results[1].FileSize);
     }
 
-    private static FetchFirstSegmentsStep.NzbFileWithFirstSegment FileWithPrefix(byte[] prefix, long encodedSize) => new()
+    private static FetchFirstSegmentsStep.NzbFileWithFirstSegment FileWithPrefix(
+        byte[] prefix, long encodedSize, string subject = "obfuscated", long? exactSize = null) => new()
     {
         NzbFile = new NzbFile
         {
-            Subject = "obfuscated",
+            Subject = subject,
             Segments = { new NzbSegment { MessageId = "article", Bytes = encodedSize } },
         },
         Header = null,
         First16KB = prefix,
+        KnownFileSize = exactSize,
         MissingFirstSegment = false,
         ReleaseDate = DateTimeOffset.UnixEpoch,
     };
@@ -101,6 +139,13 @@ public class GetFileInfosStepTests
             isRar: true);
 
         Assert.Equal("obfuscated.part001.rar", selected);
+    }
+
+    [Fact]
+    public void RarMagicRecognizesExtendedLegacyNamesOnlyForRarPayloads()
+    {
+        Assert.Equal("movie.s00", GetFileInfosStep.SelectFilename(null, "movie.mkv", "movie.s00", true));
+        Assert.Equal("movie.mkv", GetFileInfosStep.SelectFilename(null, "movie.mkv", "movie.s00", false));
     }
 
     [Fact]

@@ -105,6 +105,27 @@ public class FetchFirstSegmentsStepTests
     }
 
     [Fact]
+    public async Task MissingBasePar2DoesNotCancelMediaPreparation()
+    {
+        using var client = new FlakyFirstSegmentClient(missingSegments: ["movie.par2-segment"]);
+        var files = await FetchFirstSegmentsStep.FetchFirstSegments(
+            [NzbFile("movie.par2"), NzbFile("movie.mkv")], client, new ConfigManager(), CancellationToken.None);
+
+        Assert.True(files[0].MissingFirstSegment);
+        Assert.False(files[1].MissingFirstSegment);
+        Assert.NotNull(files[1].First16KB);
+    }
+
+    [Fact]
+    public async Task BasePar2ProviderFailureRemainsRetryable()
+    {
+        using var client = new FlakyFirstSegmentClient(failuresBySegment: new() { ["movie.par2-segment"] = 1 });
+        await Assert.ThrowsAsync<RetryableDownloadException>(() =>
+            FetchFirstSegmentsStep.FetchFirstSegments(
+                [NzbFile("movie.par2")], client, new ConfigManager(), CancellationToken.None));
+    }
+
+    [Fact]
     public async Task ConfirmedMissingRequiredArticleFailsPreparationWithoutRetry()
     {
         var files = new List<NzbFile> { NzbFile(0) };

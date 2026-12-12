@@ -66,11 +66,18 @@ public static class FetchFirstSegmentsStep
         var blocklistedFiles = configManager.GetBlocklistedFiles();
         var prepFiles = SelectFilesForPrep(files, blocklistedFiles, deferredRarVolumes, deferredMultipartVolumes).ToHashSet();
         var hotSeedFiles = SelectFilesForHotCacheSeed(prepFiles);
+        // Finish one small, single-article index on its existing connection.
+        // Otherwise the PAR2 stage reopens the same article after the 16 KiB probe.
+        var index = prepFiles.FirstOrDefault(f => f.Segments.Count == 1 &&
+            f.GetSubjectFileName().EndsWith(".par2", StringComparison.OrdinalIgnoreCase));
         var concurrency = ResolveConcurrency(prepFiles.Count, configManager.GetMaxQueueConnections());
         using var prepCts =
             ContextualCancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         prepCts.CancelAfter(prepRunTimeout);
-        using var fallbackContext = new PrepFallbackContext();
+        using var fallbackContext = new PrepFallbackContext(prepFiles
+            .Where(f => f.GetSubjectFileName().EndsWith(".par2", StringComparison.OrdinalIgnoreCase))
+            .Select(f => f.Segments[0].MessageId)
+            .ToHashSet(StringComparer.Ordinal));
         prepCts.SetContext(fallbackContext);
         try
         {
@@ -80,7 +87,7 @@ public static class FetchFirstSegmentsStep
                         x,
                         probeClient,
                         ShouldPreProbeVideoSize(x, probeDirectVideoSizes),
-                        hotSeedFiles.Contains(x),
+                        hotSeedFiles.Contains(x), x == index,
                         prepCts.Token)
                     : deferredRarVolumes is not null && deferredRarVolumes.Contains(x)
                         ? Task.FromResult(BuildDeferredRarVolume(x))
@@ -203,6 +210,7 @@ public static class FetchFirstSegmentsStep
         INntpClient usenetClient,
         bool probeFileSizeInParallel,
         bool seedHotCache,
+        bool retainIndex,
         CancellationToken cancellationToken
     )
     {
@@ -212,10 +220,10 @@ public static class FetchFirstSegmentsStep
             // provider chain. Repeating it here only duplicates the same burst
             // and delays a useful Watchdog result when capacity is unavailable.
             if (!probeFileSizeInParallel)
-                return await FetchFirstSegmentOnce(nzbFile, usenetClient, seedHotCache, cancellationToken)
+                return await FetchFirstSegmentOnce(nzbFile, usenetClient, seedHotCache, cancellationToken, retainIndex)
                     .ConfigureAwait(false);
 
-            var firstSegmentTask = FetchFirstSegmentOnce(nzbFile, usenetClient, seedHotCache, cancellationToken);
+            var firstSegmentTask = FetchFirstSegmentOnce(nzbFile, usenetClient, seedHotCache, cancellationToken, retainIndex);
             var sizeTask = TryProbeFileSizeAsync(nzbFile, usenetClient, seedHotCache, cancellationToken);
             await Task.WhenAll(firstSegmentTask, sizeTask).ConfigureAwait(false);
             var result = await firstSegmentTask.ConfigureAwait(false);
@@ -309,7 +317,8 @@ public static class FetchFirstSegmentsStep
         NzbFile nzbFile,
         INntpClient usenetClient,
         bool seedHotCache,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        bool retainIndex
     )
     {
         try
@@ -342,6 +351,17 @@ public static class FetchFirstSegmentsStep
                     .GetYencHeadersAsync(cancellationToken)
                     .ConfigureAwait(false);
 
+                byte[]? indexBytes = null;
+                if (retainIndex && totalRead == buffer.Length && Par2.HasPar2MagicBytes(first16KB) &&
+                    yencHeaders is { PartOffset: 0, PartSize: > 16384 and <= 1048576 })
+                {
+                    indexBytes = new byte[(int)yencHeaders.PartSize];
+                    first16KB.CopyTo(indexBytes, 0);
+                    var read = await bodyStream.ReadAtLeastAsync(indexBytes.AsMemory(totalRead),
+                        indexBytes.Length - totalRead, throwOnEndOfStream: false, cancellationToken).ConfigureAwait(false);
+                    if (read != indexBytes.Length - totalRead) indexBytes = null;
+                }
+
                 // Seed the hot playback cache asynchronously from the already-draining
                 // socket so playback's opening header read hits RAM with 0ms prep delay.
                 if (seedHotCache &&
@@ -365,6 +385,7 @@ public static class FetchFirstSegmentsStep
                 {
                     NzbFile = nzbFile,
                     First16KB = first16KB,
+                    IndexBytes = indexBytes,
                     Header = yencHeaders,
                     MissingFirstSegment = false,
                     ReleaseDate = article.ArticleHeaders!.Date
@@ -375,6 +396,14 @@ public static class FetchFirstSegmentsStep
                 if (!handoffOwnership)
                     await bodyStream.DisposeAsync().ConfigureAwait(false);
             }
+        }
+        catch (UsenetArticleNotFoundException) when (
+            nzbFile.GetSubjectFileName().EndsWith(".par2", StringComparison.OrdinalIgnoreCase))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Log.Warning("Optional PAR2 index {Subject} is missing its first article. Continuing without it.",
+                nzbFile.Subject);
+            return BuildMissingFirstSegment(nzbFile);
         }
         catch (UsenetArticleNotFoundException e)
         {
@@ -488,6 +517,7 @@ public static class FetchFirstSegmentsStep
         public required NzbFile NzbFile { get; init; }
         public required UsenetYencHeader? Header { get; init; }
         public required byte[]? First16KB { get; init; }
+        internal byte[]? IndexBytes { get; init; }
         public required bool MissingFirstSegment { get; init; }
         public bool DeferredRarVolume { get; init; }
         public bool DeferredMultipartVolume { get; init; }

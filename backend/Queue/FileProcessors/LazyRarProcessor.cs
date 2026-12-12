@@ -847,6 +847,27 @@ public class LazyRarProcessor(
         return ordered.Select(r => r.Info).ToList();
     }
 
+    private static readonly Regex ExtendedLegacyRarRegex = new(
+        @"^(?<base>.+)\.(?<letter>[s-z])(?<num>\d{2})$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // Only use these ambiguous extensions with a verified RAR signature or
+    // an established classic .r99 set. Loose .sNN files may be unrelated.
+    internal static ParsedVolume? ParseExtendedLegacyVolume(string filename)
+    {
+        var match = ExtendedLegacyRarRegex.Match(filename);
+        if (!match.Success) return null;
+        if (!int.TryParse(match.Groups["num"].Value, out var num) || num is < 0 or > 99)
+            return null;
+        var letterOffset = char.ToLowerInvariant(match.Groups["letter"].Value[0]) - 'r';
+        if (letterOffset < 1) return null;
+        // .rar = 0, .r00..r99 = 1..100, .s00..s99 = 101..200, .t00..t99 = 201..300, ...
+        return new ParsedVolume(
+            match.Groups["base"].Value,
+            VolumeScheme.LegacyRar,
+            1 + letterOffset * 100 + num);
+    }
+
     internal static ParsedVolume? ParseVolumeFromFilename(string filename)
     {
         var partMatch = Regex.Match(filename, @"^(?<base>.+)\.part(?<num>\d+)\.rar$", RegexOptions.IgnoreCase);

@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 
 namespace NzbWebDAV.Par2Recovery.Packets;
 
@@ -9,7 +10,7 @@ public class Par2Packet(Par2PacketHeader header)
     protected virtual bool ParsesBody => false;
     protected virtual int MinimumBodyLength => 0;
 
-    public async Task ReadAsync(Stream stream, CancellationToken ct = default)
+    public async Task<bool> ReadAsync(Stream stream, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
         var headerSize = (ulong)Marshal.SizeOf<Par2PacketHeader>();
@@ -26,8 +27,16 @@ public class Par2Packet(Par2PacketHeader header)
                 throw new InvalidDataException("PAR2 descriptor is too large.");
             var body = new byte[(int)bodyLength];
             await stream.ReadExactlyAsync(body, ct).ConfigureAwait(false);
+            // PAR2 covers the recovery set ID, packet type and body. A damaged
+            // descriptor must never be used to reject a good media article.
+            using var digest = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
+            digest.AppendData(Header.RecoverySetID);
+            digest.AppendData(Header.PacketType);
+            digest.AppendData(body);
+            if (!digest.GetHashAndReset().AsSpan().SequenceEqual(Header.PacketHash))
+                return false;
             ParseBody(body);
-            return;
+            return true;
         }
 
         // Only known local streams have cheap seeks. A provider-backed seek can
@@ -36,9 +45,9 @@ public class Par2Packet(Par2PacketHeader header)
         if (stream is MemoryStream or FileStream)
         {
             stream.Seek((long)bodyLength, SeekOrigin.Current);
-            return;
+            return true;
         }
-        if (bodyLength == 0) return;
+        if (bodyLength == 0) return true;
         var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
         try
         {
@@ -50,6 +59,7 @@ public class Par2Packet(Par2PacketHeader header)
             }
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }
+        return true;
     }
 
     protected virtual void ParseBody(byte[] body) { }

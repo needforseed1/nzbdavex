@@ -430,6 +430,7 @@ internal static class SyntheticRarArchiveBuilder
             BinaryPrimitives.WriteUInt64LittleEndian(packet.AsSpan(8), (ulong)packet.Length);
             Encoding.ASCII.GetBytes(FileDesc.PacketType).CopyTo(packet, 48);
             body.CopyTo(packet, 64);
+            MD5.HashData(packet.AsSpan(32)).CopyTo(packet, 16);
             ms.Write(packet);
         }
 

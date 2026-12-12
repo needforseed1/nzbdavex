@@ -1,6 +1,5 @@
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
-using NzbWebDAV.Extensions;
 using System.Text;
 using System.Text.RegularExpressions;
 using NzbWebDAV.Par2Recovery.Packets;
@@ -38,7 +37,7 @@ namespace NzbWebDAV.Par2Recovery
                     ct.ThrowIfCancellationRequested();
                     packet = await ReadPacketAsync(stream, ct).ConfigureAwait(false);
                 }
-                catch (Exception e) when (!e.IsCancellationException())
+                catch (Exception e) when (e is InvalidDataException or EndOfStreamException)
                 {
                     Log.Warning($"Failed to read par2 packet: {e.Message}");
                     yield break;
@@ -51,7 +50,7 @@ namespace NzbWebDAV.Par2Recovery
             }
         }
 
-        private static async Task<Par2Packet> ReadPacketAsync(Stream stream, CancellationToken ct)
+        private static async Task<Par2Packet?> ReadPacketAsync(Stream stream, CancellationToken ct)
         {
             // Read a Packet Header.
             var header = await ReadStructAsync<Par2PacketHeader>(stream, ct).ConfigureAwait(false);
@@ -59,7 +58,7 @@ namespace NzbWebDAV.Par2Recovery
             // Test if the magic constant matches.
             var magic = Encoding.ASCII.GetString(header.Magic);
             if (!Par2PacketHeaderMagic.Equals(magic))
-                throw new ApplicationException("Invalid Magic Constant");
+                throw new InvalidDataException("Invalid Magic Constant");
 
             // Determine which type of packet we have.
             var packetType = Encoding.ASCII.GetString(header.PacketType);
@@ -75,7 +74,11 @@ namespace NzbWebDAV.Par2Recovery
             }
 
             // Let the packet type parse more of the stream as needed.
-            await result.ReadAsync(stream, ct).ConfigureAwait(false);
+            if (!await result.ReadAsync(stream, ct).ConfigureAwait(false))
+            {
+                Log.Warning("Ignoring PAR2 descriptor with invalid packet checksum");
+                return null;
+            }
 
             return result;
         }
@@ -103,38 +106,11 @@ namespace NzbWebDAV.Par2Recovery
             }
         }
 
-        private static T ReadStruct<T>(byte[] bytes) where T : struct
-        {
-            var size = Marshal.SizeOf<T>();
-            if (bytes.Length < size)
-            {
-                throw new ArgumentException("Byte array is too short to represent the struct.", nameof(bytes));
-            }
+        public static bool HasPar2MagicBytes(ReadOnlySpan<byte> bytes) =>
+            bytes.Length >= 64 && bytes.StartsWith("PAR2\0PKT"u8);
 
-            var pinnedBuffer = GCHandle.Alloc(bytes, GCHandleType.Pinned);
-            try
-            {
-                var structure = Marshal.PtrToStructure<T>(pinnedBuffer.AddrOfPinnedObject());
-                return structure;
-            }
-            finally
-            {
-                pinnedBuffer.Free();
-            }
-        }
-
-        public static bool HasPar2MagicBytes(byte[] bytes)
-        {
-            try
-            {
-                var header = ReadStruct<Par2PacketHeader>(bytes);
-                var magic = Encoding.ASCII.GetString(header.Magic);
-                return Par2PacketHeaderMagic.Equals(magic);
-            }
-            catch (Exception e)
-            {
-                return false;
-            }
-        }
+        // The first header is just a hint for bounding provider reads. Each
+        // descriptor is independently checksummed before it can be used.
+        internal static Guid GetRecoverySetId(ReadOnlySpan<byte> header) => new(header[32..48]);
     }
 }
