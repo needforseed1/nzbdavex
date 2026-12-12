@@ -8,6 +8,22 @@ namespace UsenetSharp.Clients;
 
 public partial class UsenetClient
 {
+    // StreamReader may try to fill a second buffer when the first read
+    // exactly fills its byte buffer. On a persistent NNTP socket the next
+    // byte after the terminator may wait for our next command. Leave one
+    // byte of slack so ReadAsync returns the available characters promptly.
+    private const int NetworkReadSize = 32 * 1024;
+
+    private sealed class BlockReader(Stream stream) : UsenetSharp.Streams.FastReadOnlyNonSeekableStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) =>
+            stream.ReadAsync(buffer[..Math.Min(NetworkReadSize, buffer.Length)], ct);
+    }
+
+    internal static StreamReader CreateResponseReader(Stream stream) =>
+        new(new BlockReader(stream), Encoding.Latin1, detectEncodingFromByteOrderMarks: false,
+            bufferSize: NetworkReadSize + 1);
+
     public async Task ConnectAsync(string host, int port, bool useSsl, CancellationToken cancellationToken)
     {
         // Clean up any existing connection
@@ -55,7 +71,7 @@ public partial class UsenetClient
             }
 
             // Use Latin1 encoding to preserve exact byte values 0-255 for yEnc-encoded content
-            _reader = new StreamReader(_stream, Encoding.Latin1, detectEncodingFromByteOrderMarks: false, bufferSize: 32 * 1024);
+            _reader = CreateResponseReader(_stream);
             _writer = new StreamWriter(_stream, Encoding.Latin1) { AutoFlush = true };
 
             // Read the server response

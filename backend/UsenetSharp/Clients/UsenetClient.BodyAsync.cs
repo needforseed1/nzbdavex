@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Pipelines;
 using System.Runtime.ExceptionServices;
 using System.Text;
@@ -140,6 +141,15 @@ public partial class UsenetClient
                     readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 }
 
+                if (!shouldWrite)
+                {
+                    // A prefix consumer has closed its pipe. The command lock is
+                    // still held, so no subsequent response can be in flight.
+                    await DrainArticleAsync(_reader, readCts, cancellationToken).ConfigureAwait(false);
+                    completed = true;
+                    break;
+                }
+
                 string? line;
                 var lineTask = _reader.ReadLineAsync(readCts.Token);
                 if (lineTask.IsCompleted)
@@ -247,6 +257,61 @@ public partial class UsenetClient
             onFinally.Invoke(
                 completed ? ArticleBodyResult.Retrieved : ArticleBodyResult.NotRetrieved,
                 completed ? null : failure);
+        }
+    }
+
+    // Start at a line boundary. Scan chunks instead of allocating a string
+    // for each discarded yEnc line. Preserve the per-read inactivity limit.
+    internal static async Task DrainArticleAsync(
+        StreamReader reader, CancellationTokenSource deadline, CancellationToken ct)
+    {
+        var buffer = ArrayPool<char>.Shared.Rent(16 * 1024);
+        try
+        {
+            // Count characters matching the terminator, or -1 for a data line.
+            var matched = 0;
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                deadline.CancelAfter(DefaultIoTimeout);
+                int read;
+                try
+                {
+                    read = await reader.ReadAsync(buffer.AsMemory(), deadline.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested)
+                {
+                    throw new TimeoutException("Timeout draining NNTP article.");
+                }
+                finally
+                {
+                    deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+                }
+
+                if (read == 0)
+                    throw new UsenetProtocolException("Connection closed while draining NNTP article.");
+                var remaining = buffer.AsSpan(0, read);
+                while (!remaining.IsEmpty)
+                {
+                    var newline = remaining.IndexOf('\n');
+                    var line = newline < 0 ? remaining : remaining[..newline];
+                    if (matched >= 0)
+                        matched = ".\r".AsSpan(matched).StartsWith(line) ? matched + line.Length : -1;
+                    if (newline < 0) break;
+                    remaining = remaining[(newline + 1)..];
+                    if (matched is 1 or 2)
+                    {
+                        if (!remaining.IsEmpty)
+                            throw new UsenetProtocolException("Unexpected data after NNTP article terminator.");
+                        return;
+                    }
+                    matched = 0;
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<char>.Shared.Return(buffer);
         }
     }
 }
