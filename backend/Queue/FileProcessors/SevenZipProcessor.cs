@@ -171,7 +171,7 @@ public class SevenZipProcessor : BaseProcessor
         }
 
         // Keep vol[0] (.7z.001) for the 32-byte 7z signature header and vol[n-1]
-        // for the end header + uniform total-size proof; defer middle vol[1..n-2].
+        // for the end header. Resolve missing middle sizes before mapping entries.
         deferredMiddleVolumes = ordered
             .Skip(1)
             .Take(ordered.Count - 2)
@@ -208,167 +208,47 @@ public class SevenZipProcessor : BaseProcessor
     {
         // Reject definite gaps/duplicates before spending provider work on sizes.
         var ordered = MultipartVolumeOrder.SortAndValidate(_fileInfos, GetPartNumber);
-        var fileInfos = await PopulateMissingFileSizes(ordered, progress).ConfigureAwait(false);
-        var sortedFileInfos = fileInfos.OrderBy(f => GetPartNumber(f.FileName)).ToList();
-        var fileParts = new List<MultipartFile.FilePart>();
-        long startInclusive = 0;
-        foreach (var fileInfo in sortedFileInfos)
-        {
-            var nzbFile = fileInfo.NzbFile;
-            var fileSize = fileInfo.FileSize ?? await _usenetClient
-                .GetFileSizeAsync(nzbFile, _ct)
-                .ConfigureAwait(false);
-            var endExclusive = startInclusive + fileSize;
-            fileParts.Add(new MultipartFile.FilePart()
-            {
-                NzbFile = fileInfo.NzbFile,
-                ByteRange = new LongRange(startInclusive, endExclusive),
-            });
-            startInclusive = endExclusive;
-        }
-
-        return (
-            new MultipartFile() { FileParts = fileParts },
-            sortedFileInfos[0].First16KB,
-            sortedFileInfos[0].ReleaseDate);
-    }
-
-    private async Task<List<GetFileInfosStep.FileInfo>> PopulateMissingFileSizes
-    (
-        List<GetFileInfosStep.FileInfo> ordered,
-        IProgress<int> progress
-    )
-    {
-        var resolved = ordered.ToList();
-
-        // 2-endpoint uniform 7z size shortcut: when vol[0]'s 32-byte signature
-        // header gives the exact archive total (32 + NextHeaderOffset + NextHeaderSize)
-        // and middle volumes are missing sizes, probe only vol[0] and vol[n-1] first.
-        // If (n - 1) * size(vol[0]) + size(vol[n-1]) matches the header total
-        // byte-for-byte (and agrees with any known middle-volume PAR2 size), skip
-        // probing the remaining middle volumes.
-        var hasMissingMiddle = false;
-        for (var i = 1; i < resolved.Count - 1; i++)
-        {
-            if (resolved[i].FileSize == null)
-            {
-                hasMissingMiddle = true;
-                break;
-            }
-        }
-
-        if (hasMissingMiddle &&
-            resolved.Count >= 3 &&
-            resolved[0].First16KB is { Length: >= SevenZipSignatureHeaderSize } firstPrefix &&
-            TryReadSignatureHeaderTotalSize(firstPrefix, out var expectedArchiveSize))
-        {
-            var endpointIndices = new List<int>(2);
-            if (resolved[0].FileSize == null) endpointIndices.Add(0);
-            if (resolved[^1].FileSize == null) endpointIndices.Add(resolved.Count - 1);
-
-            if (endpointIndices.Count > 0)
-            {
-                var probedEndpoints = await BoundedTaskGroup.RunAsync(
-                    endpointIndices,
-                    async (idx, token) => (
-                        Index: idx,
-                        Info: await PopulateMissingFileSize(resolved[idx], token).ConfigureAwait(false)),
-                    _configManager.GetMaxQueueConnections(),
-                    _ct).ConfigureAwait(false);
-                foreach (var (idx, info) in probedEndpoints)
-                    resolved[idx] = info;
-            }
-
-            var firstSize = resolved[0].FileSize!.Value;
-            var lastSize = resolved[^1].FileSize!.Value;
-            if (firstSize > 0 && lastSize > 0 &&
-                TryVerifyUniformVolumeSizes(resolved, firstSize, lastSize, expectedArchiveSize))
-            {
-                for (var i = 1; i < resolved.Count - 1; i++)
-                {
-                    if (resolved[i].FileSize == null)
-                        resolved[i] = resolved[i] with { FileSize = firstSize };
-                }
-
-                Log.Information(
-                    "SevenZipProcessor: verified uniform 7z layout for {File} across {Volumes} volumes ({TotalBytes} bytes) via 2-endpoint probe",
-                    resolved[0].FileName, resolved.Count, expectedArchiveSize);
-                progress.Report(100);
-                return resolved;
-            }
-
-            Log.Debug(
-                "SevenZipProcessor: 2-endpoint uniform size check did not match for {File} (first={First}, last={Last}, expected={Expected}); probing remaining volumes",
-                resolved[0].FileName, firstSize, lastSize, expectedArchiveSize);
-        }
-
-        var missingFileSizes = new List<GetFileInfosStep.FileInfo>();
-        var withFileSizes = new List<GetFileInfosStep.FileInfo>();
-        foreach (var fileInfo in resolved)
-        {
-            if (fileInfo.FileSize == null) missingFileSizes.Add(fileInfo);
-            else withFileSizes.Add(fileInfo);
-        }
-
-        // if all files already have file sizes,
-        // then we can return immediately.
-        if (missingFileSizes.Count == 0)
-        {
-            progress.Report(100);
-            return withFileSizes;
-        }
-
-        // otherwise, let's populate the missing file sizes.
-        var progressPercentage = progress.ToPercentage(missingFileSizes.Count);
+        // The signature gives the total length only. Different middle volumes can
+        // be longer and shorter by the same amount, shifting every range between them.
+        var percentage = progress.ToPercentage(ordered.Count);
         var completed = 0;
         var progressLock = new Lock();
-        var populatedFileSizes = await BoundedTaskGroup.RunAsync(
-            missingFileSizes,
-            async (fileInfo, token) =>
+        var sizes = await BoundedTaskGroup.RunAsync(
+            ordered,
+            async (info, token) =>
             {
-                var populated = await PopulateMissingFileSize(fileInfo, token).ConfigureAwait(false);
-                // The parent aggregate expects ordered, serial reports from
-                // each processor even though its size probes complete in parallel.
-                lock (progressLock) progressPercentage.Report(++completed);
-                return populated;
+                var size = info.FileSize ?? await _usenetClient
+                    .GetFileSizeAsync(info.NzbFile, token).ConfigureAwait(false);
+                lock (progressLock) percentage.Report(++completed);
+                return size;
             },
             _configManager.GetMaxQueueConnections(),
             _ct).ConfigureAwait(false);
-        progress.Report(100);
-        return withFileSizes.Concat(populatedFileSizes).ToList();
-    }
 
-    private static bool TryVerifyUniformVolumeSizes(
-        List<GetFileInfosStep.FileInfo> resolved,
-        long firstSize,
-        long lastSize,
-        long expectedArchiveSize)
-    {
-        for (var i = 1; i < resolved.Count - 1; i++)
+        var fileParts = new List<MultipartFile.FilePart>(ordered.Count);
+        long position = 0;
+        for (var i = 0; i < ordered.Count; i++)
         {
-            if (resolved[i].FileSize is { } knownSize && knownSize != firstSize)
-                return false;
+            var info = ordered[i];
+            var size = sizes[i];
+            if (size <= 0)
+                throw new NonRetryableDownloadException($"Invalid 7z volume size for '{info.FileName}'.");
+            var end = checked(position + size);
+            fileParts.Add(new MultipartFile.FilePart
+            {
+                NzbFile = info.NzbFile,
+                ByteRange = new LongRange(position, end),
+            });
+            position = end;
         }
 
-        try
-        {
-            var projectedTotal = checked(firstSize * (resolved.Count - 1L) + lastSize);
-            return projectedTotal == expectedArchiveSize;
-        }
-        catch (OverflowException)
-        {
-            return false;
-        }
-    }
+        if (TryReadSignatureHeaderTotalSize(ordered[0].First16KB, out var expectedSize) && position < expectedSize)
+            throw new NonRetryableDownloadException($"Incomplete 7z archive '{ordered[0].FileName}'.");
 
-    private async Task<GetFileInfosStep.FileInfo> PopulateMissingFileSize(GetFileInfosStep.FileInfo fileInfo, CancellationToken cancellationToken)
-    {
-        return fileInfo with
-        {
-            FileSize = await _usenetClient
-                .GetFileSizeAsync(fileInfo.NzbFile, cancellationToken)
-                .ConfigureAwait(false)
-        };
+        return (
+            new MultipartFile { FileParts = fileParts },
+            ordered[0].First16KB,
+            ordered[0].ReleaseDate);
     }
 
     private static string FormatCompressedEntries(List<SevenZipUtil.SevenZipEntry> compressedEntries)

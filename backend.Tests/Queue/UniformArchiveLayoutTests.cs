@@ -280,7 +280,7 @@ public class UniformArchiveLayoutTests
     }
 
     [Fact]
-    public async Task SevenZipProcessorUsesTwoEndpointProbeAndFirstPartPrefixForUniformArchive()
+    public async Task SevenZipProcessorReusesKnownMiddleSizesAndFirstPartPrefix()
     {
         var payload = Enumerable.Range(0, 2100).Select(i => (byte)(i & 0xFF)).ToArray();
         var archive = BuildStored7zArchive("movie.mkv", payload);
@@ -292,7 +292,7 @@ public class UniformArchiveLayoutTests
         {
             FileName = $"Movie.7z.{idx + 1:D3}",
             First16KB = idx == 0 ? bytes : null,
-            FileSize = null,
+            FileSize = idx is 0 or 4 ? null : bytes.Length,
             ReleaseDate = DateTimeOffset.UnixEpoch,
             NzbFile = new NzbFile
             {
@@ -315,14 +315,14 @@ public class UniformArchiveLayoutTests
         Assert.Contains("vol-4", client.BodyFetchedIds);
     }
 
-    [Fact]
-    public async Task SevenZipProcessorFallsBackToMiddleProbesWhenVolumeSizesAreNonUniform()
+    [Theory]
+    [InlineData(500)]
+    [InlineData(600)] // Changes in middle volumes cancel out in the total.
+    public async Task SevenZipProcessorResolvesUnknownMiddleSizesAndStreamsExactBytes(int fourthLength)
     {
         var payload = Enumerable.Range(0, 2100).Select(i => (byte)(i & 0xFF)).ToArray();
         var archive = BuildStored7zArchive("movie.mkv", payload);
-        // Non-uniform middle volume: 500, 500, 450, 550, remainder -> wait: total matches if sum cancels,
-        // so make vol[2]=400, vol[3]=500 -> 4*500 + last != archive.Length!
-        var volumes = SplitArchive(archive, [500, 500, 400, 500, archive.Length - 1900]);
+        var volumes = SplitArchive(archive, [500, 500, 400, fourthLength, archive.Length - 1400 - fourthLength]);
         using var client = new InMemoryVolumeClient(volumes);
 
         var fileInfos = volumes.Select((bytes, idx) => new FileInfo
@@ -345,9 +345,18 @@ public class UniformArchiveLayoutTests
         var entry = Assert.Single(result.SevenZipFiles);
         Assert.Equal("movie.mkv", entry.PathWithinArchive);
         Assert.Equal(payload.Length, entry.DavMultipartFileMeta.FileParts.Sum(p => p.FilePartByteRange.Count));
-        // Every volume was probed exactly once (endpoints were not re-probed after fallback).
         Assert.Equal(5, client.SizeProbedIds.Count);
         Assert.Equal(5, client.SizeProbedIds.Distinct().Count());
+
+        var file = new DavMultipartFile { Metadata = entry.DavMultipartFileMeta };
+        await using var stream = new DavMultipartFileStream(file, client, 0, null);
+        using var actual = new MemoryStream();
+        await stream.CopyToAsync(actual);
+        Assert.Equal(payload, actual.ToArray());
+        stream.Seek(1350, SeekOrigin.Begin);
+        var acrossBoundary = new byte[100];
+        await stream.ReadExactlyAsync(acrossBoundary);
+        Assert.Equal(payload[1350..1450], acrossBoundary);
     }
 
     [Fact]
