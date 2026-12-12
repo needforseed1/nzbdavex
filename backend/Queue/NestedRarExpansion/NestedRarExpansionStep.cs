@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using System.Text.RegularExpressions;
 using NzbWebDAV.Clients.Usenet;
 using NzbWebDAV.Database.Models;
 using NzbWebDAV.Exceptions;
@@ -77,10 +76,6 @@ public static class NestedRarExpansionStep
 
     private static ReadOnlySpan<byte> Rar4Signature => [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00];
     private static ReadOnlySpan<byte> Rar5Signature => [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00];
-    private static readonly Regex ExtendedLegacyRarRegex = new(
-        @"^(?<base>.+)\.(?<letter>[s-z])(?<num>\d{2})$",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
     private enum RarFormat
     {
         Invalid,
@@ -99,6 +94,7 @@ public static class NestedRarExpansionStep
             .OfType<RarProcessor.Result>()
             .SelectMany(r => r.StoredFileSegments)
             .ToList();
+        var archiveIdentity = RarProcessor.ArchiveIdentitySelector(allRarSegments);
 
         // Collect legacy RAR4 sets that reach .r99 so classic >100-volume
         // continuation extensions (.s00..s99, .t00..z99) are included without
@@ -112,7 +108,7 @@ public static class NestedRarExpansionStep
             if (parsed is { Scheme: LazyRarProcessor.VolumeScheme.LegacyRar, Sequence: 100 })
             {
                 legacySetsWithR99.Add(new InnerSetKey(
-                    GetOuterArchiveIdentity(seg),
+                    archiveIdentity(seg),
                     dir,
                     parsed.Value.BaseName,
                     LazyRarProcessor.VolumeScheme.LegacyRar));
@@ -120,7 +116,7 @@ public static class NestedRarExpansionStep
         }
 
         var candidateInnerSegments = allRarSegments
-            .Where(s => IsCandidateInnerRarSegment(s, legacySetsWithR99))
+            .Where(s => IsCandidateInnerRarSegment(s, legacySetsWithR99, archiveIdentity))
             .ToList();
 
         if (candidateInnerSegments.Count == 0)
@@ -136,7 +132,7 @@ public static class NestedRarExpansionStep
         // (outer archive identity, normalized full member path).
         var stage1Groups = candidateInnerSegments
             .GroupBy(s => new Stage1Key(
-                GetOuterArchiveIdentity(s),
+                archiveIdentity(s),
                 NormalizeArchivePath(s.PathWithinArchive)))
             .ToList();
 
@@ -181,7 +177,13 @@ public static class NestedRarExpansionStep
         // Stage 3: validate each inner set, scan headers, map byte ranges,
         // and collect validated inner files.
         var expandedFiles = new List<NestedRarFile>();
+        // Incomplete outer fragments cannot be mounted as ordinary files.
+        // Keep their diagnostic, but do not let eager aggregation reject an
+        // unrelated playable sibling by validating those fragments again.
         var consumedSegments = new HashSet<RarProcessor.StoredFileSegment>(ReferenceEqualityComparer.Instance);
+        foreach (var volume in assembledVolumes)
+            if (volume.Stage1Failure?.Kind == NestedRarSkipReasonKind.MissingOuterVolume)
+                consumedSegments.UnionWith(volume.SourceSegments);
 
         foreach (var (setKey, volumes) in stage2Groups)
         {
@@ -270,7 +272,28 @@ public static class NestedRarExpansionStep
         var parsed = ParseInnerVolumeFromFilename(fileName);
         var releaseDate = segments[0].ReleaseDate;
 
-        if (segments.Any(s => s.AesParams is not null))
+        RarProcessor.StoredFileSegment[] ordered;
+        try
+        {
+            ordered = RarProcessor.AssembleMember(segments);
+        }
+        catch (InvalidDataException e)
+        {
+            return AssembledInnerVolume.Failed(
+                key.OuterArchiveIdentity,
+                key.NormalizedFullPath,
+                directory,
+                fileName,
+                parsed,
+                releaseDate,
+                segments,
+                new NestedRarSkipReason(
+                    NestedRarSkipReasonKind.MissingOuterVolume,
+                    key.NormalizedFullPath,
+                    $"nested RAR volume '{key.NormalizedFullPath}' has incomplete or invalid outer volumes: {e.Message}"));
+        }
+
+        if (ordered[0].AesParams is not null)
         {
             return AssembledInnerVolume.Failed(
                 key.OuterArchiveIdentity,
@@ -302,74 +325,6 @@ public static class NestedRarExpansionStep
                     $"nested RAR volume '{key.NormalizedFullPath}' is inside a solid outer RAR archive, which is not supported."));
         }
 
-        if (!TryOrderOuterSegments(segments, out var ordered, out var orderError))
-        {
-            return AssembledInnerVolume.Failed(
-                key.OuterArchiveIdentity,
-                key.NormalizedFullPath,
-                directory,
-                fileName,
-                parsed,
-                releaseDate,
-                segments,
-                new NestedRarSkipReason(
-                    NestedRarSkipReasonKind.UnsupportedOuterLayout,
-                    key.NormalizedFullPath,
-                    $"nested RAR volume '{key.NormalizedFullPath}' has invalid outer volume numbering ({orderError})."));
-        }
-
-        var distinctSizes = ordered.Select(s => s.FileUncompressedSize).Distinct().ToList();
-        if (distinctSizes.Count != 1 || distinctSizes[0] <= 0)
-        {
-            return AssembledInnerVolume.Failed(
-                key.OuterArchiveIdentity,
-                key.NormalizedFullPath,
-                directory,
-                fileName,
-                parsed,
-                releaseDate,
-                segments,
-                new NestedRarSkipReason(
-                    NestedRarSkipReasonKind.MissingOuterVolume,
-                    key.NormalizedFullPath,
-                    $"nested RAR volume '{key.NormalizedFullPath}' has inconsistent or invalid outer size metadata."));
-        }
-
-        if (ordered[0].IsSplitBefore || ordered[^1].IsSplitAfter)
-        {
-            return AssembledInnerVolume.Failed(
-                key.OuterArchiveIdentity,
-                key.NormalizedFullPath,
-                directory,
-                fileName,
-                parsed,
-                releaseDate,
-                segments,
-                new NestedRarSkipReason(
-                    NestedRarSkipReasonKind.MissingOuterVolume,
-                    key.NormalizedFullPath,
-                    $"nested RAR volume '{key.NormalizedFullPath}' is missing one or more outer archive volumes."));
-        }
-
-        for (var i = 0; i < ordered.Length - 1; i++)
-        {
-            if (!ordered[i].IsSplitAfter || !ordered[i + 1].IsSplitBefore)
-            {
-                return AssembledInnerVolume.Failed(
-                    key.OuterArchiveIdentity,
-                    key.NormalizedFullPath,
-                    directory,
-                    fileName,
-                    parsed,
-                    releaseDate,
-                    segments,
-                    new NestedRarSkipReason(
-                        NestedRarSkipReasonKind.MissingOuterVolume,
-                        key.NormalizedFullPath,
-                        $"nested RAR volume '{key.NormalizedFullPath}' has discontinuous outer split flags."));
-            }
-        }
-
         OuterFragment[] outerFragments;
         try
         {
@@ -392,22 +347,6 @@ public static class NestedRarExpansionStep
         }
 
         var virtualLength = outerFragments[^1].VirtualByteRange.EndExclusive;
-        if (virtualLength != distinctSizes[0])
-        {
-            return AssembledInnerVolume.Failed(
-                key.OuterArchiveIdentity,
-                key.NormalizedFullPath,
-                directory,
-                fileName,
-                parsed,
-                releaseDate,
-                segments,
-                new NestedRarSkipReason(
-                    NestedRarSkipReasonKind.MissingOuterVolume,
-                    key.NormalizedFullPath,
-                    $"nested RAR volume '{key.NormalizedFullPath}' is incomplete ({virtualLength} of {distinctSizes[0]} bytes available)."));
-        }
-
         return new AssembledInnerVolume(
             key.OuterArchiveIdentity,
             key.NormalizedFullPath,
@@ -957,7 +896,8 @@ public static class NestedRarExpansionStep
 
     private static bool IsCandidateInnerRarSegment(
         RarProcessor.StoredFileSegment segment,
-        HashSet<InnerSetKey> legacySetsWithR99)
+        HashSet<InnerSetKey> legacySetsWithR99,
+        Func<RarProcessor.StoredFileSegment, string> archiveIdentity)
     {
         var normalized = NormalizeArchivePath(segment.PathWithinArchive);
         var (dir, fileName) = SplitArchivePath(normalized);
@@ -967,12 +907,12 @@ public static class NestedRarExpansionStep
         if (legacySetsWithR99.Count == 0)
             return false;
 
-        var ext = ParseExtendedLegacyVolume(fileName);
+        var ext = LazyRarProcessor.ParseExtendedLegacyVolume(fileName);
         if (ext is null)
             return false;
 
         return legacySetsWithR99.Contains(new InnerSetKey(
-            GetOuterArchiveIdentity(segment),
+            archiveIdentity(segment),
             dir,
             ext.Value.BaseName,
             LazyRarProcessor.VolumeScheme.LegacyRar));
@@ -981,22 +921,7 @@ public static class NestedRarExpansionStep
     private static LazyRarProcessor.ParsedVolume? ParseInnerVolumeFromFilename(string filename)
     {
         return LazyRarProcessor.ParseVolumeFromFilename(filename)
-               ?? ParseExtendedLegacyVolume(filename);
-    }
-
-    private static LazyRarProcessor.ParsedVolume? ParseExtendedLegacyVolume(string filename)
-    {
-        var match = ExtendedLegacyRarRegex.Match(filename);
-        if (!match.Success) return null;
-        if (!int.TryParse(match.Groups["num"].Value, out var num) || num is < 0 or > 99)
-            return null;
-        var letterOffset = char.ToLowerInvariant(match.Groups["letter"].Value[0]) - 'r';
-        if (letterOffset < 1) return null;
-        // .rar = 0, .r00..r99 = 1..100, .s00..s99 = 101..200, .t00..t99 = 201..300, ...
-        return new LazyRarProcessor.ParsedVolume(
-            match.Groups["base"].Value,
-            LazyRarProcessor.VolumeScheme.LegacyRar,
-            1 + letterOffset * 100 + num);
+               ?? LazyRarProcessor.ParseExtendedLegacyVolume(filename);
     }
 
     private static async Task<RarFormat> DetectRarFormatAsync(Stream stream, CancellationToken ct)
@@ -1053,55 +978,6 @@ public static class NestedRarExpansionStep
         if (endVol.HasValue) return endVol.Value;
 
         return null;
-    }
-
-    private static bool TryOrderOuterSegments(
-        List<RarProcessor.StoredFileSegment> segments,
-        out RarProcessor.StoredFileSegment[] ordered,
-        out string? error)
-    {
-        var delta = segments
-            .Select(x => x.PartNumber)
-            .Where(x => x is { PartNumberFromHeader: >= 0, PartNumberFromFilename: >= 0 })
-            .Select(x => x.PartNumberFromHeader - x.PartNumberFromFilename)
-            .GroupBy(x => x)
-            .MaxBy(x => x.Count())?.Key;
-
-        var withNumbers = segments
-            .Select(s => (Segment: s, Number: GetNormalizedOuterPartNumber(s.PartNumber, delta)))
-            .ToList();
-
-        if (withNumbers.Select(x => x.Number).Distinct().Count() != withNumbers.Count)
-        {
-            ordered = [];
-            error = "duplicate outer volume numbers";
-            return false;
-        }
-
-        ordered = withNumbers
-            .OrderBy(x => x.Number)
-            .Select(x => x.Segment)
-            .ToArray();
-        error = null;
-        return true;
-    }
-
-    private static int GetNormalizedOuterPartNumber(RarProcessor.PartNumber partNumber, int? delta)
-    {
-        if (partNumber.PartNumberFromHeader >= 0) return partNumber.PartNumberFromHeader!.Value;
-        if (partNumber.PartNumberFromFilename >= 0) return partNumber.PartNumberFromFilename!.Value + (delta ?? 0);
-        return -1;
-    }
-
-    private static string GetOuterArchiveIdentity(RarProcessor.StoredFileSegment segment)
-    {
-        // Obfuscated multi-volume outer RARs without recognizable volume filenames
-        // (e.g. random per-volume hashes identified only by RAR5 header volume numbers)
-        // share one outer identity so fragments still assemble across outer volumes.
-        if (segment.PartNumber.PartNumberFromFilename is null)
-            return "obfuscated";
-
-        return $"named:{segment.ArchiveName}";
     }
 
     internal static string NormalizeArchivePath(string path)

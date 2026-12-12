@@ -4,6 +4,13 @@ namespace NzbWebDAV.Utils;
 
 internal static class RarVolumeBounds
 {
+    internal static long ExpectedPackedSize(long decodedSize, bool encrypted)
+    {
+        if (decodedSize < 0 || (encrypted && decodedSize > long.MaxValue - 15))
+            throw new InvalidDataException("Invalid RAR file length.");
+        return encrypted ? (decodedSize + 15) / 16 * 16 : decodedSize;
+    }
+
     // RAR payload ranges are independent of the backing volume's size. Old
     // imports may have saved a single article's bogus yEnc total as that size.
     // Repair only a proven containment violation; never widen the payload.

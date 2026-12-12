@@ -363,7 +363,7 @@ internal static class SyntheticRarArchiveBuilder
         return [0, 1, (byte)crypto.WorkFactor, ..crypto.Salt, ..(includeIv ? crypto.Iv : []), ..check, ..SHA256.HashData(check)[..4]];
     }
 
-    private static byte[] Header4(byte type, int flags, byte[] body)
+    internal static byte[] Header4(byte type, int flags, byte[] body)
     {
         using var s = new MemoryStream();
         using var w = new BinaryWriter(s);

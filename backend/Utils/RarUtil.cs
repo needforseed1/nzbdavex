@@ -47,10 +47,11 @@ public static class RarUtil
         string pathInArchive,
         Rar3DerivedKeyCache? rar3DerivedKeyCache,
         Rar5DerivedKeyCache? rar5DerivedKeyCache,
-        CancellationToken ct) =>
+        CancellationToken ct,
+        int? expectedVolumeNumber = null) =>
         FindFirstFileHeaderAsync(
             stream, archivePassword, header => header.GetFileName() == pathInArchive,
-            rar3DerivedKeyCache, rar5DerivedKeyCache, ct);
+            rar3DerivedKeyCache, rar5DerivedKeyCache, ct, expectedVolumeNumber);
 
     internal static async Task<IRarHeader?> FindFirstFileHeaderAsync
     (
@@ -59,7 +60,8 @@ public static class RarUtil
         Func<IRarHeader, bool> predicate,
         Rar3DerivedKeyCache? rar3DerivedKeyCache,
         Rar5DerivedKeyCache? rar5DerivedKeyCache,
-        CancellationToken ct
+        CancellationToken ct,
+        int? expectedVolumeNumber = null
     )
     {
         await using var cancellableStream = new CancellableStream(stream, ct);
@@ -78,6 +80,9 @@ public static class RarUtil
                                .WithCancellation(ct)
                                .ConfigureAwait(false))
             {
+                if (header.HeaderType == HeaderType.Archive && expectedVolumeNumber is { } expected &&
+                    (header.GetIsFirstVolume() || header.GetVolumeNumber() is { } number && number != expected))
+                    throw new InvalidDataException($"Expected RAR continuation volume {expected}.");
                 if (header.HeaderType == HeaderType.Service)
                 {
                     await SkipServiceCommentAsync(cancellableStream, header, ct).ConfigureAwait(false);
@@ -165,8 +170,7 @@ public static class RarUtil
 
     // Reads headers from an assembled virtual inner RAR volume for one-level
     // nested RAR expansion. Unlike GetRarHeadersAsync, this:
-    // - does not throw on compressed non-video companions (letting the caller
-    //   skip them without aborting stored inner videos),
+    // - returns compressed entries so the caller can diagnose unsupported videos,
     // - detects encrypted inner headers without attempting password decryption,
     // - stops immediately after a split-after file header to avoid seeking past
     //   its payload to EndArchive.
@@ -267,10 +271,14 @@ public static class RarUtil
                 if (header.HeaderType != HeaderType.File || header.IsDirectory() ||
                     header.GetFileName() == "QO") continue;
 
-                // we only support stored files (compression method m0).
+                // Only stored entries map directly to NNTP byte ranges. A
+                // compressed companion must never be exposed as plaintext.
                 if (header.GetCompressionMethod() != 0)
+                {
+                    if (!FilenameUtil.IsVideoFile(header.GetFileName())) continue;
                     throw new UnsupportedRarCompressionMethodException(
                         "Only rar files with compression method m0 are supported.");
+                }
 
                 // TODO: support solid archives
                 if (header.GetIsEncrypted() && header.GetIsSolid())

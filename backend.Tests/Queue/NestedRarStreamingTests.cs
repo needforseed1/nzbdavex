@@ -744,6 +744,25 @@ public class NestedRarStreamingTests
     }
 
     [Fact]
+    public async Task IncompleteOuterFragmentDoesNotAbortAnIndependentPlayableArchive()
+    {
+        var inner = SyntheticRarArchiveBuilder.BuildSingleVolume("episode.rar", true,
+            [new("episode.mkv", new byte[7_000])]);
+        var outer = SyntheticRarArchiveBuilder.BuildMultiVolume(
+            ["discA.part1.rar", "discA.part2.rar"], true, [new(inner.FileName, inner.Bytes)], [2_000]);
+        var video = SyntheticRarArchiveBuilder.CreateDeterministicBytes(6_000, 27);
+        var bonus = SyntheticRarArchiveBuilder.BuildSingleVolume("discB.rar", true, [new("bonus.mkv", video)]);
+        using var client = new SyntheticNntpClient();
+        var broken = client.AddFile(outer[0].FileName, outer[0].Bytes, 4_096, "missing-outer");
+        var playable = client.AddFile(bonus.FileName, bonus.Bytes, 4_096, "bonus");
+        await using var harness = await QueueImportHarness.CreateAsync(lazyRarParsing: true);
+        var history = await harness.ImportNzbAsync(client, [broken, playable]);
+        Assert.Equal(HistoryItem.DownloadStatusOption.Completed, history.DownloadStatus);
+        var item = Assert.Single(await harness.GetPublishedFilesAsync(history.Id));
+        Assert.Equal(video, await ReadAllAsync(await harness.LoadMultipartFileAsync(item), client));
+    }
+
+    [Fact]
     public async Task SingleObfuscatedNestedVideoIsRenamedToMountDirectoryName()
     {
         var videoBytes = SyntheticRarArchiveBuilder.CreateDeterministicBytes(5_000, seed: 851);

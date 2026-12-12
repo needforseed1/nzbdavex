@@ -17,9 +17,18 @@ public class RarAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, b
 
     public override void UpdateDatabase(List<BaseProcessor.Result> processorResults)
     {
-        var fileSegments = processorResults
+        var segments = processorResults
             .OfType<RarProcessor.Result>()
             .SelectMany(x => x.StoredFileSegments)
+            .ToList();
+        var archiveFiles = segments
+            .GroupBy(RarProcessor.ArchiveIdentitySelector(segments), StringComparer.OrdinalIgnoreCase)
+            .SelectMany(archive => archive.GroupBy(s => (
+                s.PathWithinArchive,
+                // Complete entries are independent even if obfuscated archives
+                // have the same member path. Only continuations are joined.
+                Single: s.IsSplitBefore || s.IsSplitAfter ? null : s)))
+            .Select(group => RarProcessor.AssembleMember(group.ToList()))
             .ToList();
 
         var nestedFiles = processorResults
@@ -27,12 +36,8 @@ public class RarAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, b
             .SelectMany(x => x.Files)
             .ToList();
 
-        var totalEagerFiles = fileSegments
-            .Select(x => x.PathWithinArchive)
-            .Distinct()
-            .Count() + nestedFiles.Count;
-
-        ProcessArchive(fileSegments, totalEagerFiles);
+        var totalEagerFiles = archiveFiles.Count + nestedFiles.Count;
+        ProcessArchive(archiveFiles, totalEagerFiles);
         ProcessNestedFiles(nestedFiles, totalEagerFiles);
 
         foreach (var lazy in processorResults.OfType<LazyRarProcessor.Result>())
@@ -158,27 +163,13 @@ public class RarAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, b
         }
     }
 
-    private void ProcessArchive(List<RarProcessor.StoredFileSegment> fileSegments, int totalEagerFiles)
+    private void ProcessArchive(List<RarProcessor.StoredFileSegment[]> archiveFiles, int totalEagerFiles)
     {
-        var archiveFiles = new Dictionary<string, List<RarProcessor.StoredFileSegment>>();
-        foreach (var fileSegment in fileSegments)
+        foreach (var fileParts in archiveFiles)
         {
-            if (!archiveFiles.ContainsKey(fileSegment.PathWithinArchive))
-                archiveFiles.Add(fileSegment.PathWithinArchive, []);
-
-            archiveFiles[fileSegment.PathWithinArchive].Add(fileSegment);
-        }
-
-        foreach (var archiveFile in archiveFiles)
-        {
-            // Ensure we have all volumes necessary for this file.
-            ValidateVolumes(archiveFile.Value);
-
-            // Initialize dav-item fields
-            var pathWithinArchive = archiveFile.Key;
-            var fileParts = SortByPartNumber(archiveFile.Value);
-            var aesParams = fileParts.Select(x => x.AesParams).FirstOrDefault(x => x != null);
-            var fileSize = aesParams?.DecodedSize ?? fileParts.Sum(x => x.ByteRangeWithinPart.Count);
+            var pathWithinArchive = fileParts[0].PathWithinArchive;
+            var aesParams = fileParts[0].AesParams;
+            var fileSize = fileParts[0].FileUncompressedSize;
             var parentDirectory = EnsureParentDirectory(pathWithinArchive);
             var name = Path.GetFileName(pathWithinArchive);
 
@@ -220,54 +211,5 @@ public class RarAggregator(DavDatabaseClient dbClient, DavItem mountDirectory, b
             dbClient.Ctx.Items.Add(davItem);
             dbClient.Ctx.BlobMultipartFiles.Add(davMultipartFile);
         }
-    }
-
-    private static RarProcessor.StoredFileSegment[] SortByPartNumber(
-        List<RarProcessor.StoredFileSegment> storedFileSegments)
-    {
-        // Find delta between part number from headers and filenames.
-        var delta = storedFileSegments
-            .Select(x => x.PartNumber)
-            .Where(x => x is { PartNumberFromHeader: >= 0, PartNumberFromFilename: >= 0 })
-            .Select(x => x.PartNumberFromHeader - x.PartNumberFromFilename)
-            .GroupBy(x => x)
-            .MaxBy(x => x.Count())?.Key;
-
-        // Ensure there are no duplicate part numbers.
-        var allPartNumbers = storedFileSegments.Select(x => GetNormalizedPartNumber(x.PartNumber, delta));
-        ValidatePartNumbers(allPartNumbers);
-
-        // Sort by part numbers and return.
-        return storedFileSegments
-            .OrderBy(x => GetNormalizedPartNumber(x.PartNumber, delta))
-            .ToArray();
-    }
-
-    private static void ValidateVolumes(List<RarProcessor.StoredFileSegment> storedFileSegments)
-    {
-        if (storedFileSegments.Count == 0) return;
-        var distinctUncompressedSizes = storedFileSegments.Select(x => x.FileUncompressedSize).Distinct().ToList();
-        if (distinctUncompressedSizes.Count != 1)
-            throw new InvalidDataException("Inconsistent rar file size detected.");
-        var expected = distinctUncompressedSizes[0];
-        var actual = storedFileSegments.Sum(x => x.ByteRangeWithinPart.Count);
-        if (Math.Abs(actual - expected) > 16)
-            throw new InvalidDataException("Missing rar volumes detected.");
-    }
-
-    [SuppressMessage("ReSharper", "PossibleMultipleEnumeration")]
-    private static void ValidatePartNumbers(IEnumerable<int> partNumbers)
-    {
-        var count = partNumbers.Count();
-        var uniqueCount = partNumbers.Distinct().Count();
-        if (count != uniqueCount)
-            throw new InvalidDataException("Rar archive has duplicate volume numbers.");
-    }
-
-    private static int GetNormalizedPartNumber(RarProcessor.PartNumber partNumber, int? delta)
-    {
-        if (partNumber.PartNumberFromHeader >= 0) return partNumber.PartNumberFromHeader!.Value;
-        if (partNumber.PartNumberFromFilename >= 0) return partNumber.PartNumberFromFilename!.Value + (delta ?? 0);
-        return -1;
     }
 }

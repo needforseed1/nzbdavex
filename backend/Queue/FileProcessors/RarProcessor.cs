@@ -33,8 +33,12 @@ public class RarProcessor(
                 $"Invalid RAR header in '{fileInfo.FileName}': {e.Message}", e);
         }
 
+        if (headers.All(h => h.HeaderType != HeaderType.File))
+            return new Result { StoredFileSegments = [] };
+
         var archiveName = GetArchiveName();
         var partNumber = GetPartNumber(headers);
+        var isVolume = headers.FirstOrDefault(h => h.HeaderType == HeaderType.Archive)?.GetIsVolume() == true;
         var storedSegments = headers
             .Where(x => x.HeaderType == HeaderType.File)
             .Select(x =>
@@ -49,6 +53,7 @@ public class RarProcessor(
                     PartSize = partSize,
                     ArchiveName = archiveName,
                     PartNumber = partNumber,
+                    IsVolume = isVolume,
                     PathWithinArchive = x.GetFileName(),
                     ByteRangeWithinPart = LongRange.FromStartAndSize(
                         x.GetDataStartPosition(),
@@ -89,18 +94,18 @@ public class RarProcessor(
                 // from the 16KB prefix retained by the initial prep stage before
                 // opening NzbFileStream: the queue cache otherwise downloads the
                 // entire first article before exposing a single header byte.
-                if (CanStopAfterFirstFileHeader(firstFileHeader?.GetIsSplitAfter() == true))
+                // Obfuscated RAR4 continuations may identify their volume
+                // only in EndArchive. In that case we still need a tail read.
+                if (CanStopAfterFirstFileHeader(firstFileHeader?.GetIsSplitAfter() == true) &&
+                    (GetPartNumberFromFilename(fileInfo.FileName) is >= 0 ||
+                     GetPartNumberFromHeaders(firstHeaders) is not null))
                     return (firstHeaders, await GetFileSizeAsync().ConfigureAwait(false));
-            }
-            catch (UnsupportedRarCompressionMethodException)
-            {
-                throw;
             }
             catch (Exception e) when (!e.IsCancellationException()
                                       && e.Message != "Password-protected rar archives cannot be solid.")
             {
-                // Prefix parsing is an optimization; oversized or unusual headers
-                // fall back to scanning the authoritative full volume stream below.
+                // The full scan also distinguishes unsupported compressed
+                // video from a compressed companion that can be skipped.
             }
         }
 
@@ -134,7 +139,7 @@ public class RarProcessor(
             throw new NonRetryableDownloadException(
                 $"Could not determine RAR volume number for '{fileInfo.FileName}': " +
                 "the RAR header has no volume number and the filename does not match " +
-                ".partNN.rar, .rNN, or .rar.");
+                ".partNN.rar, .rar, or .r00 through .z99.");
 
         return partNumber;
     }
@@ -151,7 +156,7 @@ public class RarProcessor(
         var endVolumeNumber = endHeader?.GetVolumeNumber();
         if (endVolumeNumber != null) return endVolumeNumber!.Value;
 
-        if (archiveHeader?.GetIsFirstVolume() == true) return -1;
+        if (archiveHeader?.GetIsFirstVolume() == true) return 0;
         return null;
     }
 
@@ -171,8 +176,8 @@ public class RarProcessor(
         if (filename.EndsWith(".rar", StringComparison.OrdinalIgnoreCase))
             return -1;
 
-        //  could not determine from filename
-        return null;
+        // Only called on a parsed RAR. Legacy filename numbering starts at .r00 = 0.
+        return LazyRarProcessor.ParseExtendedLegacyVolume(filename)?.Sequence - 1;
     }
 
     private async Task<NzbFileStream> GetNzbFileStream()
@@ -183,6 +188,66 @@ public class RarProcessor(
 
     private async Task<long> GetFileSizeAsync() => fileInfo.FileSize
         ?? await usenetClient.GetFileSizeAsync(fileInfo.NzbFile, ct).ConfigureAwait(false);
+
+    internal static Func<StoredFileSegment, string> ArchiveIdentitySelector(
+        IEnumerable<StoredFileSegment> segments)
+    {
+        var numbered = segments.Where(s => s.PartNumber.PartNumberFromFilename >= 0)
+            .Select(s => s.ArchiveName)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        // Random per-volume filenames may retain the .rar extension. Only
+        // treat a multipart .rar basename as a set name if it has numbered
+        // siblings. Ordinary standalone .rar archives remain independent.
+        return s => s.PartNumber.PartNumberFromFilename is null ||
+                    (s.PartNumber.PartNumberFromFilename == -1 && s.IsVolume && !numbered.Contains(s.ArchiveName))
+            ? "obfuscated"
+            : $"named:{s.ArchiveName}";
+    }
+
+    // Both ordinary members and nested RAR volumes must form a single,
+    // complete chain before their ranges can be used for streaming.
+    internal static StoredFileSegment[] AssembleMember(IReadOnlyList<StoredFileSegment> segments)
+    {
+        // Filename numbering starts at -1 for .rar or at 0/1 for .partNN.
+        // Prefer actual header numbers, inferring the offset for RAR4 parts
+        // whose headers omit a number.
+        var delta = segments.Select(s => s.PartNumber)
+            .Where(n => n.PartNumberFromHeader.HasValue && n.PartNumberFromFilename.HasValue)
+            .Select(n => (long)n.PartNumberFromHeader!.Value - n.PartNumberFromFilename!.Value)
+            .GroupBy(d => d)
+            .MaxBy(g => g.Count())?.Key ?? 0;
+        long Number(StoredFileSegment s) => s.PartNumber.PartNumberFromHeader ??
+            (s.PartNumber.PartNumberFromFilename!.Value + delta);
+
+        var ordered = segments.OrderBy(Number).ToArray();
+        var declared = ordered[0].FileUncompressedSize;
+        var aes = ordered[0].AesParams;
+        var expected = RarVolumeBounds.ExpectedPackedSize(declared, aes is not null);
+        long actual = 0;
+        for (var i = 0; i < ordered.Length; i++)
+        {
+            var part = ordered[i];
+            if (part.FileUncompressedSize != declared)
+                throw new InvalidDataException("Inconsistent rar file size detected.");
+            if (part.IsSplitBefore != (i > 0) || part.IsSplitAfter != (i < ordered.Length - 1) ||
+                i > 0 && Number(part) != Number(ordered[i - 1]) + 1)
+                throw new InvalidDataException("Missing rar volumes detected or invalid split sequence.");
+            // Playback uses a single CBC stream across the entire member.
+            if ((aes is null) != (part.AesParams is null) ||
+                aes is not null && part.AesParams is { } other &&
+                (!aes.Key.AsSpan().SequenceEqual(other.Key) || !aes.Iv.AsSpan().SequenceEqual(other.Iv)))
+                throw new InvalidDataException("Inconsistent RAR member encryption.");
+
+            var range = part.ByteRangeWithinPart;
+            if (range.StartInclusive < 0 || range.EndExclusive < range.StartInclusive ||
+                range.EndExclusive > part.PartSize || range.Count > expected - actual)
+                throw new InvalidDataException("Invalid RAR member byte range.");
+            actual += range.Count;
+        }
+        if (actual != expected)
+            throw new InvalidDataException("Missing rar volumes detected.");
+        return ordered;
+    }
 
     public new class Result : BaseProcessor.Result
     {
@@ -195,6 +260,7 @@ public class RarProcessor(
         public required long PartSize { get; init; }
         public required string ArchiveName { get; init; }
         public required PartNumber PartNumber { get; init; }
+        public bool IsVolume { get; init; }
         public required DateTimeOffset ReleaseDate { get; init; }
 
         public required string PathWithinArchive { get; init; }

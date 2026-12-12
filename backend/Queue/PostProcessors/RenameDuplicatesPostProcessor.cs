@@ -8,30 +8,30 @@ public class RenameDuplicatesPostProcessor(DavDatabaseClient dbClient)
 {
     public void RenameDuplicates()
     {
-        var groupsOfDuplicates = dbClient.Ctx.ChangeTracker.Entries<DavItem>()
+        var entries = dbClient.Ctx.ChangeTracker.Entries<DavItem>()
             .Where(x => x.State == EntityState.Added)
             .Select(x => x.Entity)
-            .Where(x => x.Type != DavItem.ItemType.Directory)
-            .GroupBy(x => new DuplicateKey(x.ParentId!.Value, x.Name))
-            .Select(g => g.ToList())
-            .Where(g => g.Count > 1);
-
-        foreach (var group in groupsOfDuplicates)
-            RenameDuplicatesInGroup(group);
-    }
-
-    private void RenameDuplicatesInGroup(List<DavItem> duplicates)
-    {
-        var canonicalName = Path.GetFileNameWithoutExtension(duplicates[0].Name);
-        var canonicalExtension = Path.GetExtension(duplicates[0].Name);
-        for (var i = 1; i < duplicates.Count; i++)
+            .GroupBy(x => x.ParentId);
+        foreach (var siblings in entries)
         {
-            var newName = $"{canonicalName} ({i+1}){canonicalExtension}";
-            var parentPath = Path.GetDirectoryName(duplicates[i].Path);
-            duplicates[i].Name = newName;
-            duplicates[i].Path = Path.Join(parentPath, newName);
+            // Independent archives may already contain "episode (2).mkv".
+            // Reserve every original name before assigning any new suffixes.
+            var reserved = siblings.Select(x => x.Name).ToHashSet(StringComparer.Ordinal);
+            var nextSuffix = siblings.Where(x => x.Type == DavItem.ItemType.Directory)
+                .ToDictionary(x => x.Name, _ => 2, StringComparer.Ordinal);
+            foreach (var file in siblings.Where(x => x.Type != DavItem.ItemType.Directory))
+            {
+                if (nextSuffix.TryAdd(file.Name, 2)) continue;
+                var suffix = nextSuffix[file.Name];
+                var name = Path.GetFileNameWithoutExtension(file.Name);
+                var extension = Path.GetExtension(file.Name);
+                string candidate;
+                do { candidate = $"{name} ({suffix++}){extension}"; }
+                while (!reserved.Add(candidate));
+                nextSuffix[file.Name] = suffix;
+                file.Name = candidate;
+                file.Path = Path.Join(Path.GetDirectoryName(file.Path), candidate);
+            }
         }
     }
-
-    private record struct DuplicateKey(Guid ParentId, string Name);
 }
