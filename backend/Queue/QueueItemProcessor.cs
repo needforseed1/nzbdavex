@@ -882,12 +882,12 @@ public class QueueItemProcessor(
             queueItem.Id, queueItem.JobName, fileProcessors.Count);
         var processorConcurrency = GetProcessorConcurrency(configManager.GetMaxQueueConnections());
 
-        var sampleCoversAllRequired = !useSampledHealthCheck;
+        var sampleCoversAllRequired = false;
         var priorOverlappedHealthTask = Volatile.Read(ref healthCheckTask);
         var hasPostPrepHealthWork = false;
         if (shouldCheckHealth)
         {
-            var allRequiredArticles = GetRequiredHealthSegmentIds(fileInfos, configManager.GetBlocklistedFiles());
+            var allRequiredArticles = GetRequiredHealthSegmentIds(fileInfos, blocklistedFiles);
             if (useSampledHealthCheck)
             {
                 var nonRarVideos = fileInfos
@@ -931,7 +931,8 @@ public class QueueItemProcessor(
             else if (priorOverlappedHealthTask is null)
             {
                 articlesToCheck = allRequiredArticles;
-                hasPostPrepHealthWork = true;
+                hasPostPrepHealthWork = allRequiredArticles.Count > 0;
+                sampleCoversAllRequired = hasPostPrepHealthWork;
             }
         }
 
@@ -1162,9 +1163,10 @@ public class QueueItemProcessor(
             new SevenZipAggregator(dbClient, mountFolder, checkedFullHealth, recheckDays).UpdateDatabase(fileProcessingResults);
             new MultipartMkvAggregator(dbClient, mountFolder, checkedFullHealth, recheckDays).UpdateDatabase(fileProcessingResults);
 
-            // post-processing
-            new RenameDuplicatesPostProcessor(dbClient).RenameDuplicates();
+            // Match the original names used by the health plan. Otherwise a
+            // second excluded sample.mkv could reappear as sample (2).mkv.
             new BlocklistedFilePostProcessor(configManager, dbClient).RemoveBlocklistedFiles();
+            new RenameDuplicatesPostProcessor(dbClient).RenameDuplicates();
 
             // validate video files found
             if (configManager.IsEnsureImportableVideoEnabled())
@@ -1388,8 +1390,11 @@ public class QueueItemProcessor(
     internal static List<string> GetRequiredHealthSegmentIds(
         IEnumerable<GetFileInfosStep.FileInfo> fileInfos,
         HashSet<string> blocklistedFiles) => fileInfos
-        .Where(x => x.IsRar || FilenameUtil.IsImportantFileType(x.FileName))
-        .Where(x => !BlocklistedFilePostProcessor.MatchesAnyPattern(x.FileName, blocklistedFiles))
+        // An archive or split MKV is processed even when its source name is
+        // blocklisted. The blocklist applies to the resulting member names.
+        .Where(x => GetGroupName(x) != "other" ||
+            (FilenameUtil.IsVideoFile(x.FileName) &&
+             !BlocklistedFilePostProcessor.MatchesAnyPattern(Path.GetFileName(x.FileName), blocklistedFiles)))
         .SelectMany(x => x.NzbFile.GetSegmentIds())
         .ToList();
 
@@ -1406,7 +1411,7 @@ public class QueueItemProcessor(
     {
         var total = requiredSegmentIds.Count;
         if (total == 0)
-            return new SampledHealthPlan([], 0, true);
+            return new SampledHealthPlan([], 0, false);
 
         var selectedCount = Math.Min(Math.Max(1, targetCount), total);
         var coversAllRequired = total <= selectedCount;

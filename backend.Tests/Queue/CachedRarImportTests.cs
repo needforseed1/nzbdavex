@@ -35,7 +35,9 @@ public class CachedRarImportTests
             File("sample.mkv", false, "excluded-sample"),
             File("release.vol00+01.par2", false, "excluded-par2"),
             File("release.nfo", false, "excluded-nfo"),
-            File("excluded.part004.rar", true, "excluded-rar"),
+            File("excluded.part004.rar", true, "archived-media"),
+            File("excluded.7z.001", false, "7z-media"),
+            File("excluded.mkv.001", false, "split-media"),
         };
 
         var required = QueueItemProcessor.GetRequiredHealthSegmentIds(files,
@@ -46,6 +48,7 @@ public class CachedRarImportTests
             "first-header", "first-middle", "first-tail",
             "middle-header", "missing-middle", "duplicate",
             "last-header", "duplicate", "last-tail", "direct-media",
+            "archived-media", "7z-media", "split-media",
         }, required);
 
         GetFileInfosStep.FileInfo File(string name, bool isRar, params string[] ids)
