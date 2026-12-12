@@ -6,7 +6,10 @@ import {
     historyCategorySearchParams,
     matchesHistoryCategory,
     normalizeHistoryCategory,
+    normalizeQueueSearch,
+    normalizeQueueStatus,
     queueCategoryOptions,
+    queueFilterSearchParams,
     resolveUploadCategory,
     STREAMING_HISTORY_CATEGORIES,
 } from "./history-category-filter";
@@ -75,4 +78,20 @@ test("defines explicit history categories for profile playback", () => {
         [...STREAMING_HISTORY_CATEGORIES],
         ["streaming-movie", "streaming-series"],
     );
+});
+
+test("normalizes search and status params and updates URL filter query cleanly", () => {
+    assert.equal(normalizeQueueSearch("  matrix  "), "matrix");
+    assert.equal(normalizeQueueSearch(null), "");
+    assert.equal(normalizeQueueStatus("FAILED"), "failed");
+    assert.equal(normalizeQueueStatus("bogus"), "all");
+
+    const updated = queueFilterSearchParams(
+        new URLSearchParams("hp=4&hc=tv-dav"),
+        { search: "show", status: "failed" },
+    );
+    assert.equal(updated.toString(), "hp=1&hc=tv-dav&q=show&st=failed");
+
+    const reset = queueFilterSearchParams(updated, { category: null, search: "", status: "all" });
+    assert.equal(reset.toString(), "hp=1");
 });

@@ -1,6 +1,7 @@
 ﻿using Microsoft.AspNetCore.Http;
 using NzbWebDAV.Config;
 using NzbWebDAV.Extensions;
+using NzbWebDAV.Utils;
 
 namespace NzbWebDAV.Api.SabControllers.GetHistory;
 
@@ -9,10 +10,13 @@ public class GetHistoryRequest
     public int Start { get; init; } = 0;
     public int Limit { get; init; } = int.MaxValue;
     public string? Category { get; init; }
+    public string? Search { get; init; }
+    public string? Status { get; init; }
     public List<Guid> NzoIds { get; init; } = [];
     public bool IncludeFileManifest { get; private set; }
     public CancellationToken CancellationToken { get; set; }
 
+    internal GetHistoryRequest() { }
 
     public GetHistoryRequest(HttpContext context, ConfigManager configManager)
     {
@@ -21,6 +25,8 @@ public class GetHistoryRequest
         var pageSizeParam = context.GetRequestParam("pageSize");
         var nzoIdsParam = context.GetRequestParam("nzo_ids");
         Category = context.GetRequestParam("category");
+        Search = StringUtil.EmptyToNull(context.GetRequestParam("search")?.Trim());
+        Status = StringUtil.EmptyToNull(context.GetRequestParam("status")?.Trim().ToLowerInvariant());
         CancellationToken = context.RequestAborted;
 
         if (startParam is not null)

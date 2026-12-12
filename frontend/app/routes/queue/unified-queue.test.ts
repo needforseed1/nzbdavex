@@ -5,6 +5,7 @@ import {
     buildUnifiedRows,
     formatRelativeTime,
     formatTook,
+    getRowDetailId,
     getRowNzbBlobId,
     getRowNzbDownloadUrl,
     matchesUnifiedFilter,
@@ -257,4 +258,11 @@ test("getRowNzbDownloadUrl resolves NZB downloads across active queue, history, 
     assert.equal(getRowNzbDownloadUrl(byKey.get("w:w-arr-tv")!), "/api/download-nzb?nzbBlobId=blob-arr-tv");
     assert.equal(getRowNzbDownloadUrl(byKey.get("w:w-stream")!), "/api/download-nzb?nzbBlobId=blob-stream");
     assert.equal(getRowNzbDownloadUrl(byKey.get("w:w-dead")!), null);
+
+    // Detail lookup IDs work for history rows and post-import watchdog rows, not active queue or pre-verify dead rows
+    assert.equal(getRowDetailId(byKey.get("q:q-tv")!), null);
+    assert.equal(getRowDetailId(byKey.get("h:h-dvd")!), "h-dvd");
+    assert.equal(getRowDetailId(byKey.get("w:w-arr-tv")!), "blob-arr-tv");
+    assert.equal(getRowDetailId(byKey.get("w:w-stream")!), "blob-stream");
+    assert.equal(getRowDetailId(byKey.get("w:w-dead")!), null);
 });

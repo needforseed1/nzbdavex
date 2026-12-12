@@ -17,9 +17,13 @@ import {
     ALL_CATEGORIES_OPTION,
     HISTORY_CATEGORY_PARAM,
     historyCategoryOptions,
-    historyCategorySearchParams,
     normalizeHistoryCategory,
+    normalizeQueueSearch,
+    normalizeQueueStatus,
+    QUEUE_SEARCH_PARAM,
+    QUEUE_STATUS_PARAM,
     queueCategoryOptions,
+    queueFilterSearchParams,
     resolveUploadCategory,
     STREAMING_HISTORY_CATEGORIES,
 } from "./history-category-filter";
@@ -47,6 +51,7 @@ import { ItemDetailDrawer } from "./components/item-detail-drawer/item-detail-dr
 
 const pageSize = 100;
 const WATCHDOG_POLL_MS = 5000;
+const SEARCH_DEBOUNCE_MS = 250;
 
 function parsePage(value: string | null): number {
     const page = parseInt(value ?? "1", 10);
@@ -57,6 +62,8 @@ export async function loader({ request }: Route.LoaderArgs) {
     const url = new URL(request.url);
     const historyPage = parsePage(url.searchParams.get("hp"));
     const historyCategory = normalizeHistoryCategory(url.searchParams.get(HISTORY_CATEGORY_PARAM));
+    const search = normalizeQueueSearch(url.searchParams.get(QUEUE_SEARCH_PARAM));
+    const statusFilter = normalizeQueueStatus(url.searchParams.get(QUEUE_STATUS_PARAM));
     const rawHistoryItemId = url.searchParams.get(HISTORY_ITEM_PARAM);
     const historyItemId = isHistoryItemId(rawHistoryItemId) ? rawHistoryItemId : null;
 
@@ -68,6 +75,8 @@ export async function loader({ request }: Route.LoaderArgs) {
                 pageSize,
                 (historyPage - 1) * pageSize,
                 historyCategory,
+                [],
+                { search, status: statusFilter === "all" ? null : statusFilter },
             ),
         backendClient.getConfig(["api.categories", "api.manual-category", "play.watchdog-enabled"]),
     ]);
@@ -115,6 +124,8 @@ export async function loader({ request }: Route.LoaderArgs) {
         historyFilterCategories,
         manualCategory,
         historyCategory,
+        search,
+        statusFilter,
         historyItemId,
         historyPage,
         pageSize,
@@ -127,6 +138,8 @@ export default function Queue(props: Route.ComponentProps) {
         historyPage,
         totalHistoryCount,
         historyCategory,
+        search: loaderSearch,
+        statusFilter,
         historyItemId,
         isWatchdogEnabled,
     } = props.loaderData;
@@ -135,8 +148,7 @@ export default function Queue(props: Route.ComponentProps) {
     const [historySlots, setHistorySlots] = useState<PresentationHistorySlot[]>(props.loaderData.historySlots);
     const [watchdogEntries, setWatchdogEntries] = useState<WatchdogEntry[]>(props.loaderData.watchdogEntries);
     const [uploadingFiles, setUploadingFiles] = useState<UploadingFile[]>([]);
-    const [search, setSearch] = useState("");
-    const [statusFilter, setStatusFilter] = useState<UnifiedStatusFilter>("all");
+    const [search, setSearch] = useState(loaderSearch);
     const [selectedRowKey, setSelectedRowKey] = useState<string | null>(
         historyItemId ? `h:${historyItemId}` : null,
     );
@@ -161,9 +173,24 @@ export default function Queue(props: Route.ComponentProps) {
     useEffect(() => { setQueueSlots(props.loaderData.queueSlots); }, [props.loaderData.queueSlots]);
     useEffect(() => { setHistorySlots(props.loaderData.historySlots); }, [props.loaderData.historySlots]);
     useEffect(() => { setWatchdogEntries(props.loaderData.watchdogEntries); }, [props.loaderData.watchdogEntries]);
+    useEffect(() => { setSearch(loaderSearch); }, [loaderSearch]);
     useEffect(() => {
         if (historyItemId) setSelectedRowKey(`h:${historyItemId}`);
     }, [historyItemId]);
+
+    // Debounce server-side history search across all pages while keeping
+    // instant client-side filtering as the user types.
+    useEffect(() => {
+        if (normalizeQueueSearch(search) === loaderSearch) return;
+        const timer = setTimeout(() => {
+            setSearchParams(prev => {
+                const next = queueFilterSearchParams(prev, { search });
+                next.delete(HISTORY_ITEM_PARAM);
+                return next;
+            }, { replace: true, preventScrollReset: true });
+        }, SEARCH_DEBOUNCE_MS);
+        return () => clearTimeout(timer);
+    }, [search, loaderSearch, setSearchParams]);
 
     // Periodically tick relative timestamps ("now" -> "1m ago").
     useEffect(() => {
@@ -217,7 +244,24 @@ export default function Queue(props: Route.ComponentProps) {
 
     const onHistoryCategoryChanged = useCallback((category: string) => {
         setSearchParams(prev => {
-            const next = historyCategorySearchParams(prev, normalizeHistoryCategory(category));
+            const next = queueFilterSearchParams(prev, { category: normalizeHistoryCategory(category) });
+            next.delete(HISTORY_ITEM_PARAM);
+            return next;
+        }, { preventScrollReset: true });
+    }, [setSearchParams]);
+
+    const onStatusFilterChanged = useCallback((status: UnifiedStatusFilter) => {
+        setSearchParams(prev => {
+            const next = queueFilterSearchParams(prev, { status });
+            next.delete(HISTORY_ITEM_PARAM);
+            return next;
+        }, { preventScrollReset: true });
+    }, [setSearchParams]);
+
+    const onResetFilters = useCallback(() => {
+        setSearch("");
+        setSearchParams(prev => {
+            const next = queueFilterSearchParams(prev, { category: null, search: "", status: "all" });
             next.delete(HISTORY_ITEM_PARAM);
             return next;
         }, { preventScrollReset: true });
@@ -547,7 +591,7 @@ export default function Queue(props: Route.ComponentProps) {
                     className={styles.filterSelect}
                     aria-label="Filter by status"
                     value={statusFilter}
-                    onChange={e => setStatusFilter(e.target.value as UnifiedStatusFilter)}
+                    onChange={e => onStatusFilterChanged(e.target.value as UnifiedStatusFilter)}
                 >
                     <option value="all">Any status</option>
                     <option value="importing">Importing</option>
@@ -590,11 +634,7 @@ export default function Queue(props: Route.ComponentProps) {
                                 <button
                                     type="button"
                                     className={styles.secondaryBtn}
-                                    onClick={() => {
-                                        setSearch("");
-                                        setStatusFilter("all");
-                                        if (historyCategory) onHistoryCategoryChanged(ALL_CATEGORIES_OPTION);
-                                    }}
+                                    onClick={onResetFilters}
                                 >
                                     Reset filters
                                 </button>

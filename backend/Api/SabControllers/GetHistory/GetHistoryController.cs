@@ -46,6 +46,8 @@ public class GetHistoryController(
             httpContext.GetRequestApiKey(), configManager.GetApiKey());
         query = HistoryCategoryClassifier.ApplyFilter(
             query, request.Category, usePhysicalCategories: isStreamingClient);
+        if (request.NzoIds.Count == 0)
+            query = ApplySearchAndStatusFilters(query, dbClient.Ctx, request.Search, request.Status);
 
         int totalCount;
         HistoryItem[] historyItems;
@@ -158,6 +160,57 @@ public class GetHistoryController(
                 Categories = categories,
             }
         };
+    }
+
+    private static IQueryable<HistoryItem> ApplySearchAndStatusFilters(
+        IQueryable<HistoryItem> query,
+        DavDatabaseContext ctx,
+        string? search,
+        string? status)
+    {
+        if (!string.IsNullOrWhiteSpace(status))
+        {
+            query = status.Trim().ToLowerInvariant() switch
+            {
+                "completed" => query.Where(q => q.DownloadStatus == HistoryItem.DownloadStatusOption.Completed),
+                "failed" => query.Where(q => q.DownloadStatus == HistoryItem.DownloadStatusOption.Failed),
+                "importing" => query.Where(_ => false),
+                "excluded" => query.Where(q => ctx.WatchdogEntries.Any(w =>
+                    w.Result == WatchdogEntry.Outcome.ExcludedByPattern
+                    && (w.QueueItemId == q.Id || w.ClickId == q.Id))),
+                _ => query,
+            };
+        }
+
+        var trimmedSearch = search?.Trim();
+        if (!string.IsNullOrEmpty(trimmedSearch))
+        {
+            var escaped = trimmedSearch
+                .Replace("\\", "\\\\", StringComparison.Ordinal)
+                .Replace("%", "\\%", StringComparison.Ordinal)
+                .Replace("_", "\\_", StringComparison.Ordinal);
+            var pattern = $"%{escaped}%";
+            var lower = trimmedSearch.ToLowerInvariant();
+            var matchesStreamingMovie = HistoryCategoryClassifier.StreamingMovieCategory
+                .Contains(lower, StringComparison.Ordinal);
+            var matchesStreamingSeries = HistoryCategoryClassifier.StreamingSeriesCategory
+                .Contains(lower, StringComparison.Ordinal);
+
+            query = query.Where(q =>
+                EF.Functions.Like(q.JobName, pattern, "\\")
+                || EF.Functions.Like(q.FileName, pattern, "\\")
+                || EF.Functions.Like(q.Category, pattern, "\\")
+                || (q.IndexerName != null && EF.Functions.Like(q.IndexerName, pattern, "\\"))
+                || (q.FailMessage != null && EF.Functions.Like(q.FailMessage, pattern, "\\"))
+                || (matchesStreamingMovie
+                    && q.SubmissionSource == SabRequestSource.StreamingSubmissionSource
+                    && q.Category == "Movies")
+                || (matchesStreamingSeries
+                    && q.SubmissionSource == SabRequestSource.StreamingSubmissionSource
+                    && q.Category == "TV"));
+        }
+
+        return query;
     }
 
     private async Task<bool> IsActivelyQueuedAsync(Guid nzoId, CancellationToken ct)

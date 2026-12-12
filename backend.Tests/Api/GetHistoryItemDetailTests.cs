@@ -325,4 +325,159 @@ public class GetHistoryItemDetailTests
         Assert.False(resolved.ContainsKey(missingBlobEntry.Id));
         Assert.False(resolved.ContainsKey(preVerifyDeadEntry.Id));
     }
+
+    [Fact]
+    public async Task BuildDetailAsync_ResolvesPostImportArrWatchdogItemAfterHistoryDeleted()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new DavDatabaseContext(new DbContextOptionsBuilder<DavDatabaseContext>()
+            .UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+
+        var config = new ConfigManager();
+        config.UpdateValues([
+            new() { ConfigName = "api.key", ConfigValue = "test-key" },
+            new() { ConfigName = "api.strm-key", ConfigValue = "strm-secret" },
+        ]);
+
+        var queueItemId = Guid.NewGuid();
+        var catFolder = DavItem.New(
+            Guid.NewGuid(), DavItem.ContentFolder, "tv-dav", null,
+            DavItem.ItemType.Directory, DavItem.ItemSubType.Directory,
+            null, null, null, null);
+        var releaseFolder = DavItem.New(
+            Guid.NewGuid(), catFolder, "Show.S01E01.1080p", null,
+            DavItem.ItemType.Directory, DavItem.ItemSubType.Directory,
+            null, null, queueItemId, null);
+        var lastCheck = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var videoFile = DavItem.New(
+            Guid.NewGuid(), releaseFolder, "Show.S01E01.1080p.mkv", 2_500_000_000,
+            DavItem.ItemType.UsenetFile, DavItem.ItemSubType.NzbFile,
+            DateTimeOffset.UtcNow.AddDays(-2), lastCheck, queueItemId, queueItemId);
+
+        db.Items.AddRange(catFolder, releaseFolder, videoFile);
+        db.NzbNames.Add(new NzbName { Id = queueItemId, FileName = "Show.S01E01.1080p.nzb" });
+        db.WatchdogEntries.Add(new WatchdogEntry
+        {
+            ClickId = queueItemId,
+            QueueItemId = queueItemId,
+            AttemptedAt = DateTimeOffset.UtcNow.AddMinutes(-10),
+            ContentType = "tv-dav",
+            RequestedTitle = "Show.S01E01.1080p",
+            CandidateTitle = "Show.S01E01.1080p",
+            IndexerName = "NZBGeek",
+            Size = 2_500_000_000,
+            RankIndex = 0,
+            Result = WatchdogEntry.Outcome.QueueCompleted,
+            DurationMs = 950,
+            PrepDurationMs = 300,
+            HealthDurationMs = 600,
+            IsWinner = true,
+        });
+        await db.SaveChangesAsync();
+
+        var detail = await GetHistoryItemDetailController.BuildDetailAsync(
+            queueItemId, db, config, includeReads: false, blobExists: id => id == queueItemId);
+
+        Assert.NotNull(detail);
+        Assert.Equal("Show.S01E01.1080p", detail.JobName);
+        Assert.Equal("Show.S01E01.1080p.nzb", detail.FileName);
+        Assert.Equal("tv-dav", detail.Category);
+        Assert.Equal("Completed", detail.Status);
+        Assert.Equal("NZBGeek", detail.Indexer);
+        Assert.Equal(queueItemId.ToString(), detail.NzbBlobId);
+        Assert.Equal("/explore/content/tv-dav/Show.S01E01.1080p", detail.ExplorePath);
+        Assert.Equal("/content/tv-dav/Show.S01E01.1080p/Show.S01E01.1080p.mkv", detail.MountPath);
+        var mounted = Assert.Single(detail.Files);
+        Assert.Contains("/view/.ids/", mounted.StreamUrl);
+        Assert.NotNull(detail.Health);
+        Assert.Equal("Healthy", detail.Health.Status);
+        Assert.Equal([videoFile.Id.ToString()], detail.Health.RecheckItemIds);
+        Assert.Single(detail.WatchdogAttempts);
+    }
+
+    [Fact]
+    public async Task GetHistoryAsync_FiltersBySearchAndStatusAcrossAllPages()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new DavDatabaseContext(new DbContextOptionsBuilder<DavDatabaseContext>()
+            .UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+
+        var config = new ConfigManager();
+        config.UpdateValues([new() { ConfigName = "api.key", ConfigValue = "test-key" }]);
+
+        db.HistoryItems.AddRange(
+            new HistoryItem
+            {
+                Id = Guid.NewGuid(),
+                CreatedAt = DateTime.Now.AddMinutes(-30),
+                FileName = "Older.Show.S01E01.nzb",
+                JobName = "Older.Show.S01E01",
+                Category = "tv-dav",
+                DownloadStatus = HistoryItem.DownloadStatusOption.Completed,
+                TotalSegmentBytes = 1000,
+                IndexerName = "DrunkenSlug",
+            },
+            new HistoryItem
+            {
+                Id = Guid.NewGuid(),
+                CreatedAt = DateTime.Now.AddMinutes(-20),
+                FileName = "Broken.Movie.2026.nzb",
+                JobName = "Broken.Movie.2026",
+                Category = "movies",
+                DownloadStatus = HistoryItem.DownloadStatusOption.Failed,
+                FailMessage = "Missing articles on primary",
+                TotalSegmentBytes = 2000,
+                IndexerName = "NZBGeek",
+            },
+            new HistoryItem
+            {
+                Id = Guid.NewGuid(),
+                CreatedAt = DateTime.Now.AddMinutes(-10),
+                FileName = "Recent.Movie.2026.nzb",
+                JobName = "Recent.Movie.2026",
+                Category = "movies",
+                DownloadStatus = HistoryItem.DownloadStatusOption.Completed,
+                TotalSegmentBytes = 3000,
+                IndexerName = "NZBGeek",
+            });
+        await db.SaveChangesAsync();
+
+        var controller = new GetHistoryController(
+            new Microsoft.AspNetCore.Http.DefaultHttpContext(),
+            new DavDatabaseClient(db),
+            config,
+            new ProviderUsageTracker());
+
+        // Search by older job name (with pageSize=1 so page 1 normally excludes it)
+        var bySearch = await controller.GetHistoryAsync(new GetHistoryRequest
+        {
+            Limit = 1,
+            Search = "older.show",
+        });
+        Assert.Equal(1, bySearch.History.TotalCount);
+        Assert.Equal("Older.Show.S01E01", Assert.Single(bySearch.History.Slots).JobName);
+
+        // Search by fail message + failed status
+        var byFailed = await controller.GetHistoryAsync(new GetHistoryRequest
+        {
+            Limit = 10,
+            Search = "missing articles",
+            Status = "failed",
+        });
+        Assert.Equal(1, byFailed.History.TotalCount);
+        Assert.Equal("Broken.Movie.2026", Assert.Single(byFailed.History.Slots).JobName);
+
+        // Importing status excludes finished history rows
+        var byImporting = await controller.GetHistoryAsync(new GetHistoryRequest
+        {
+            Limit = 10,
+            Status = "importing",
+        });
+        Assert.Equal(0, byImporting.History.TotalCount);
+        Assert.Empty(byImporting.History.Slots);
+    }
 }

@@ -27,6 +27,7 @@ import {
     formatRelativeTime,
     getQueueSlotProgress,
     getRowCategory,
+    getRowDetailId,
     getRowNzbDownloadUrl,
     getRowSizeBytes,
     getRowStatusCategory,
@@ -57,14 +58,15 @@ export function ItemDetailDrawer({
     const [recheckError, setRecheckError] = useState<string | null>(null);
     const [filesExpanded, setFilesExpanded] = useState(false);
 
-    const historyId = row?.kind === "history" ? row.slot.nzo_id : null;
+    const detailLookupId = row ? getRowDetailId(row) : null;
+    const isWatchdogRow = row?.kind === "watchdog";
 
     useEffect(() => {
         setCopiedLink(false);
         setRecheckState("idle");
         setRecheckError(null);
         setFilesExpanded(false);
-        if (!historyId) {
+        if (!detailLookupId) {
             setDetail(null);
             setDetailLoading(false);
             setDetailError(null);
@@ -76,11 +78,15 @@ export function ItemDetailDrawer({
         setDetailError(null);
         (async () => {
             try {
-                const resp = await fetch(`/api/get-history-item-detail?id=${encodeURIComponent(historyId)}`, {
+                const resp = await fetch(`/api/get-history-item-detail?id=${encodeURIComponent(detailLookupId)}`, {
                     signal: controller.signal,
                 });
                 const data = await resp.json().catch(() => ({}));
                 if (controller.signal.aborted) return;
+                if (resp.status === 404 && isWatchdogRow) {
+                    setDetail(null);
+                    return;
+                }
                 if (!resp.ok || data.status !== true || !data.item) {
                     throw new Error(data.error || `Failed to load details (${resp.status})`);
                 }
@@ -93,7 +99,7 @@ export function ItemDetailDrawer({
             }
         })();
         return () => controller.abort();
-    }, [historyId]);
+    }, [detailLookupId, isWatchdogRow]);
 
     useEffect(() => {
         if (!row) return;

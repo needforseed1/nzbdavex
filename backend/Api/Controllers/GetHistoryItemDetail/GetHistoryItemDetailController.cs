@@ -43,65 +43,38 @@ public class GetHistoryItemDetailController(
         DavDatabaseContext ctx,
         ConfigManager configManager,
         bool includeReads,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<Guid, bool>? blobExists = null)
     {
         var historyItem = await ctx.HistoryItems.AsNoTracking()
             .FirstOrDefaultAsync(x => x.Id == historyId, ct)
             .ConfigureAwait(false);
-        if (historyItem is null) return null;
+
+        if (historyItem is null)
+        {
+            return await BuildDetachedDetailAsync(historyId, ctx, configManager, includeReads, ct, blobExists)
+                .ConfigureAwait(false);
+        }
 
         DavItem? downloadFolder = historyItem.DownloadDirId is { } dirId
             ? await ctx.Items.AsNoTracking().FirstOrDefaultAsync(x => x.Id == dirId, ct).ConfigureAwait(false)
             : null;
 
-        var mountedFilesQuery = BuildMountedFilesQuery(ctx, historyItem, downloadFolder);
+        var mountedFilesQuery = BuildMountedFilesQuery(ctx, historyItem.Id, historyItem.NzbBlobId, downloadFolder);
         var mountedFiles = await mountedFilesQuery
             .OrderBy(x => x.Path)
             .ThenBy(x => x.Id)
             .ToListAsync(ct)
             .ConfigureAwait(false);
 
-        string? strmKey = null;
-        try { strmKey = configManager.GetStrmKey(); }
-        catch { /* strm key not yet initialized */ }
-
-        var fileDtos = mountedFiles.Take(MaxReturnedFiles).Select(file =>
-        {
-            string? streamUrl = null;
-            if (!string.IsNullOrEmpty(strmKey))
-            {
-                var idPath = DatabaseStoreSymlinkFile.GetTargetPath(file.Id, "", '/').TrimStart('/');
-                var dlKey = GetWebdavItemRequest.GenerateDownloadKey(strmKey, idPath);
-                var ext = Path.GetExtension(file.Name);
-                var extQuery = string.IsNullOrEmpty(ext) ? "" : $"&extension={Uri.EscapeDataString(ext)}";
-                streamUrl = $"/view/{idPath}?downloadKey={dlKey}{extQuery}";
-            }
-            return new GetHistoryItemDetailResponse.MountedFileDto
-            {
-                Id = file.Id.ToString(),
-                Name = file.Name,
-                Path = file.Path,
-                SizeBytes = file.FileSize ?? 0,
-                SubType = file.SubType.ToString(),
-                LastHealthCheckUnix = file.LastHealthCheck?.ToUnixTimeSeconds(),
-                NextHealthCheckUnix = file.NextHealthCheck?.ToUnixTimeSeconds(),
-                StreamUrl = streamUrl,
-            };
-        }).ToList();
-
+        var fileDtos = BuildMountedFileDtos(mountedFiles, configManager);
         var healthSummary = await BuildHealthSummaryAsync(ctx, mountedFiles, ct).ConfigureAwait(false);
-        var (clickId, watchdogAttempts) = await BuildWatchdogAttemptsAsync(ctx, configManager, historyId, ct).ConfigureAwait(false);
+        var (clickId, watchdogAttempts) = await BuildWatchdogAttemptsAsync(ctx, configManager, historyId, ct, blobExists).ConfigureAwait(false);
         var readsSummary = includeReads
             ? await TryBuildReadsSummaryAsync(historyId, mountedFiles, ct).ConfigureAwait(false)
             : null;
 
-        var explorePath = downloadFolder is not null && downloadFolder.Path.StartsWith("/content/", StringComparison.Ordinal)
-            ? "/explore/" + string.Join("/", downloadFolder.Path.TrimStart('/').Split('/', StringSplitOptions.RemoveEmptyEntries).Select(Uri.EscapeDataString))
-            : null;
-
-        var mountPath = downloadFolder?.Path;
-        if (mountedFiles.Count == 1)
-            mountPath = mountedFiles[0].Path;
+        var (explorePath, mountPath) = ResolvePaths(downloadFolder, mountedFiles);
 
         return new GetHistoryItemDetailResponse.ItemDetailDto
         {
@@ -133,9 +106,175 @@ public class GetHistoryItemDetailController(
         };
     }
 
+    private static async Task<GetHistoryItemDetailResponse.ItemDetailDto?> BuildDetachedDetailAsync(
+        Guid itemId,
+        DavDatabaseContext ctx,
+        ConfigManager configManager,
+        bool includeReads,
+        CancellationToken ct,
+        Func<Guid, bool>? blobExists)
+    {
+        var (clickId, watchdogAttempts) = await BuildWatchdogAttemptsAsync(ctx, configManager, itemId, ct, blobExists)
+            .ConfigureAwait(false);
+
+        DavItem? downloadFolder = await ctx.Items.AsNoTracking()
+            .Where(x => x.Type == DavItem.ItemType.Directory && x.HistoryItemId == itemId)
+            .FirstOrDefaultAsync(ct)
+            .ConfigureAwait(false);
+
+        var mountedFiles = await BuildMountedFilesQuery(ctx, itemId, itemId, downloadFolder)
+            .OrderBy(x => x.Path)
+            .ThenBy(x => x.Id)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        if (downloadFolder is null && mountedFiles.Count > 0 && mountedFiles[0].ParentId is { } parentId)
+        {
+            downloadFolder = await ctx.Items.AsNoTracking()
+                .FirstOrDefaultAsync(x => x.Id == parentId, ct)
+                .ConfigureAwait(false);
+        }
+
+        if (watchdogAttempts.Count == 0 && mountedFiles.Count == 0 && downloadFolder is null)
+            return null;
+
+        var nzbName = await ctx.NzbNames.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.Id == itemId, ct)
+            .ConfigureAwait(false);
+        var exists = blobExists ?? BlobStore.Exists;
+        Guid? downloadableBlobId = nzbName is not null && exists(itemId)
+            ? itemId
+            : watchdogAttempts.FirstOrDefault(a => a.IsWinner && a.NzbBlobId.HasValue)?.NzbBlobId
+                ?? watchdogAttempts.LastOrDefault(a => a.NzbBlobId.HasValue)?.NzbBlobId;
+
+        var primaryAttempt = watchdogAttempts.FirstOrDefault(a => a.QueueItemId == itemId && a.IsWinner)
+            ?? watchdogAttempts.FirstOrDefault(a => a.IsWinner)
+            ?? watchdogAttempts.FirstOrDefault(a => a.QueueItemId == itemId)
+            ?? watchdogAttempts.FirstOrDefault();
+
+        var fileDtos = BuildMountedFileDtos(mountedFiles, configManager);
+        var healthSummary = await BuildHealthSummaryAsync(ctx, mountedFiles, ct).ConfigureAwait(false);
+        var readsSummary = includeReads
+            ? await TryBuildReadsSummaryAsync(itemId, mountedFiles, ct).ConfigureAwait(false)
+            : null;
+
+        var (explorePath, mountPath) = ResolvePaths(downloadFolder, mountedFiles);
+        var category = primaryAttempt?.ContentType
+            ?? ExtractCategoryFromContentPath(downloadFolder?.Path ?? mountedFiles.FirstOrDefault()?.Path)
+            ?? "uncategorized";
+        var jobName = primaryAttempt?.RequestedTitle
+            ?? downloadFolder?.Name
+            ?? (nzbName is not null ? Path.GetFileNameWithoutExtension(nzbName.FileName) : null)
+            ?? mountedFiles.FirstOrDefault()?.Name
+            ?? itemId.ToString();
+        var fileName = nzbName?.FileName ?? primaryAttempt?.CandidateTitle ?? jobName;
+        var status = primaryAttempt is null
+            ? "Completed"
+            : primaryAttempt.IsWinner
+                ? "Completed"
+                : primaryAttempt.Outcome == WatchdogEntry.Outcome.ExcludedByPattern
+                    ? "Excluded"
+                    : "Failed";
+        var totalMountedBytes = mountedFiles.Sum(x => x.FileSize ?? 0);
+
+        return new GetHistoryItemDetailResponse.ItemDetailDto
+        {
+            Id = itemId.ToString(),
+            JobName = jobName,
+            FileName = fileName,
+            Category = category,
+            DisplayCategory = category,
+            Status = status,
+            SizeBytes = primaryAttempt?.Size > 0 ? primaryAttempt.Size : totalMountedBytes,
+            CreatedAtUnix = primaryAttempt?.AttemptedAtUnix ?? 0,
+            DownloadTimeSeconds = primaryAttempt is not null ? (int)Math.Round(primaryAttempt.DurationMs / 1000.0) : 0,
+            PrepDurationMs = primaryAttempt?.PrepDurationMs,
+            HealthDurationMs = primaryAttempt?.HealthDurationMs,
+            HealthWaitDurationMs = primaryAttempt?.HealthWaitDurationMs,
+            FailMessage = string.IsNullOrWhiteSpace(primaryAttempt?.FailReason) ? null : primaryAttempt.FailReason,
+            Indexer = string.IsNullOrWhiteSpace(primaryAttempt?.IndexerName) || primaryAttempt.IndexerName == "—"
+                ? null
+                : primaryAttempt.IndexerName,
+            NzbBlobId = downloadableBlobId?.ToString(),
+            LastPlayedAtUnix = null,
+            MountPath = mountPath,
+            ExplorePath = explorePath,
+            Health = healthSummary,
+            Files = fileDtos,
+            TotalFileCount = mountedFiles.Count,
+            TotalMountedSizeBytes = totalMountedBytes,
+            Reads = readsSummary,
+            WatchdogClickId = clickId?.ToString(),
+            WatchdogAttempts = watchdogAttempts,
+        };
+    }
+
+    private static List<GetHistoryItemDetailResponse.MountedFileDto> BuildMountedFileDtos(
+        List<DavItem> mountedFiles,
+        ConfigManager configManager)
+    {
+        string? strmKey = null;
+        try { strmKey = configManager.GetStrmKey(); }
+        catch { /* strm key not yet initialized */ }
+
+        return mountedFiles.Take(MaxReturnedFiles).Select(file =>
+        {
+            string? streamUrl = null;
+            if (!string.IsNullOrEmpty(strmKey))
+            {
+                var idPath = DatabaseStoreSymlinkFile.GetTargetPath(file.Id, "", '/').TrimStart('/');
+                var dlKey = GetWebdavItemRequest.GenerateDownloadKey(strmKey, idPath);
+                var ext = Path.GetExtension(file.Name);
+                var extQuery = string.IsNullOrEmpty(ext) ? "" : $"&extension={Uri.EscapeDataString(ext)}";
+                streamUrl = $"/view/{idPath}?downloadKey={dlKey}{extQuery}";
+            }
+            return new GetHistoryItemDetailResponse.MountedFileDto
+            {
+                Id = file.Id.ToString(),
+                Name = file.Name,
+                Path = file.Path,
+                SizeBytes = file.FileSize ?? 0,
+                SubType = file.SubType.ToString(),
+                LastHealthCheckUnix = file.LastHealthCheck?.ToUnixTimeSeconds(),
+                NextHealthCheckUnix = file.NextHealthCheck?.ToUnixTimeSeconds(),
+                StreamUrl = streamUrl,
+            };
+        }).ToList();
+    }
+
+    private static (string? ExplorePath, string? MountPath) ResolvePaths(
+        DavItem? downloadFolder,
+        List<DavItem> mountedFiles)
+    {
+        var folderPath = downloadFolder is not null && downloadFolder.Path.StartsWith("/content/", StringComparison.Ordinal)
+            ? downloadFolder.Path
+            : null;
+        if (folderPath is null && mountedFiles.Count > 0 && mountedFiles[0].Path.StartsWith("/content/", StringComparison.Ordinal))
+        {
+            var lastSlash = mountedFiles[0].Path.LastIndexOf('/');
+            if (lastSlash > "/content/".Length)
+                folderPath = mountedFiles[0].Path[..lastSlash];
+        }
+
+        var explorePath = folderPath is not null
+            ? "/explore/" + string.Join("/", folderPath.TrimStart('/').Split('/', StringSplitOptions.RemoveEmptyEntries).Select(Uri.EscapeDataString))
+            : null;
+        var mountPath = mountedFiles.Count == 1 ? mountedFiles[0].Path : (downloadFolder?.Path ?? folderPath);
+        return (explorePath, mountPath);
+    }
+
+    private static string? ExtractCategoryFromContentPath(string? path)
+    {
+        if (string.IsNullOrEmpty(path) || !path.StartsWith("/content/", StringComparison.Ordinal))
+            return null;
+        var parts = path.TrimStart('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length >= 2 ? parts[1] : null;
+    }
+
     private static IQueryable<DavItem> BuildMountedFilesQuery(
         DavDatabaseContext ctx,
-        HistoryItem historyItem,
+        Guid historyId,
+        Guid? nzbBlobId,
         DavItem? downloadFolder)
     {
         if (downloadFolder is not null &&
@@ -145,11 +284,14 @@ public class GetHistoryItemDetailController(
             var prefix = downloadFolder.Path.TrimEnd('/') + "/";
             return ctx.Items.AsNoTracking()
                 .Where(x => x.Type == DavItem.ItemType.UsenetFile &&
-                            (x.Path.StartsWith(prefix) || x.HistoryItemId == historyItem.Id));
+                            (x.Path.StartsWith(prefix)
+                             || x.HistoryItemId == historyId
+                             || (nzbBlobId != null && x.NzbBlobId == nzbBlobId)));
         }
 
         return ctx.Items.AsNoTracking()
-            .Where(x => x.Type == DavItem.ItemType.UsenetFile && x.HistoryItemId == historyItem.Id);
+            .Where(x => x.Type == DavItem.ItemType.UsenetFile &&
+                        (x.HistoryItemId == historyId || (nzbBlobId != null && x.NzbBlobId == nzbBlobId)));
     }
 
     private static async Task<GetHistoryItemDetailResponse.HealthSummaryDto?> BuildHealthSummaryAsync(
@@ -207,7 +349,8 @@ public class GetHistoryItemDetailController(
         DavDatabaseContext ctx,
         ConfigManager configManager,
         Guid historyId,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<Guid, bool>? blobExists = null)
     {
         var anchor = await ctx.WatchdogEntries.AsNoTracking()
             .Where(x => x.QueueItemId == historyId || x.ClickId == historyId)
@@ -249,7 +392,7 @@ public class GetHistoryItemDetailController(
             .ToDictionary(x => x.Key, x => (Guid?)x.OrderByDescending(y => y.Id).First().Id);
 
         var downloadableNzbBlobs = await GetWatchdogEntriesController
-            .ResolveDownloadableNzbBlobsAsync(ctx, clickEntries, ct)
+            .ResolveDownloadableNzbBlobsAsync(ctx, clickEntries, ct, blobExists)
             .ConfigureAwait(false);
 
         var dtos = clickEntries.Select(a => new GetWatchdogEntriesResponse.EntryDto

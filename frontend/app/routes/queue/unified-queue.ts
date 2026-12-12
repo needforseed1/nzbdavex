@@ -224,6 +224,22 @@ export function getRowNzbDownloadUrl(row: UnifiedQueueRow, overrideBlobId?: stri
     return blobId ? `/api/download-nzb?nzbBlobId=${encodeURIComponent(blobId)}` : null;
 }
 
+export function getRowDetailId(row: UnifiedQueueRow): string | null {
+    switch (row.kind) {
+        case "history":
+            return row.slot.nzo_id;
+        case "watchdog": {
+            const preferred = row.group.detailsAttempt?.queueItemId ?? row.group.detailsAttempt?.nzbBlobId;
+            if (preferred) return preferred;
+            const winner = row.group.attempts.find(a => a.isWinner && (a.queueItemId || a.nzbBlobId));
+            if (winner) return winner.queueItemId ?? winner.nzbBlobId ?? null;
+            return row.group.queueItemIds[0] ?? pickWatchdogGroupNzbBlobId(row.group);
+        }
+        case "queue":
+            return null;
+    }
+}
+
 export function getRowSizeBytes(row: UnifiedQueueRow): number {
     switch (row.kind) {
         case "queue": {
