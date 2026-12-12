@@ -810,6 +810,87 @@ public class PrepProviderRoutingTests
         await response.Stream.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData(430, false, false)]
+    [InlineData(223, true, false)]
+    [InlineData(503, true, false)]
+    [InlineData(223, true, true)]
+    public async Task PrepConfirmsMissingInParallelAndStillTriesUnconfirmedArticles(
+        int lastCode, bool rescue, bool stallFirstProbe)
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var concurrent = 0;
+        async Task HoldProbes(CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref concurrent) == 2)
+                started.TrySetResult();
+            await release.Task.WaitAsync(ct);
+        }
+
+        var primary = new PrepArticleClient(false, false);
+        var first = new PrepArticleClient(false, false);
+        var second = new PrepArticleClient(false, false, beforeStat: HoldProbes);
+        var lastCalls = 0;
+        var last = new PrepArticleClient(lastCode == 223, rescue, beforeStat: async token =>
+        {
+            await HoldProbes(token);
+            if (stallFirstProbe && Interlocked.Increment(ref lastCalls) == 1)
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+        }, statCode: lastCode);
+        await using var primaryPool = new ConnectionPool<INntpClient>(1, _ => ValueTask.FromResult<INntpClient>(primary));
+        await using var firstPool = new ConnectionPool<INntpClient>(1, _ => ValueTask.FromResult<INntpClient>(first));
+        await using var secondPool = new ConnectionPool<INntpClient>(1, _ => ValueTask.FromResult<INntpClient>(second));
+        await using var lastPool = new ConnectionPool<INntpClient>(1, _ => ValueTask.FromResult<INntpClient>(last));
+        await primaryPool.PrewarmAsync(1);
+        await firstPool.PrewarmAsync(1);
+        await secondPool.PrewarmAsync(1);
+        await lastPool.PrewarmAsync(1);
+        using var client = new MultiProviderNntpClient(
+            [CreateProvider(primaryPool, "primary", 0),
+             CreateProvider(firstPool, "first", 1, type: ProviderType.BackupOnly),
+             CreateProvider(secondPool, "second", 2, type: ProviderType.BackupOnly),
+             CreateProvider(lastPool, "last", 3, type: ProviderType.BackupOnly)],
+            new ProviderUsageTracker(), cascadeEnabled: () => true);
+        using var cts = ContextualCancellationTokenSource.CreateLinkedTokenSource(CancellationToken.None);
+        using var context = new PrepFallbackContext();
+        cts.SetContext(context);
+        var request = client.DecodedArticleAsync("required", cts.Token);
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.False(request.IsCompleted);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        if (rescue)
+        {
+            var response = await request.WaitAsync(TimeSpan.FromSeconds(2));
+            await response.Stream.DisposeAsync();
+            Assert.Equal(1, last.ArticleCalls);
+            if (stallFirstProbe) Assert.Equal(2, lastCalls);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<UsenetArticleNotFoundException>(() => request);
+            Assert.Equal(1, second.StatCalls);
+            Assert.Equal(1, last.StatCalls);
+            Assert.Equal(0, last.ArticleCalls);
+        }
+        Assert.Equal(0, first.ArticleCalls + second.ArticleCalls);
+    }
+
+    [Fact]
+    public void OnlyOneRequiredArticleCanClaimParallelConfirmation()
+    {
+        using var context = new PrepFallbackContext(new HashSet<string> { "optional" });
+        Assert.False(context.TryStartConfirmation("optional"));
+        Assert.Single(Enumerable.Range(0, 64).AsParallel().Where(i => context.TryStartConfirmation($"part-{i}")));
+    }
+
     [Fact]
     public async Task PrepFallbackUsesStatBeforeDownloadingArticle()
     {
@@ -1178,7 +1259,9 @@ public class PrepProviderRoutingTests
     private sealed class PrepArticleClient(
         bool statExists,
         bool articleExists,
-        bool stallStat = false) : NntpClient
+        bool stallStat = false,
+        Func<CancellationToken, Task>? beforeStat = null,
+        int? statCode = null) : NntpClient
     {
         private int _statCalls;
         private int _articleCalls;
@@ -1191,13 +1274,15 @@ public class PrepProviderRoutingTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             Interlocked.Increment(ref _statCalls);
+            if (beforeStat != null)
+                await beforeStat(cancellationToken);
             if (stallStat)
                 await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             return new UsenetStatResponse
             {
-                ResponseCode = statExists
+                ResponseCode = statCode ?? (statExists
                     ? (int)UsenetResponseType.ArticleExists
-                    : (int)UsenetResponseType.NoArticleWithThatMessageId,
+                    : (int)UsenetResponseType.NoArticleWithThatMessageId),
                 ResponseMessage = statExists ? "223 article exists" : "430 no article",
                 ArticleExists = statExists,
             };

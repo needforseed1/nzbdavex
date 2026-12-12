@@ -8,7 +8,7 @@ namespace NzbWebDAV.Clients.Usenet.Contexts;
 /// probation request and, after a clean response, may serve a small bounded
 /// burst without consuming every warm connection configured for that host.
 /// </summary>
-internal sealed class PrepFallbackContext : IDisposable
+internal sealed class PrepFallbackContext(IReadOnlySet<string>? optionalArticles = null) : IDisposable
 {
     internal const int MaxConcurrentRequestsPerHost = 12;
     private static readonly TimeSpan CapacityRefreshInterval = TimeSpan.FromMilliseconds(25);
@@ -19,6 +19,13 @@ internal sealed class PrepFallbackContext : IDisposable
     private readonly ConcurrentDictionary<MultiConnectionNntpClient, int> _providerTimeouts = new();
     private readonly ConcurrentDictionary<MultiConnectionNntpClient, byte> _responsiveProviders = new();
     private int _disposed;
+    private int _confirmationStarted;
+
+    // One required article can establish that preparation cannot succeed.
+    // Never fan out every file of a damaged upload or spend this on a PAR2 index.
+    public bool TryStartConfirmation(string segmentId) =>
+        optionalArticles?.Contains(segmentId) != true &&
+        Interlocked.CompareExchange(ref _confirmationStarted, 1, 0) == 0;
 
     public async ValueTask<PrepFallbackLease?> EnterAsync(
         MultiConnectionNntpClient provider,

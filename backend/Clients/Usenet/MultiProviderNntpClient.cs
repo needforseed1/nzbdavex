@@ -815,6 +815,7 @@ public class MultiProviderNntpClient(
                 ProviderOperationTimeout.Ticks / 2))
             : TimeSpan.Zero;
         var playbackBackupAttempted = false;
+        HashSet<MultiConnectionNntpClient>? confirmedMissing = null;
         var operationStopwatch = Stopwatch.StartNew();
         for (var i = 0; i < orderedProviders.Count; i++)
         {
@@ -867,6 +868,26 @@ public class MultiProviderNntpClient(
                 }
             }
             var isLastProvider = i == orderedProviders.Count - 1;
+            // After two explicit misses, overlap the next STATs for one required
+            // article. Keep ARTICLE requests, unsuccessful probes and any further
+            // providers on the ordinary ordered rescue path.
+            if (i == 2 && orderedProviders.Count - i >= 2 &&
+                prepFallbackProbe is not null && playbackSegmentId is not null &&
+                !providerCheckIncomplete && priorMisses is { Count: 2 } &&
+                priorMisses.All(miss => miss.Reason == SegmentFetch.FetchStatus.Missing) &&
+                prepFallback?.TryStartConfirmation(playbackSegmentId) == true)
+            {
+                confirmedMissing = await ConfirmPrepMissesAsync(
+                    prepFallback, orderedProviders.Skip(i).Take(8), playbackSegmentId,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            if (confirmedMissing?.Contains(provider) == true && !_statTrust.IsStatUntrusted(provider.Host))
+            {
+                attemptedProviders++;
+                priorMisses!.Add((provider.Id, SegmentFetch.FetchStatus.Missing));
+                lastException = ExceptionDispatchInfo.Capture(new UsenetArticleNotFoundException(playbackSegmentId!));
+                continue;
+            }
             PrepFallbackContext.PrepFallbackLease? fallbackAdmission = null;
 
             if (prepFallback is not null && i > 0)
@@ -1004,8 +1025,13 @@ public class MultiProviderNntpClient(
                     provider.Host,
                     playbackSegmentId,
                     DescribePriorFailures(priorMisses));
+            IDisposable? backupStatLease = null;
             try
             {
+                if (statOperation && provider.ProviderType == ProviderType.BackupOnly)
+                    backupStatLease = await _backupRecovery.EnterAsync(provider, attemptCts.Token)
+                        .ConfigureAwait(false);
+
                 if (checkingPrepAvailability)
                 {
                     await prepFallbackProbe!(provider, attemptCts.Token)
@@ -1288,6 +1314,7 @@ public class MultiProviderNntpClient(
             }
             finally
             {
+                backupStatLease?.Dispose();
                 hostFailureRegistration.Dispose();
                 callerRegistration.Dispose();
                 if (!attemptLifetimeTransferred) attemptCts.Dispose();
@@ -1323,6 +1350,61 @@ public class MultiProviderNntpClient(
             .Where(provider => !provider.PrepOnly)
             .All(asked.Contains);
 
+    private async Task<HashSet<MultiConnectionNntpClient>> ConfirmPrepMissesAsync(
+        PrepFallbackContext context,
+        IEnumerable<MultiConnectionNntpClient> candidates,
+        string segmentId,
+        CancellationToken ct)
+    {
+        // A busy host or cold handshakes must not hold up a possible rescue
+        // for the entire preparation deadline. Discard inconclusive probes.
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        stop.CancelAfter(TimeSpan.FromSeconds(1));
+        var elapsed = Stopwatch.StartNew();
+        var results = await Task.WhenAll(candidates.Select(ProbeAsync)).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        var missing = results.OfType<MultiConnectionNntpClient>().ToHashSet();
+        Log.Information("prep-confirmation candidates={Candidates} missing={Missing} ms={ElapsedMs}",
+            results.Length, missing.Count, elapsed.ElapsedMilliseconds);
+        return missing;
+
+        async Task<MultiConnectionNntpClient?> ProbeAsync(MultiConnectionNntpClient provider)
+        {
+            if (_statTrust.IsStatUntrusted(provider.Host) || stop.IsCancellationRequested)
+                return null;
+            try
+            {
+                using var lease = await context.EnterAsync(provider, stop.Token).ConfigureAwait(false);
+                if (lease is null) return null;
+                using var attempt = ContextualCancellationTokenSource.CreateLinkedTokenSource(
+                    stop.Token, lease.HostFailureToken);
+                attempt.SetContext(new ProviderAttemptCallerContext(stop.Token));
+                attempt.SetContext(new ProviderAttemptContext(
+                    ProviderAttemptTimeout, ProviderAttemptTimeout,
+                    () => attempt.CancelAfter(ProviderAttemptTimeout)));
+                var timer = Stopwatch.StartNew();
+                var response = await provider.StatRecoveryOnceAsync(segmentId, attempt.Token)
+                    .ConfigureAwait(false);
+                if (response.ResponseType == UsenetResponseType.NoArticleWithThatMessageId)
+                {
+                    context.MarkResponsive(provider);
+                    RecordFetch(provider.Id, SegmentFetch.FetchStatus.Missing, timer.ElapsedMilliseconds, 0);
+                    return provider;
+                }
+                // A possible rescue makes further speculation unnecessary.
+                // Reuse the normal STAT + ARTICLE path to verify it in order.
+                if (response.ResponseType == UsenetResponseType.ArticleExists)
+                    await stop.CancelAsync().ConfigureAwait(false);
+            }
+            catch (Exception e) when (!ct.IsCancellationRequested)
+            {
+                if (!stop.IsCancellationRequested)
+                    Log.Debug(e, "Preparation STAT inconclusive on {Provider}", provider.Host);
+            }
+            return null;
+        }
+    }
+
     private async Task VerifyArticleExistsAsync(
         INntpClient provider,
         SegmentId segmentId,
@@ -1333,8 +1415,10 @@ public class MultiProviderNntpClient(
 
         var response = await provider.StatAsync(segmentId, cancellationToken)
             .ConfigureAwait(false);
-        if (!response.ArticleExists)
+        if (response.ResponseType == UsenetResponseType.NoArticleWithThatMessageId)
             throw new UsenetArticleNotFoundException(segmentId);
+        if (response.ResponseType != UsenetResponseType.ArticleExists)
+            return; // A non-verdict must still get its ARTICLE attempt.
 
         if (provider is MultiConnectionNntpClient trustedConn)
             _statTrust.RecordStatFound(trustedConn.Host, (string)segmentId);
