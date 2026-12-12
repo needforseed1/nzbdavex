@@ -12,6 +12,48 @@ namespace NzbWebDAV.Tests.Clients.Usenet;
 
 public class PrepProviderRoutingTests
 {
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task PrepUsesQualifiedUnmeteredBackupOnlyForThisImport(bool metered, bool backupMissesArticle)
+    {
+        // The primary lacks the canary but carries this particular prep article.
+        var primaryTransport = new PrepArticleClient(false, true);
+        var backupTransport = new PrepArticleClient(true, !backupMissesArticle);
+        await using var primaryPool = new ConnectionPool<INntpClient>(
+            4, _ => ValueTask.FromResult<INntpClient>(primaryTransport));
+        await using var backupPool = new ConnectionPool<INntpClient>(
+            4, _ => ValueTask.FromResult<INntpClient>(backupTransport));
+        using var primary = CreateProvider(primaryPool, "primary", 0);
+        using var backup = CreateProvider(backupPool, "backup", 1, type: ProviderType.BackupOnly,
+            byteLimit: metered ? 1000000000 : null);
+        using var client = new MultiProviderNntpClient([primary, backup], new ProviderUsageTracker());
+        using var admission = new CancellationTokenSource();
+        var hints = new PrepProviderHints();
+        using var registration = CancellationTokenContext.SetContext(admission.Token, hints);
+        var sample = Enumerable.Range(0, 128).Select(i => $"s{i}").ToArray();
+        using var scope = MultiProviderNntpClient.BeginSampledQueueHealthScope(8);
+        await client.QualifyHealthCheckAsync(sample, 16, 8, admission.Token,
+            onCanaryPassed: () => Assert.Equal(!metered, hints.Preferred?.Contains(backup) == true));
+
+        primaryTransport.PrepArticleExists = true;
+        async Task FetchAsync(PrepProviderHints? preference)
+        {
+            using var prep = ContextualCancellationTokenSource.CreateLinkedTokenSource(CancellationToken.None);
+            using var context = new PrepFallbackContext(hints: preference);
+            prep.SetContext(context);
+            var response = await client.DecodedArticleAsync("article", prep.Token);
+            await response.Stream.DisposeAsync();
+        }
+
+        await FetchAsync(hints);
+        Assert.Equal(metered ? 0 : 1, backupTransport.ArticleCalls);
+        Assert.Equal(metered || backupMissesArticle ? 1 : 0, primaryTransport.ArticleCalls);
+        await FetchAsync(null);
+        Assert.Equal(metered || backupMissesArticle ? 2 : 1, primaryTransport.ArticleCalls);
+    }
+
     [Fact]
     public async Task PrepFallbackBurstRemainsHardCappedWhenMoreIdleSocketsAppear()
     {
@@ -988,13 +1030,14 @@ public class PrepProviderRoutingTests
         string host,
         int priority,
         bool prepSpreadEnabled = true,
-        ProviderType type = ProviderType.Pooled) =>
+        ProviderType type = ProviderType.Pooled,
+        long? byteLimit = null) =>
         new(
             pool,
             type,
             new ProviderCircuitBreaker(host),
             host,
-            byteLimit: null,
+            byteLimit: byteLimit,
             bytesUsedOffset: 0,
             priority,
             prepOnly: false,
@@ -1263,6 +1306,7 @@ public class PrepProviderRoutingTests
         Func<CancellationToken, Task>? beforeStat = null,
         int? statCode = null) : NntpClient
     {
+        public bool PrepArticleExists { get; set; }
         private int _statCalls;
         private int _articleCalls;
 
@@ -1278,13 +1322,14 @@ public class PrepProviderRoutingTests
                 await beforeStat(cancellationToken);
             if (stallStat)
                 await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            var exists = statExists || PrepArticleExists;
             return new UsenetStatResponse
             {
-                ResponseCode = statCode ?? (statExists
+                ResponseCode = statCode ?? (exists
                     ? (int)UsenetResponseType.ArticleExists
                     : (int)UsenetResponseType.NoArticleWithThatMessageId),
-                ResponseMessage = statExists ? "223 article exists" : "430 no article",
-                ArticleExists = statExists,
+                ResponseMessage = exists ? "223 article exists" : "430 no article",
+                ArticleExists = exists,
             };
         }
 

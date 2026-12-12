@@ -8,6 +8,7 @@ using NzbWebDAV.Api.SabControllers;
 using NzbWebDAV.Api.SabControllers.GetHistory;
 using NzbWebDAV.Clients.RadarrSonarr;
 using NzbWebDAV.Clients.Usenet;
+using NzbWebDAV.Clients.Usenet.Contexts;
 using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
@@ -300,6 +301,9 @@ public class QueueItemProcessor(
         Task? pendingQualificationTask = null;
         using var qualificationCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         using var firstSegmentsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var prepHints = new PrepProviderHints();
+        using var qualificationHints = CancellationTokenContext.SetContext(qualificationCts.Token, prepHints);
+        using var firstSegmentHints = CancellationTokenContext.SetContext(firstSegmentsCts.Token, prepHints);
         var firstSegmentsStarted = 0;
         var qualificationFailed = 0;
         var overlappedHealthFailed = 0;

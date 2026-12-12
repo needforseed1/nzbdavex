@@ -70,6 +70,7 @@ public class MultiProviderNntpClient(
     // Live coverage measured over the real batches is the sound signal for
     // demoting a provider mid-run; see BulkStatPlan.RecordAttempt.
     private const double PartialStatMinimumCoverage = 0.50;
+    private static readonly TimeSpan BackupPeerJoinWindow = TimeSpan.FromMilliseconds(650);
     private static readonly TimeSpan BulkStatProbeJoinWindow = TimeSpan.FromMilliseconds(100);
     private static readonly TimeSpan BulkStatProbeTimeout = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan DefaultProviderAttemptTimeout = TimeSpan.FromSeconds(5);
@@ -134,6 +135,12 @@ public class MultiProviderNntpClient(
 
     private readonly BackupRecoveryCoordinator _backupRecovery = new(
         HealthRecoveryConnectionReserve);
+    private readonly ConcurrentDictionary<MultiConnectionNntpClient, long> _lastBackupFault = new();
+
+    private bool RecentlyFaulted(MultiConnectionNntpClient provider) =>
+        _lastBackupFault.TryGetValue(provider, out var timestamp) &&
+        Stopwatch.GetElapsedTime(timestamp) < TimeSpan.FromMinutes(2);
+
     private readonly StatCoverageTracker _statCoverage = new();
     internal StatCoverageTracker StatCoverage => _statCoverage;
     private readonly StatTrustTracker _statTrust = statTrustTracker ?? new StatTrustTracker();
@@ -795,7 +802,7 @@ public class MultiProviderNntpClient(
         var deferredPlaybackProviders = new HashSet<MultiConnectionNntpClient>();
         var orderedProviders = statOperation
             ? SelectOrderedProvidersForStat(cancellationToken, out var reserved)
-            : SelectOrderedProviders(cancellationToken, out reserved);
+            : SelectOrderedProviders(cancellationToken, out reserved, prep: prepFallback);
         using var releasePending = new ScopeReleaser(() => reserved?.ReleasePending());
         // A circuit breaker or quarantine can omit an eligible STAT provider.
         // Its silence cannot establish that an article is missing everywhere.
@@ -890,7 +897,8 @@ public class MultiProviderNntpClient(
             }
             PrepFallbackContext.PrepFallbackLease? fallbackAdmission = null;
 
-            if (prepFallback is not null && i > 0)
+            // Even a backup selected first must respect the per-host prep cap.
+            if (prepFallback is not null && (i > 0 || prepFallback.IsPreferred(provider)))
             {
                 usageTracker.ReportRecoveryNotice(
                     new QueueRecoveryNotice("prep", 0));
@@ -1630,7 +1638,8 @@ public class MultiProviderNntpClient(
     private List<MultiConnectionNntpClient> SelectOrderedProviders(
         CancellationToken cancellationToken,
         out MultiConnectionNntpClient? reserved,
-        IReadOnlySet<MultiConnectionNntpClient>? excluded = null)
+        IReadOnlySet<MultiConnectionNntpClient>? excluded = null,
+        PrepFallbackContext? prep = null)
     {
         lock (_selectLock)
         {
@@ -1653,26 +1662,18 @@ public class MultiProviderNntpClient(
                 return playbackOrdered;
             }
 
-            if (priority != SemaphorePriority.High)
+            // Reuse warm connections to providers that carried this release.
+            // OrderPrepSpreadProviders retains the rest of the pool for misses.
+            var ready = pool.Where(p => p.LiveConnections > 0).ToList();
+            var spread = prep is null ? [] : ready.Where(prep.IsPreferred).ToList();
+            if (spread.Count == 0)
+                spread = ready.Where(p => p.ProviderType == ProviderType.Pooled && p.PrepSpreadEnabled).ToList();
+            if (spread.Count > 0)
             {
-                var spreadPool = pool
-                    .Where(x => x.ProviderType == ProviderType.Pooled && x.PrepSpreadEnabled)
-                    .ToList();
-                if (spreadPool.Count > 0)
-                {
-                    // Do not pin prep requests to a provider that has not established
-                    // a single usable socket while another pooled provider is ready.
-                    // Prewarm runs independently and the provider joins this set as
-                    // soon as its first connection is published.
-                    var readySpreadPool = spreadPool.Where(x => x.LiveConnections > 0).ToList();
-                    if (readySpreadPool.Count > 0)
-                    {
-                        var spreadOrdered = OrderPrepSpreadProviders(readySpreadPool, pool);
-                        reserved = spreadOrdered[0];
-                        reserved.ReservePending();
-                        return spreadOrdered;
-                    }
-                }
+                var orderedPrep = OrderPrepSpreadProviders(spread, pool);
+                reserved = orderedPrep[0];
+                reserved.ReservePending();
+                return orderedPrep;
             }
 
             // Prefer capacity that exists now over waiting on a nominally
@@ -1773,7 +1774,10 @@ public class MultiProviderNntpClient(
                     .Where(x => !_statTrust.IsStatUntrusted(x.Host))
                     .ToList();
                 if (trustedPreferred.Count > 0) preferredCandidates = trustedPreferred;
-                var preferred = PreferLiveStatProviders(preferredCandidates)
+                // Backup probes normally release their idle sockets. Allow all
+                // proven pools to grow, even after the first one reconnects.
+                var preferred = (plan.HasPromotedBackups
+                        ? preferredCandidates : PreferLiveStatProviders(preferredCandidates))
                     .OrderBy(plan.SelectionScore)
                     .ThenBy(plan.ProbeRank)
                     .ThenBy(provider => EffectivePriority(provider, priority))
@@ -1887,6 +1891,8 @@ public class MultiProviderNntpClient(
                 var priority = cancellationToken.GetContext<DownloadPriorityContext>()?.Priority
                                ?? SemaphorePriority.Low;
                 var backgroundScan = BackupRecoveryCoordinator.IsScopeActive;
+                int Tier(MultiConnectionNntpClient provider) =>
+                    plan?.IsPromotedBackup(provider) == true ? -1 : GetStatFallbackTier(provider, backgroundScan);
                 IEnumerable<MultiConnectionNntpClient> ordered = candidates;
                 if (plan is not null)
                 {
@@ -1895,7 +1901,7 @@ public class MultiProviderNntpClient(
                     // same pool admission guard as primary lane selection.
                     ordered = candidates
                         .Where(provider => !plan.IsQuarantined(provider))
-                        .OrderBy(provider => GetStatFallbackTier(provider, backgroundScan))
+                        .OrderBy(Tier)
                         .ThenByDescending(plan.Coverage)
                         .ThenBy(plan.SelectionScore)
                         .ThenBy(plan.ProbeRank)
@@ -1911,11 +1917,11 @@ public class MultiProviderNntpClient(
                     // coverage tier and wait for it. Falling through to another
                     // partial provider both duplicates likely misses and can
                     // turn saturation into unnecessary provider chains.
-                    var bestTier = GetStatFallbackTier(orderedList[0], backgroundScan);
+                    var bestTier = Tier(orderedList[0]);
                     var bestCoverage = plan.Coverage(orderedList[0]);
                     orderedList = orderedList
                         .TakeWhile(provider =>
-                            GetStatFallbackTier(provider, backgroundScan) == bestTier &&
+                            Tier(provider) == bestTier &&
                             Math.Abs(plan.Coverage(provider) - bestCoverage) < 0.000001)
                         .ToList();
                 }
@@ -2163,6 +2169,32 @@ public class MultiProviderNntpClient(
         return coverage >= PartialStatMinimumCoverage;
     }
 
+    private static bool IsBackgroundHealthCheck =>
+        BackgroundHealthBudget.Current is not null || BackupRecoveryCoordinator.IsScopeActive;
+
+    // Promote only on positive evidence for this release. Timeouts, partial
+    // primary coverage and library scans keep the ordinary fallback order.
+    private IEnumerable<MultiConnectionNntpClient> ProvenBackups(
+        IReadOnlyCollection<BulkStatProbe> probes, int primaryCount)
+    {
+        if (IsBackgroundHealthCheck || primaryCount == 0 || probes.Count(p => IsPrimaryStatProvider(p.Provider) &&
+                p.Success && p.Received >= BulkStatCanarySize && p.Missing == p.Received) != primaryCount)
+            return [];
+
+        // A gap-only probe may have been asked for just 31 of 128 positions.
+        // Judge coverage on actual replies, with at least a canary of hits.
+        // This selects workers only. Verification still uses per-ID evidence.
+        var eligible = probes.Where(p => p.Provider.ProviderType == ProviderType.BackupOnly &&
+                p.Success && p.Found >= BulkStatCanarySize && !p.Provider.IsTripped &&
+                !_statTrust.IsStatUntrusted(p.Provider.Host))
+            .OrderBy(p => p.ElapsedMs)
+            .ToArray();
+        var complete = eligible.Where(p => p.Found == p.Received).ToArray();
+        return complete.Length > 0
+            ? complete.Select(p => p.Provider)
+            : eligible.Where(p => IsPartialStatProviderEligible(p.Found, p.Received)).Select(p => p.Provider);
+    }
+
     private HashSet<MultiConnectionNntpClient> SelectPreferredStatProviders(
         IEnumerable<BulkStatProbe> probes)
     {
@@ -2285,6 +2317,7 @@ public class MultiProviderNntpClient(
         }
 
         public object Owner { get; }
+        public int RecoveryLaneLimit { get; init; } = 1;
         public IReadOnlyCollection<MultiConnectionNntpClient> EligibleProviders => _bits.Keys;
 
         public void RecordMissing(string segmentId, MultiConnectionNntpClient provider)
@@ -2498,7 +2531,7 @@ public class MultiProviderNntpClient(
         // missing when every provider in this snapshot answered "missing".
         var previousCollector = VerdictCollectorContext.Value;
         VerdictCollectorContext.Value = new StatVerdictCollector(
-            this, SelectStatEligibleProviders(cancellationToken));
+            this, SelectStatEligibleProviders(cancellationToken)) { RecoveryLaneLimit = fallbackConcurrency };
         try
         {
             return await CheckAllSegmentsPipelinedWithCollectorAsync(
@@ -2522,7 +2555,7 @@ public class MultiProviderNntpClient(
         HealthConnectionAllocationMode connectionAllocationMode,
         Action? onCanaryPassed = null)
     {
-        if ((segmentIds.Count < BulkStatProbeThreshold && reusablePlan?.PromotedBackup is null) || fallbackConcurrency <= 1)
+        if ((segmentIds.Count < BulkStatProbeThreshold && reusablePlan?.HasPromotedBackups != true) || fallbackConcurrency <= 1)
         {
             await base.CheckAllSegmentsPipelinedAsync(
                 segmentIds, depth, fallbackConcurrency, progress, cancellationToken).ConfigureAwait(false);
@@ -2593,8 +2626,9 @@ public class MultiProviderNntpClient(
                     laneAdmission.Target,
                     laneAdmission.PreferredLive,
                     HealthLaneGrowthHeadroom);
-                if (SampledStreamHealth.Value)
-                    qualification.Plan.SampleTail = new SampleTail(remaining.Length);
+                if (!IsBackgroundHealthCheck &&
+                    connectionAllocationMode == HealthConnectionAllocationMode.ManageBulkHealth)
+                    qualification.Plan.EnableTailRetries(remaining.Length);
                 var remainingProgress = progress is null ? null : new OffsetProgress(progress, verifiedCount);
                 await base.CheckAllSegmentsPipelinedAsync(
                     remaining, depth, fallbackConcurrency, remainingProgress, cancellationToken).ConfigureAwait(false);
@@ -2713,10 +2747,11 @@ public class MultiProviderNntpClient(
         }
         if (probeCandidates.Count == 0)
             return BulkStatQualification.None;
-        var sampledFallback = allowSingleProviderCanary && SampledQueueHealth.Value > 0 &&
-                              candidates.Any(p => p.ProviderType == ProviderType.BackupOnly);
+        var canPromote = !IsBackgroundHealthCheck &&
+                         candidates.Any(p => p.ProviderType == ProviderType.BackupOnly);
+        var sampledFallback = canPromote && allowSingleProviderCanary && SampledQueueHealth.Value > 0;
         var singleHealthy = probeCandidates.Count == 1 && !probeCandidates[0].IsTripped;
-        if (singleHealthy && !sampledFallback)
+        if (singleHealthy && !canPromote)
         {
             if (!allowSingleProviderCanary)
                 return BulkStatQualification.None;
@@ -2759,7 +2794,7 @@ public class MultiProviderNntpClient(
         // aborting pipelined sockets mid-batch.
         // Preserve the single-primary fast path's parallelism even when
         // there are no warm sockets to start with.
-        var growCanary = sampledFallback && singleHealthy;
+        var growCanary = canPromote && singleHealthy;
         var canaryLanes = growCanary
             ? QualificationCapacity(probeCandidates[0], Math.Min(capacityTarget, BulkStatCanaryLaneLimit))
             : BulkStatCanaryLaneLimit;
@@ -2785,12 +2820,15 @@ public class MultiProviderNntpClient(
             }
         }
 
+        // Do not cancel the second carrier while full admission still needs it.
+        var requiredBackups = sampledFallback || singleHealthy ? 1 : 2;
         var backupCanaryByProvider = new Dictionary<MultiConnectionNntpClient, BulkStatProbe>();
         var canaryCoverage = GetAggregateCoverage(canaryProbes, canarySample.Length);
         if (canaryCoverage < canarySample.Length)
         {
             var backupCanaryProbes = await ProbeBackupCanaryGapsAsync(
-                    candidates, canaryProbes, canarySample, depth, capacityTarget, cancellationToken)
+                    candidates, canaryProbes, canarySample, depth, capacityTarget,
+                    canaryCoverage == 0 ? requiredBackups : 1, cancellationToken)
                 .ConfigureAwait(false);
             foreach (var backupProbe in backupCanaryProbes)
             {
@@ -2829,34 +2867,39 @@ public class MultiProviderNntpClient(
             }
         }
 
-        // Wave 1 passed (8/8 collective coverage). Allow callers to launch
-        // background health connection prewarm now that the release is viable.
-        onCanaryPassed?.Invoke();
-
-        if (sampledFallback)
+        if (canPromote && (allowSingleProviderCanary || singleHealthy))
         {
-            // Only switch the rest of this NZB on a clean sweep. A timeout,
-            // partial backbone or untrusted backup cannot earn promotion.
-            var backup = canaryProbes.Count(p => IsPrimaryStatProvider(p.Provider) &&
-                p.Success && p.Missing == canarySample.Length) == probeCandidates.Count
-                ? backupCanaryByProvider.Values
-                    .Where(p => p.Success && p.Found == canarySample.Length &&
-                        !p.Provider.IsTripped && !_statTrust.IsStatUntrusted(p.Provider.Host))
-                    .OrderBy(p => p.ElapsedMs)
-                    .FirstOrDefault()
-                : null;
-            if (backup is not null || singleHealthy)
+            // Two complete backups can share the bulk pass immediately. Only
+            // the actual canary IDs are verified here, even for full imports.
+            var backups = ProvenBackups(canaryProbes, probeCandidates.Count).ToArray();
+            if (singleHealthy || backups.Length >= requiredBackups)
             {
-                var canaryPlan = backup is null ? null :
-                    new BulkStatPlan(this, canaryProbes, [backup.Provider]);
+                var healthy = backups.Where(p => !RecentlyFaulted(p)).ToArray();
+                var eligible = healthy.Length > 0 ? healthy : backups;
+                var promoted = eligible.Length > 1
+                    ? _statCoverage.FirstTryTier(eligible, p => p.Host).ToHashSet()
+                    : eligible.ToHashSet();
+                // Publish before the callback releases prep. Only move unmetered
+                // backups ahead when every primary actually answered and missed.
+                if (promoted.Count > 0 && cancellationToken.GetContext<PrepProviderHints>() is { } hints &&
+                    candidates.Count(IsPrimaryStatProvider) == probeCandidates.Count)
+                    hints.Preferred = promoted.Where(p => p.ByteLimit is null or <= 0).ToHashSet();
+                onCanaryPassed?.Invoke();
+                BulkStatPlan? canaryPlan = null;
+                if (promoted.Count > 0 || !sampledFallback)
+                    canaryPlan = new BulkStatPlan(this, canaryProbes,
+                        promoted.Count > 0 ? promoted : SelectPreferredStatProviders(canaryProbes));
                 foreach (var probe in canaryProbes) LogBulkStatProbe(probe, canarySample.Length);
                 Log.Information(
-                    "health-stat sampled canary verified={Verified} promotedBackup={Provider} ms={ElapsedMs}",
-                    canarySample.Length, backup?.Provider.Host ?? "none", qualificationTimer.ElapsedMilliseconds);
+                    "health-stat canary verified={Verified} promotedBackups={Providers} ms={ElapsedMs}",
+                    canarySample.Length, string.Join(',', promoted.Select(p => p.Host)),
+                    qualificationTimer.ElapsedMilliseconds);
                 return new BulkStatQualification(canaryPlan,
-                    canaryPositions.Select(i => sampleIndexes[i]).ToHashSet(), CanaryOnly: true);
+                    canaryPositions.Select(i => sampleIndexes[i]).ToHashSet(), CanaryOnly: allowSingleProviderCanary);
             }
         }
+
+        onCanaryPassed?.Invoke();
 
         // Wave 2: probe the remaining 120 articles on providers that had canary
         // coverage (or are still finishing Wave 1). Providers that cleanly
@@ -2981,7 +3024,8 @@ public class MultiProviderNntpClient(
         }
 
         var bestCoverage = probes.Count == 0 ? 0 : probes.Max(x => x.Found);
-        var preferred = SelectPreferredStatProviders(successful);
+        var preferred = ProvenBackups(probes, probeCandidates.Count).ToHashSet();
+        if (preferred.Count == 0) preferred = SelectPreferredStatProviders(successful);
         var plan = new BulkStatPlan(this, probes, preferred);
         plan.ObserveLateProbes(pendingProbes, sample.Length, cancellationToken);
 
@@ -3023,6 +3067,7 @@ public class MultiProviderNntpClient(
         string[] sample,
         int depth,
         int capacityTarget,
+        int requiredBackups,
         CancellationToken cancellationToken)
     {
         var backups = candidates.Where(p => p.ProviderType == ProviderType.BackupOnly).ToArray();
@@ -3034,19 +3079,73 @@ public class MultiProviderNntpClient(
         // without waiting for the rest of the batch. Silence is never a miss.
         var started = Stopwatch.GetTimestamp();
         var position = gaps[0];
-        var first = await ProbeAsync([sample[position]]).ConfigureAwait(false);
-        for (var i = 0; i < first.Length; i++)
-            first[i] = ExpandPositionProbe(first[i], sample.Length, [position]);
-        if (gaps.Length == 1) return first;
+        var remaining = gaps[1..];
+        var rest = remaining.Select(i => sample[i]).ToArray();
+        var race = !IsBackgroundHealthCheck && backups.Length > 1;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var firstHit = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var outstanding = backups.Length;
+        var winners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        if (first.All(probe => probe.Found == 0))
+        async Task<BulkStatProbe?> ProbeAsync(MultiConnectionNntpClient provider)
+        {
+            try
+            {
+                BulkStatProbe head;
+                try
+                {
+                    head = await ProbeBackupStatProviderAsync(provider, [sample[position]], depth,
+                        capacityTarget, null, stop.Token, race).ConfigureAwait(false);
+                    if (head.Found > 0) firstHit.TrySetResult(true);
+                }
+                finally
+                {
+                    if (Interlocked.Decrement(ref outstanding) == 0) firstHit.TrySetResult(false);
+                }
+
+                var result = ExpandPositionProbe(head, sample.Length, [position]);
+                if (remaining.Length > 0 && await firstHit.Task.ConfigureAwait(false))
+                {
+                    var tail = await ProbeBackupStatProviderAsync(provider, rest, depth,
+                        capacityTarget, result, stop.Token, race).ConfigureAwait(false);
+                    result = MergePositionProbe(result, tail, remaining);
+                }
+
+                // A complete, trusted result is sufficient evidence. Give a
+                // second carrier time to join, then drain any redundant probes.
+                if (race && result.Success && result.Found == gaps.Length &&
+                    !provider.IsTripped && !_statTrust.IsStatUntrusted(provider.Host))
+                {
+                    lock (winners)
+                    {
+                        if (winners.Add(provider.Host))
+                        {
+                            if (winners.Count == 1 && requiredBackups == 1) stop.CancelAfter(BackupPeerJoinWindow);
+                            else if (winners.Count == 2) stop.CancelAfter(BulkStatProbeJoinWindow);
+                        }
+                    }
+                }
+                return result;
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                return null;
+            }
+        }
+
+        var results = await Task.WhenAll(backups.Select(ProbeAsync)).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        var completed = results.OfType<BulkStatProbe>().ToArray();
+        if (gaps.Length == 1) return completed;
+
+        if (completed.All(probe => probe.Found == 0))
         {
             // The first gap is still uncovered after the bounded retry. Project
             // just that position so an unavailable provider stays unverifiable
             // and unrequested articles never count as misses.
             foreach (var probe in primaryProbes) LogBulkStatProbe(probe, sample.Length);
-            foreach (var probe in first) LogBulkStatProbe(probe, 1);
-            var allProbes = primaryProbes.Concat(first).ToArray();
+            foreach (var probe in completed) LogBulkStatProbe(probe, 1);
+            var allProbes = primaryProbes.Concat(completed).ToArray();
             var answers = allProbes.Select(probe => probe with
             {
                 Answered = [probe.Answered[position]],
@@ -3060,15 +3159,7 @@ public class MultiProviderNntpClient(
             ThrowQualificationFailure(candidates, answers, [sample[position]], 0);
         }
 
-        var remaining = gaps[1..];
-        var rest = await ProbeAsync(remaining.Select(i => sample[i]).ToArray(), first).ConfigureAwait(false);
-        for (var i = 0; i < first.Length; i++)
-            first[i] = MergePositionProbe(first[i], rest[i], remaining);
-        return first;
-
-        Task<BulkStatProbe[]> ProbeAsync(string[] ids, BulkStatProbe[]? prior = null) =>
-            Task.WhenAll(backups.Select((provider, index) =>
-                ProbeBackupStatProviderAsync(provider, ids, depth, capacityTarget, prior?[index], cancellationToken)));
+        return completed;
     }
 
     private async Task ProbeSkippedPrimariesForGapsAsync(
@@ -3384,7 +3475,8 @@ public class MultiProviderNntpClient(
         int fallbackDepth,
         int capacityTarget,
         BulkStatProbe? prior,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool racingCanary = false)
     {
         var spread = segmentIds.Count > BulkStatCanarySize || prior is { ElapsedMs: >= SlowStatCanaryMs };
         var lanes = SampledQueueHealth.Value > 0 && prior is { Found: > 0 }
@@ -3393,18 +3485,19 @@ public class MultiProviderNntpClient(
                 ? QualificationCapacity(provider, Math.Min(capacityTarget, HealthRecoveryConnectionReserve))
                 : 1;
         return ProbeStatProviderOnceAsync(provider, segmentIds, fallbackDepth, provider.IsTripped,
-            lanes, cancellationToken, allowGrowth: true);
+            lanes, cancellationToken, allowGrowth: true, racingCanary: racingCanary);
     }
 
     private async Task<BulkStatProbe> ProbeBackupLaneAsync(
         MultiConnectionNntpClient provider,
         IReadOnlyList<string> segmentIds,
         int fallbackDepth,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool racingCanary)
     {
         // Admission uses the pool's ordinary low-priority limits and leaves
         // authenticated sockets available for the ensuing sample and playback.
-        using var lease = SampledQueueHealth.Value > 0
+        using var lease = racingCanary || SampledQueueHealth.Value > 0
             ? null
             : await _backupRecovery.EnterAsync(provider, cancellationToken).ConfigureAwait(false);
         var first = await ProbeStatProviderLaneAsync(
@@ -3507,13 +3600,12 @@ public class MultiProviderNntpClient(
         bool recoveryProbe,
         int laneLimit,
         CancellationToken cancellationToken,
-        bool allowGrowth = false)
+        bool allowGrowth = false,
+        bool racingCanary = false)
     {
-        // Outside sampled queue checks each backup lane owns its own
-        // recovery lease, including retries.
         Task<BulkStatProbe> ProbeLaneAsync(IReadOnlyList<string> ids) =>
             provider.ProviderType == ProviderType.BackupOnly
-                ? ProbeBackupLaneAsync(provider, ids, fallbackDepth, cancellationToken)
+                ? ProbeBackupLaneAsync(provider, ids, fallbackDepth, cancellationToken, racingCanary)
                 : ProbeStatProviderLaneAsync(provider, ids, fallbackDepth, recoveryProbe, cancellationToken);
 
         var laneCount = recoveryProbe ? 1 : Math.Min(laneLimit, segmentIds.Count);
@@ -3697,7 +3789,6 @@ public class MultiProviderNntpClient(
             var results = await ResolvePipelinedStatBatchAsync(
                 chunk, orderedProviders, selection.TakeReservation(), depth,
                 plan, collector, cancellationToken).ConfigureAwait(false);
-            plan?.SampleTail?.Complete(chunk.Count);
             foreach (var result in results)
                 yield return result;
 
@@ -3840,11 +3931,12 @@ public class MultiProviderNntpClient(
         var plan = BulkStatPlanContext.Value;
         if (plan is not null && !ReferenceEquals(plan.Owner, this)) plan = null;
 
+        var uniqueIds = segmentIds.Distinct(StringComparer.Ordinal).ToArray();
         var candidates = collector.EligibleProviders
             .Where(provider => !IsOverLimit(provider))
             .Select(provider => (
                 Provider: provider,
-                Targets: segmentIds
+                Targets: uniqueIds
                     .Where(segmentId => !collector.HasAnsweredMissing(provider, segmentId))
                     .ToArray()))
             .Where(candidate => candidate.Targets.Length > 0)
@@ -3861,6 +3953,7 @@ public class MultiProviderNntpClient(
             new QueueRecoveryNotice("health", segmentIds.Count));
 
         var foundSegments = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        var outstanding = uniqueIds.Length;
         var unavailableProviders = new ConcurrentDictionary<string, byte>();
         using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budgetCts.CancelAfter(recoveryBudget);
@@ -3911,7 +4004,21 @@ public class MultiProviderNntpClient(
                     : TimeSpan.Zero;
                 waveCts.CancelAfter(waveBudget);
             }
-            var waveToken = waveCts?.Token ?? budgetCts.Token;
+            using var coverageCts = CancellationTokenSource.CreateLinkedTokenSource(
+                waveCts?.Token ?? budgetCts.Token);
+            var waveToken = coverageCts.Token;
+            var laneShare = backgroundScan || healthBudget is not null
+                ? 1 : Math.Max(1, collector.RecoveryLaneLimit / waveCandidates.Count);
+
+            // Count each ID once even if several providers reply together.
+            // Only positive replies can end a wave early. Await all readers
+            // below so the pool can retire interrupted pipelines before return.
+            void RecordHit(string id)
+            {
+                if (foundSegments.TryAdd(id, 0) && Interlocked.Decrement(ref outstanding) == 0 &&
+                    waveCandidates.Count > 1)
+                    coverageCts.Cancel();
+            }
 
             await Task.WhenAll(waveCandidates.Select(async candidate =>
             {
@@ -3939,7 +4046,7 @@ public class MultiProviderNntpClient(
                     var providerDepth = ResolveHealthDepth(provider, depth);
                     var recoveryConcurrency = healthBudget is not null
                         ? 1
-                        : ResolveRecoveryConcurrency(provider, targets.Length);
+                        : ResolveRecoveryConcurrency(provider, targets.Length, laneShare);
                     var recoveryBatches = PartitionRecoveryTargets(targets, recoveryConcurrency);
                     recoveryConnections = recoveryBatches.Count;
                     attemptTimer = Stopwatch.StartNew();
@@ -4025,7 +4132,7 @@ public class MultiProviderNntpClient(
 
                                 if (result.Exists)
                                 {
-                                    foundSegments.TryAdd(result.SegmentId, 0);
+                                    RecordHit(result.SegmentId);
                                     (batchFoundIds ??= new()).Add(result.SegmentId);
                                     Interlocked.Increment(ref found);
                                 }
@@ -4056,7 +4163,7 @@ public class MultiProviderNntpClient(
                                     .ConfigureAwait(false);
                                 if (GetStatArticleExists(response))
                                 {
-                                    foundSegments.TryAdd(segmentId, 0);
+                                    RecordHit(segmentId);
                                     (seqFoundIds ??= new()).Add(segmentId);
                                     Interlocked.Increment(ref found);
                                 }
@@ -4082,6 +4189,10 @@ public class MultiProviderNntpClient(
                 {
                     callerCancelled = true;
                     throw;
+                }
+                catch (OperationCanceledException) when (Volatile.Read(ref outstanding) == 0)
+                {
+                    // A peer covered the last gap. This is not a provider failure.
                 }
                 catch (OperationCanceledException)
                 {
@@ -4121,6 +4232,7 @@ public class MultiProviderNntpClient(
                     }
                 }
             })).ConfigureAwait(false);
+            if (outstanding == 0) break;
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -4165,17 +4277,17 @@ public class MultiProviderNntpClient(
 
     private int ResolveRecoveryConcurrency(
         MultiConnectionNntpClient provider,
-        int targetCount)
+        int targetCount,
+        int laneShare)
     {
         if (targetCount <= 1 || provider.IsTripped) return 1;
         if (provider.ProviderType == ProviderType.BackupOnly)
         {
             // Mixed coverage can still leave hundreds of gaps. Spread those
             // over spare sockets without opening a connection per article.
-            var lanes = SampledQueueHealth.Value;
-            if (lanes <= 1) return 1;
+            if (laneShare <= 1) return 1;
             var demand = (targetCount + BulkStatCanarySize - 1) / BulkStatCanarySize;
-            return QualificationCapacity(provider, Math.Min(lanes, demand));
+            return QualificationCapacity(provider, Math.Min(laneShare, demand));
         }
 
         var usefulConnections = (targetCount + HealthRecoverySegmentsPerConnection - 1) /
@@ -4207,46 +4319,46 @@ public class MultiProviderNntpClient(
         return result;
     }
 
-    // Arm only after the sampled check has at most four outstanding articles.
-    // This bounds duplicate traffic even if every lane stalls simultaneously.
-    private sealed class SampleTail
+    // Count confirmed IDs as responses arrive. A stalled batch may already
+    // have delivered most of its results before the transport stops replying.
+    private sealed class StatTail(int count, int threshold)
     {
-        private const int TailSize = 4;
-        private int _remaining;
-        private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public Task Ready => _ready.Task;
+        private int _remaining = count;
+        private readonly TaskCompletionSource? _ready = count <= threshold
+            ? null : new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task Ready => _ready?.Task ?? Task.CompletedTask;
 
-        public SampleTail(int count)
+        public void RecordHit()
         {
-            _remaining = count;
-            if (count <= TailSize) _ready.TrySetResult();
-        }
-
-        public void Complete(int count)
-        {
-            if (Interlocked.Add(ref _remaining, -count) <= TailSize) _ready.TrySetResult();
+            if (Interlocked.Decrement(ref _remaining) == threshold) _ready?.TrySetResult();
         }
     }
 
-    private async Task<PipelinedStatResult?> TrySampleTailAsync(
-        SampleTail tail, BulkStatPlan plan, MultiConnectionNntpClient primary,
+    private async Task<PipelinedStatResult?[]?> TryStatTailAsync(
+        StatTail tail, BulkStatPlan plan, MultiConnectionNntpClient primary,
+        PipelinedStatResult?[] original,
         IReadOnlyList<MultiConnectionNntpClient> peers, string[] batch, int depth,
         ContextualCancellationTokenSource primaryAttempt, CancellationToken ct)
     {
         try
         {
             // Nearly every primary finishes before the tail. Avoid throwing a
-            // cancellation exception per successful singleton in the common case.
+            // cancellation exception per successful batch in the common case.
             await tail.Ready.WaitAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             if (ct.IsCancellationRequested) return null;
             await Task.Delay(TimeSpan.FromMilliseconds(500), ct).ConfigureAwait(false);
+            var pending = new List<int>();
+            for (var i = 0; i < original.Length; i++)
+                if (Volatile.Read(ref original[i]) is not { Exists: true }) pending.Add(i);
+            if (pending.Count == 0) return null;
+
             PipelinedStatProviderReservation reservation;
             lock (_selectLock)
             {
                 ct.ThrowIfCancellationRequested();
                 var peer = peers.FirstOrDefault(p =>
                     !string.Equals(p.Host, primary.Host, StringComparison.OrdinalIgnoreCase) &&
-                    IsPrimaryStatProvider(p) && plan.IsPreferred(p) && !plan.IsQuarantined(p) &&
+                    plan.IsPreferred(p) && !plan.IsQuarantined(p) &&
                     !p.IsTripped && !IsOverLimit(p) && !_statTrust.IsStatUntrusted(p.Host) &&
                     p.IdleConnections > 0 && plan.TryReserveLane(p));
                 if (peer is null) return null;
@@ -4257,21 +4369,26 @@ public class MultiProviderNntpClient(
             // Reuse normal transport limits, response validation and lane accounting.
             // No verdict collector: a speculative miss must never decide absence or
             // interfere with the original provider walk.
-            var resolved = new PipelinedStatResult?[1];
-            var state = await RunPipelinedStatProviderPassAsync(
+            var hits = new PipelinedStatResult?[batch.Length];
+            await RunPipelinedStatProviderPassAsync(
                 batch, [reservation.Provider], reservation, depth, plan, null,
-                resolved, [0], ct).ConfigureAwait(false);
-            if (!state.AnyCompletedAttempt || resolved[0] is not { Exists: true } hit) return null;
+                hits, pending, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
-            await primaryAttempt.CancelAsync().ConfigureAwait(false);
-            Log.Information("health-stat tail-retry primary={Primary} peer={Peer} found=True",
-                primary.Host, reservation.Provider.Host);
-            return hit;
+            // A partial reply can help the normal fallback walk, but only
+            // complete positive evidence may interrupt the original request.
+            if (pending.All(i => hits[i] is { Exists: true } ||
+                                 Volatile.Read(ref original[i]) is { Exists: true }))
+            {
+                await primaryAttempt.CancelAsync().ConfigureAwait(false);
+                Log.Information("health-stat tail-retry primary={Primary} peer={Peer} articles={Articles}",
+                    primary.Host, reservation.Provider.Host, pending.Count);
+            }
+            return hits;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { return null; }
         catch (Exception e)
         {
-            Log.Debug(e, "Speculative sampled STAT failed; keeping the original request.");
+            Log.Debug(e, "Speculative tail STAT failed; keeping the original request.");
             return null;
         }
     }
@@ -4373,17 +4490,16 @@ public class MultiProviderNntpClient(
             var stopwatch = Stopwatch.StartNew();
             IDisposable? recoveryLease = null;
             var gateSkipped = false;
-            using var hedgeCts = firstTry && batch.Length == 1 && !isLastProvider &&
-                                 IsPrimaryStatProvider(provider) && collector is not null &&
-                                 plan?.SampleTail is not null
+            using var hedgeCts = firstTry && !isLastProvider && collector is not null &&
+                                 plan?.Tail is not null && plan.IsPreferred(provider)
                 ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
                 : null;
-            var hedge = hedgeCts is null ? null : TrySampleTailAsync(
-                plan!.SampleTail!, plan, provider, remainingProviders, batch, fallbackDepth, attemptCts, hedgeCts.Token);
+            var hedge = hedgeCts is null ? null : TryStatTailAsync(
+                plan!.Tail!, plan, provider, resolved, remainingProviders, batch, fallbackDepth, attemptCts, hedgeCts.Token);
             try
             {
                 if (provider.ProviderType == ProviderType.BackupOnly &&
-                    !ReferenceEquals(plan?.PromotedBackup, provider))
+                    plan?.IsPromotedBackup(provider) != true)
                 {
                     // Health lanes use BackupOnly immediately only when an
                     // authenticated idle socket is actually available and has
@@ -4424,9 +4540,10 @@ public class MultiProviderNntpClient(
                         throw new InvalidDataException(
                             $"Provider {provider.Host} returned an out-of-order pipelined STAT response.");
 
-                    resolved[resultIndex] = result;
+                    Volatile.Write(ref resolved[resultIndex], result);
                     if (result.Exists)
                     {
+                        if (collector is not null) plan?.Tail?.RecordHit();
                         found++;
                         (batchFoundIds ??= new()).Add(expectedSegmentId);
                     }
@@ -4486,9 +4603,9 @@ public class MultiProviderNntpClient(
             catch (OperationCanceledException) when (hedge is not null &&
                 !cancellationToken.IsCancellationRequested && attemptCts.Token.IsCancellationRequested)
             {
-                // A peer confirmed the article. Collect the result after both
-                // operations finish, even when the primary raced cancellation.
-                stillPending.Add(attempted[0]);
+                // Merge confirmed peer replies only after both attempts stop.
+                for (var i = received; i < attempted.Count; i++)
+                    stillPending.Add(attempted[i]);
             }
             catch (OperationCanceledException e) when (
                 !cancellationToken.IsCancellationRequested && attemptCts.Token.IsCancellationRequested)
@@ -4521,11 +4638,12 @@ public class MultiProviderNntpClient(
                 if (hedge is not null)
                 {
                     hedgeCts!.Cancel();
-                    if (await hedge.ConfigureAwait(false) is { } hit)
+                    if (await hedge.ConfigureAwait(false) is { } hits)
                     {
-                        resolved[attempted[0]] = hit;
-                        stillPending.Clear();
-                        anyCompletedAttempt = true;
+                        foreach (var index in stillPending)
+                            if (hits[index] is { Exists: true } hit) resolved[index] = hit;
+                        stillPending.RemoveAll(i => resolved[i] is { Exists: true });
+                        if (stillPending.Count == 0) anyCompletedAttempt = true;
                     }
                 }
                 recoveryLease?.Dispose();
@@ -5165,8 +5283,23 @@ public class MultiProviderNntpClient(
 
     private sealed class BulkStatPlan
     {
-        public SampleTail? SampleTail { get; set; }
-        public MultiConnectionNntpClient? PromotedBackup { get; }
+        public StatTail? Tail { get; private set; }
+
+        public void EnableTailRetries(int count)
+        {
+            lock (_preferred)
+            {
+                if (_preferred.Count < 2) return;
+                // Keep the four-article stream allowance. Bound larger checks
+                // to the final one percent and at most one probe's worth of IDs.
+                Tail = new StatTail(count, SampledStreamHealth.Value
+                    ? 4 : Math.Clamp(count / 100, 1, BulkStatProbeSize));
+            }
+        }
+
+        public bool HasPromotedBackups { get; }
+        public bool IsPromotedBackup(MultiConnectionNntpClient provider) =>
+            HasPromotedBackups && provider.ProviderType == ProviderType.BackupOnly && IsPreferred(provider);
         private readonly ConcurrentDictionary<MultiConnectionNntpClient, BulkStatProbe> _probes;
         private Dictionary<MultiConnectionNntpClient, int> _probeRanks;
         private readonly HashSet<MultiConnectionNntpClient> _preferred;
@@ -5191,7 +5324,7 @@ public class MultiProviderNntpClient(
             _probes = new ConcurrentDictionary<MultiConnectionNntpClient, BulkStatProbe>(
                 probes.ToDictionary(x => x.Provider));
             _preferred = new HashSet<MultiConnectionNntpClient>(preferred);
-            PromotedBackup = preferred.SingleOrDefault(p => p.ProviderType == ProviderType.BackupOnly);
+            HasPromotedBackups = preferred.Any(p => p.ProviderType == ProviderType.BackupOnly);
             // A provider whose qualification probe failed or timed out gets no
             // lane traffic. Its silence keeps segments indeterminate; the
             // coordinated recovery pass gives it one bounded chance to answer,
@@ -5388,6 +5521,10 @@ public class MultiProviderNntpClient(
             lock (_preferred) preferred = _preferred.ToArray();
             var fastestRate = preferred.Select(EffectiveRate).DefaultIfEmpty(1).Max();
             var speedWeight = Math.Clamp(rate / Math.Max(1, fastestRate), 0.01, 1);
+            // A handful of cold canary replies is a noisy throughput estimate.
+            if (HasPromotedBackups && _probes.TryGetValue(provider, out var probe) &&
+                probe.Received <= BulkStatCanarySize)
+                speedWeight = Math.Max(speedWeight, 0.5);
             // Partial coverage still contributes useful parallel work, but its
             // misses create a second pass on a complete peer. Include that cost
             // so a fast partial sample supplements rather than overwhelms the
@@ -5449,6 +5586,9 @@ public class MultiProviderNntpClient(
             var stats = _attempts.GetOrAdd(provider, static _ => new BulkStatAttemptStats());
             stats.Record(attempted, received, found, missing, elapsedMs, failed, providerFaulted);
 
+            if (failed && providerFaulted && IsPromotedBackup(provider))
+                Owner._lastBackupFault[provider] = Stopwatch.GetTimestamp();
+
             if (failed && !providerFaulted && received > 0)
             {
                 var backoff = _laneBackoffs.GetOrAdd(
@@ -5505,7 +5645,7 @@ public class MultiProviderNntpClient(
                 provider.LiveConnections,
                 provider.LowPriorityConnectionLimit,
                 backoffLimit,
-                ReferenceEquals(provider, PromotedBackup) && Owner.ConnectionBudget is not { PlaybackCreationWaiters: > 0 }
+                IsPromotedBackup(provider) && Owner.ConnectionBudget is not { PlaybackCreationWaiters: > 0 }
                     ? HealthLaneGrowthHeadroom
                     : HealthProviderLaneGrowthHeadroom);
         }
@@ -5617,7 +5757,7 @@ public class MultiProviderNntpClient(
 
         private bool IsVisible(MultiConnectionNntpClient provider) =>
             owner.IsPrimaryStatProvider(provider) ||
-            (SampledQueueHealth.Value > 0 && provider.ProviderType == ProviderType.BackupOnly);
+            (!IsBackgroundHealthCheck && provider.ProviderType == ProviderType.BackupOnly);
 
         private void Observe()
         {
@@ -5908,7 +6048,7 @@ public class MultiProviderNntpClient(
                 : 0;
             foreach (var provider in owner.Providers
                          .Where(p => p.ProviderType == ProviderType.BackupOnly)
-                         .OrderByDescending(p => ReferenceEquals(p, plan.PromotedBackup)))
+                         .OrderByDescending(plan.IsPromotedBackup))
             {
                 var retain = (int)Math.Min(keepIdle, provider.IdleConnections);
                 if (retain == 0) provider.CloseIdleConnections();

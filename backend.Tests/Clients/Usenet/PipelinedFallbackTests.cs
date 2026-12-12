@@ -849,6 +849,53 @@ public class PipelinedFallbackTests
         Assert.Equal(0, first.PendingSelections + second.PendingSelections);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FullHealthTailRetriesOnlyUnansweredIdsOnPromotedPeer(bool complete)
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retried = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stalled = -1;
+        var cancelled = false;
+        var backups = Enumerable.Range(0, 2).Select(index => new CoveragePipelineClient(id =>
+        {
+            if (index == stalled) return true;
+            if (id == "bulk-3") retried.TrySetResult();
+            return complete || id != "bulk-2";
+        }, beforeResponse: async (id, token) =>
+        {
+            if (id != "bulk-1" || Interlocked.CompareExchange(ref stalled, index, -1) != -1) return;
+            try { await release.Task.WaitAsync(token); }
+            catch (OperationCanceledException) { cancelled = true; throw; }
+        })).ToArray();
+        var primary = new CoveragePipelineClient(_ => false);
+        var providers = backups.Select((b, i) => CreateProvider(b, ProviderType.BackupOnly, $"peer-{i}", i)).ToArray();
+        using var client = new MultiProviderNntpClient([
+            CreateProvider(primary, ProviderType.Pooled, "empty", 0), .. providers], new ProviderUsageTracker());
+        using var timeout = new CancellationTokenSource(LaneArrivalTimeout);
+        var admission = await client.QualifyHealthCheckAsync(
+            Enumerable.Range(0, 128).Select(i => $"probe-{i}").ToArray(), 4, 2, timeout.Token);
+        var ids = Enumerable.Range(0, 400).Select(i => $"bulk-{i}").ToArray();
+        var progress = new MaximumProgress();
+        var run = client.CheckAllSegmentsPipelinedAfterQualificationAsync(
+            admission, ids, 4, 2, progress, timeout.Token);
+
+        await retried.Task.WaitAsync(timeout.Token);
+        if (!complete)
+        {
+            Assert.Equal(396, progress.Maximum);
+            release.SetResult();
+        }
+        await run;
+        Assert.Equal(complete, cancelled);
+        Assert.Equal(ids.Length, progress.Maximum);
+        Assert.Equal(8, primary.Batches.Sum(b => b.Length));
+        var all = backups.SelectMany(b => b.Batches).SelectMany(b => b).Where(id => id.StartsWith("bulk-"));
+        Assert.Equal(ids.Concat(ids[1..4]).Order(), all.Order());
+        Assert.All(providers, p => Assert.Equal(0, p.ActiveConnections + p.PendingSelections));
+    }
+
     [Fact]
     public async Task CancellingSampledStreamDrainsBothOutstandingStatAttempts()
     {
@@ -1865,7 +1912,8 @@ public class PipelinedFallbackTests
         Func<string, bool> exists,
         Func<int, CancellationToken, Task>? beforeBatch = null,
         Func<int, int, Exception?>? responseFailure = null,
-        TimeSpan responseDelay = default) : NntpClient
+        TimeSpan responseDelay = default,
+        Func<string, CancellationToken, Task>? beforeResponse = null) : NntpClient
     {
         private int _batchCount;
         private int _sequentialStatCalls;
@@ -1904,6 +1952,7 @@ public class PipelinedFallbackTests
                     throw exception;
                 if (responseDelay > TimeSpan.Zero) await Task.Delay(responseDelay, cancellationToken);
                 var segmentId = segmentIds[received];
+                if (beforeResponse is not null) await beforeResponse(segmentId, cancellationToken);
                 yield return new PipelinedStatResult { SegmentId = segmentId, Exists = exists(segmentId) };
                 await Task.Yield();
             }

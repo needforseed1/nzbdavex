@@ -2,14 +2,25 @@ using System.Collections.Concurrent;
 
 namespace NzbWebDAV.Clients.Usenet.Contexts;
 
+// Published once before the queue starts first-segment reads. The provider
+// instances belong to this client, so a settings reload invalidates the hint.
+internal sealed class PrepProviderHints
+{
+    public IReadOnlySet<MultiConnectionNntpClient>? Preferred { get; set; }
+}
+
 /// <summary>
 /// Coordinates fallback ARTICLE/BODY work for one preparation run. Primary
 /// requests remain unrestricted. Each fallback hostname starts with one
 /// probation request and, after a clean response, may serve a small bounded
 /// burst without consuming every warm connection configured for that host.
 /// </summary>
-internal sealed class PrepFallbackContext(IReadOnlySet<string>? optionalArticles = null) : IDisposable
+internal sealed class PrepFallbackContext(
+    IReadOnlySet<string>? optionalArticles = null,
+    PrepProviderHints? hints = null) : IDisposable
 {
+    public bool IsPreferred(MultiConnectionNntpClient provider) => hints?.Preferred?.Contains(provider) == true;
+
     internal const int MaxConcurrentRequestsPerHost = 12;
     private static readonly TimeSpan CapacityRefreshInterval = TimeSpan.FromMilliseconds(25);
 

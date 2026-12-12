@@ -77,7 +77,7 @@ public static class FetchFirstSegmentsStep
         using var fallbackContext = new PrepFallbackContext(prepFiles
             .Where(f => f.GetSubjectFileName().EndsWith(".par2", StringComparison.OrdinalIgnoreCase))
             .Select(f => f.Segments[0].MessageId)
-            .ToHashSet(StringComparer.Ordinal));
+            .ToHashSet(StringComparer.Ordinal), cancellationToken.GetContext<PrepProviderHints>());
         prepCts.SetContext(fallbackContext);
         try
         {

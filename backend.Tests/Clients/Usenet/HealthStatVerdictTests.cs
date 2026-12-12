@@ -270,9 +270,10 @@ public class HealthStatVerdictTests
         var rescuer = new VerdictStatClient((id, _) =>
             gap && id == "s1" ? StatAnswer.Missing : StatAnswer.Found, TimeSpan.FromMilliseconds(5));
         var extra = new VerdictStatClient((id, _) => id == "s1" ? StatAnswer.Found : StatAnswer.Missing);
+        var primaries = Enumerable.Range(0, 2)
+            .Select(_ => new VerdictStatClient((_, _) => StatAnswer.Missing)).ToArray();
         using var client = CreateClient([
-            Provider(new VerdictStatClient((_, _) => StatAnswer.Missing), "primary-a"),
-            Provider(new VerdictStatClient((_, _) => StatAnswer.Missing), "primary-b"),
+            .. primaries.Select((p, i) => Provider(p, $"primary-{i}")),
             Provider(rescuer, "rescuer", ProviderType.BackupOnly, maxConnections: 12),
             Provider(extra, "extra", ProviderType.BackupOnly),
         ]);
@@ -284,6 +285,13 @@ public class HealthStatVerdictTests
         Assert.Equal(segments, result.VerifiedSegmentIds);
         Assert.Equal(4, rescuer.MaxConcurrentCalls);
         Assert.Equal(gap ? new[] { 1, 7, 1 } : new[] { 1, 7 }, extra.BatchSizes);
+
+        // Even when it missed one article, the rescuer has much stronger
+        // evidence than the zero-hit primaries or the single-gap peer.
+        await client.CheckAllSegmentsPipelinedAfterQualificationAsync(
+            result, ["bulk"], 32, 16, null, CancellationToken.None).WaitAsync(TestTimeout);
+        Assert.All(primaries, primary => Assert.Equal(8, primary.BatchSizes.Sum()));
+        Assert.Equal(129, rescuer.BatchSizes.Sum());
     }
 
     [Fact]
@@ -348,7 +356,10 @@ public class HealthStatVerdictTests
                 segments, depth: 16, fallbackConcurrency: 8, null, CancellationToken.None)
             .WaitAsync(TestTimeout);
 
-        Assert.Equal([1, 7, 30, 30, 30, 30, segments.Length - 128], backup.BatchSizes);
+        Assert.Equal(8, firstPrimary.BatchSizes.Sum());
+        Assert.Equal(8, secondPrimary.BatchSizes.Sum());
+        Assert.Equal([1, 7, 30, 30, 30, 30], backup.BatchSizes.Take(6));
+        Assert.Equal(segments.Length - 128, backup.BatchSizes.Skip(6).Sum());
     }
 
     [Fact]
@@ -378,13 +389,15 @@ public class HealthStatVerdictTests
                 segments, depth: 16, fallbackConcurrency: 8, null, CancellationToken.None)
             .WaitAsync(TestTimeout);
 
-        Assert.Equal(5, backup.Calls);
+        Assert.Equal([1, 1, 7, 120], backup.BatchSizes.Take(4));
+        Assert.Equal(segments.Length - 128, backup.BatchSizes.Skip(4).Sum());
         var snapshot = Assert.IsType<HealthCheckUsageSnapshot>(
             tracker.SnapshotHealthCheck(queueId));
         var backupStats = Assert.Single(
             snapshot.Providers, provider => provider.ProviderId == "backup");
         Assert.Equal(128, backupStats.ProbeFound);
-        Assert.Equal(1, backupStats.Batches);
+        Assert.True(backupStats.Preferred);
+        Assert.True(backupStats.Batches > 1);
         Assert.Equal(0, backupStats.Failures);
         Assert.Equal(segments.Length - 128, backupStats.Found);
         Assert.Null(tracker.SnapshotRecoveryNotice(queueId));
@@ -560,8 +573,10 @@ public class HealthStatVerdictTests
         Assert.Equal(segments.Length - 128, backupStats.Found);
         Assert.Equal(0, backupStats.Missing);
         Assert.Equal(0, backupStats.Failures);
-        Assert.Equal(1, backupStats.Batches);
-        Assert.Equal([1, 1, 7, 30, 30, 30, 30, segments.Length - 128], backup.BatchSizes);
+        Assert.True(backupStats.Preferred);
+        Assert.True(backupStats.Batches > 1);
+        Assert.Equal([1, 1, 7, 30, 30, 30, 30], backup.BatchSizes.Take(7));
+        Assert.Equal(segments.Length - 128, backup.BatchSizes.Skip(7).Sum());
         Assert.Null(tracker.SnapshotRecoveryNotice(queueId));
     }
 
@@ -986,6 +1001,208 @@ public class HealthStatVerdictTests
         Assert.Equal(9, backup.BatchSizes.Sum());
     }
 
+    [Fact]
+    public async Task SampledAdmissionPrefersReliableBackupButStillUsesPeerForGaps()
+    {
+        var reliable = new VerdictStatClient((id, _) =>
+            id == "gap" ? StatAnswer.Missing : StatAnswer.Found);
+        var patchy = new VerdictStatClient((_, _) => StatAnswer.Found);
+        using var client = CreateClient([
+            Provider(new VerdictStatClient((_, _) => StatAnswer.Missing), "primary"),
+            Provider(patchy, "patchy", ProviderType.BackupOnly),
+            Provider(reliable, "reliable", ProviderType.BackupOnly)]);
+        client.StatCoverage.Record("patchy", 300, 200);
+        client.StatCoverage.Record("reliable", 500, 0);
+        using var scope = MultiProviderNntpClient.BeginSampledQueueHealthScope(8);
+        var sample = Enumerable.Range(0, 128).Select(i => $"s{i}").ToArray();
+        var admission = await client.QualifyHealthCheckAsync(sample, 16, 8, CancellationToken.None);
+        var rest = sample.Except(admission.VerifiedSegmentIds).Append("gap").ToArray();
+
+        await client.CheckAllSegmentsPipelinedAfterQualificationAsync(
+            admission, rest, 16, 8, null, CancellationToken.None).WaitAsync(TestTimeout);
+
+        Assert.Equal(129, reliable.BatchSizes.Sum());
+        Assert.Equal(9, patchy.BatchSizes.Sum());
+    }
+
+    [Fact]
+    public async Task FullAdmissionWaitsForSecondCompleteBackupBeyondSampledJoinWindow()
+    {
+        var leader = new VerdictStatClient((_, _) => StatAnswer.Found);
+        var peer = new VerdictStatClient((_, _) => StatAnswer.Found, TimeSpan.FromMilliseconds(110));
+        using var client = new MultiProviderNntpClient([
+            Provider(new VerdictStatClient((_, _) => StatAnswer.Missing), "primary-a"),
+            Provider(new VerdictStatClient((_, _) => StatAnswer.Missing), "primary-b"),
+            Provider(leader, "leader", ProviderType.BackupOnly),
+            Provider(peer, "peer", ProviderType.BackupOnly)],
+            new ProviderUsageTracker(), bulkStatProbeTimeout: TimeSpan.FromSeconds(3));
+        var sample = Enumerable.Range(0, 128).Select(i => $"s{i}").ToArray();
+
+        var admission = await client.QualifyHealthCheckAsync(sample, 16, 8, CancellationToken.None)
+            .WaitAsync(TestTimeout);
+
+        Assert.Equal(8, admission.VerifiedSegmentIds.Count);
+        Assert.Equal(8, leader.BatchSizes.Sum());
+        Assert.Equal(8, peer.BatchSizes.Sum());
+    }
+
+    [Fact]
+    public async Task ExtendedQualificationRoutesBulkToBackupThatAnsweredEveryGap()
+    {
+        // Of 255 IDs, the 128 even IDs are sampled. Leave 31 holes outside
+        // the eight canary positions for the backup cancelled in wave one.
+        var segments = Enumerable.Range(0, 255).Select(i => $"s{i}").ToArray();
+        var gaps = Enumerable.Range(1, 32).Where(i => i != 18).Select(i => $"s{i * 2}").ToHashSet();
+        var primaries = Enumerable.Range(0, 2)
+            .Select(_ => new VerdictStatClient((_, _) => StatAnswer.Missing)).ToArray();
+        var partial = Enumerable.Range(0, 2).Select(_ => new VerdictStatClient((id, _) =>
+            gaps.Contains(id) ? StatAnswer.Missing : StatAnswer.Found)).ToArray();
+        var rescued = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var peer = new VerdictStatClient((id, call) =>
+        {
+            if (call == 1) return StatAnswer.Stall;
+            rescued.Enqueue(id);
+            return StatAnswer.Found;
+        });
+        using var client = new MultiProviderNntpClient([
+            .. primaries.Select((p, i) => Provider(p, $"primary-{i}")),
+            .. partial.Select((p, i) => Provider(p, $"partial-{i}", ProviderType.BackupOnly)),
+            Provider(peer, "peer", ProviderType.BackupOnly)],
+            new ProviderUsageTracker(), bulkStatProbeTimeout: TimeSpan.FromSeconds(3));
+
+        await client.CheckAllSegmentsPipelinedAsync(segments, 16, 8, null, CancellationToken.None)
+            .WaitAsync(TestTimeout);
+
+        Assert.All(primaries, p => Assert.Equal(8, p.BatchSizes.Sum()));
+        Assert.All(partial, p => Assert.Equal(128, p.BatchSizes.Sum()));
+        Assert.Equal(gaps.Concat(segments.Where((_, i) => i % 2 == 1)).Order(), rescued.Order());
+    }
+
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(false, 2)]
+    public async Task CompleteBackupsShareWorkAndDrainStalledCanary(bool sampled, int stallOnCall)
+    {
+        var stalled = new VerdictStatClient((_, call) =>
+            call >= stallOnCall ? StatAnswer.Stall : StatAnswer.Found);
+        var first = new VerdictStatClient((_, _) => StatAnswer.Found, TimeSpan.FromMilliseconds(1));
+        var second = new VerdictStatClient((_, _) => StatAnswer.Found, TimeSpan.FromMilliseconds(2));
+        using var client = new MultiProviderNntpClient([
+            Provider(new VerdictStatClient((_, _) => StatAnswer.Missing), "primary-a"),
+            Provider(new VerdictStatClient((_, _) => StatAnswer.Missing), "primary-b"),
+            Provider(stalled, "stalled", ProviderType.BackupOnly),
+            Provider(first, "first", ProviderType.BackupOnly),
+            Provider(second, "second", ProviderType.BackupOnly)],
+            new ProviderUsageTracker(), bulkStatProbeTimeout: TimeSpan.FromSeconds(10));
+        using var scope = sampled ? MultiProviderNntpClient.BeginSampledQueueHealthScope(8) : null;
+        var segments = Enumerable.Range(0, 512).Select(i => $"s{i}").ToArray();
+        var admission = await client.QualifyHealthCheckAsync(segments[..128], 16, 8, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(3));
+
+        Assert.Equal(8, admission.VerifiedSegmentIds.Count);
+        Assert.True(stalled.Calls >= stallOnCall);
+        Assert.Equal(0, stalled.ActiveCalls);
+        Assert.Equal(8, first.BatchSizes.Sum());
+        Assert.Equal(8, second.BatchSizes.Sum());
+
+        var rest = segments.Except(admission.VerifiedSegmentIds).ToArray();
+        await client.CheckAllSegmentsPipelinedAfterQualificationAsync(
+            admission, rest, 16, 8, null, CancellationToken.None).WaitAsync(TestTimeout);
+        Assert.True(first.BatchSizes.Sum() > 8);
+        Assert.True(second.BatchSizes.Sum() > 8);
+        Assert.Equal(rest.Length + 16, first.BatchSizes.Sum() + second.BatchSizes.Sum());
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task FullImportSharesEveryArticleOnceAcrossProvenBackups(int primaryCount)
+    {
+        var primaries = Enumerable.Range(0, primaryCount)
+            .Select(_ => new VerdictStatClient((_, _) => StatAnswer.Missing)).ToArray();
+        var hits = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var backups = Enumerable.Range(0, 5).Select(_ => new VerdictStatClient((id, _) =>
+        {
+            if (id.StartsWith("bulk-")) hits.Enqueue(id);
+            return StatAnswer.Found;
+        })).ToArray();
+        var partial = new VerdictStatClient((id, _) => id == "probe-0" ? StatAnswer.Missing : StatAnswer.Found);
+        using var client = CreateClient([
+            .. primaries.Select((p, i) => Provider(p, $"primary-{i}")),
+            .. backups.Select((b, i) => Provider(b, $"backup-{i}", ProviderType.BackupOnly)),
+            Provider(partial, "partial", ProviderType.BackupOnly)]);
+        var sample = Enumerable.Range(0, 128).Select(i => $"probe-{i}").ToArray();
+        var admission = await client.QualifyHealthCheckAsync(sample, 32, 24, CancellationToken.None);
+        Assert.NotNull(admission.State);
+        var before = backups.Select(b => b.BatchSizes.Sum()).ToArray();
+        var partialBefore = partial.Calls;
+        var articles = Enumerable.Range(0, 8516).Select(i => $"bulk-{i}").ToArray();
+
+        await client.CheckAllSegmentsPipelinedAfterQualificationAsync(
+            admission, articles, 32, 24, null, CancellationToken.None).WaitAsync(TestTimeout);
+
+        Assert.All(primaries, p => Assert.Equal(8, p.BatchSizes.Sum()));
+        Assert.Equal(partialBefore, partial.Calls);
+        Assert.All(backups, (b, i) => Assert.True(b.BatchSizes.Sum() > before[i]));
+        Assert.Equal(articles.Order(), hits.Order());
+    }
+
+    [Fact]
+    public async Task BackgroundQualificationKeepsBackupRescueOnlyDespitePerfectCoverage()
+    {
+        var first = new VerdictStatClient((id, _) => id == "later" ? StatAnswer.Found : StatAnswer.Missing);
+        var other = new VerdictStatClient((id, _) => id == "later" ? StatAnswer.Found : StatAnswer.Missing);
+        var backup = new VerdictStatClient((_, _) => StatAnswer.Found);
+        using var client = CreateClient([
+            Provider(first, "first"), Provider(other, "other"),
+            Provider(backup, "backup", ProviderType.BackupOnly)]);
+        using var scope = MultiProviderNntpClient.BeginHealthCheckBackupScope();
+        using var budget = new BackgroundHealthBudget(2).Enter();
+        var sample = Enumerable.Range(0, 128).Select(i => $"probe-{i}").ToArray();
+        var admission = await client.QualifyHealthCheckAsync(sample, 32, 8, CancellationToken.None);
+        var before = backup.Calls;
+        Assert.True(before > 0);
+        await client.CheckAllSegmentsPipelinedAfterQualificationAsync(
+            admission, ["later"], 32, 8, null, CancellationToken.None).WaitAsync(TestTimeout);
+        Assert.Equal(before, backup.Calls);
+    }
+
+    [Fact]
+    public async Task FullRecoveryCancelsAndDrainsStalledPeerWhenEveryDistinctIdIsFound()
+    {
+        var stalled = new VerdictStatClient((_, _) => StatAnswer.Stall);
+        var fast = new VerdictStatClient((_, _) => StatAnswer.Found, TimeSpan.FromMilliseconds(2));
+        using var client = CreateClient([
+            Provider(new VerdictStatClient((_, _) => StatAnswer.Missing), "primary"),
+            Provider(stalled, "stalled", ProviderType.BackupOnly),
+            Provider(fast, "fast", ProviderType.BackupOnly, maxConnections: 12)],
+            recoveryBudget: TimeSpan.FromSeconds(30));
+        using var capture = BackgroundHealthDiagnosticsCapture.Begin();
+        var ids = Enumerable.Range(0, 256).Select(i => $"s{i % 255}").ToArray();
+
+        await client.CheckAllSegmentsPipelinedAsync(ids, 32, 16, null, CancellationToken.None,
+            qualifyProviders: false).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.InRange(fast.MaxConcurrentCalls, 2, 8);
+        Assert.True(stalled.Calls > 0);
+        Assert.Equal(0, stalled.ActiveCalls);
+        Assert.All(capture.Snapshot(), row => Assert.Equal(0, row.Failures));
+    }
+
+    [Fact]
+    public async Task DuplicatePositiveRepliesCannotHideAnUnansweredGap()
+    {
+        var first = new VerdictStatClient((id, _) => id == "gap" ? StatAnswer.Error : StatAnswer.Found);
+        var second = new VerdictStatClient((id, _) => id == "gap" ? StatAnswer.Missing : StatAnswer.Found);
+        using var client = CreateClient([
+            Provider(new VerdictStatClient((_, _) => StatAnswer.Missing), "primary"),
+            Provider(first, "first", ProviderType.BackupOnly),
+            Provider(second, "second", ProviderType.BackupOnly)]);
+        await Assert.ThrowsAsync<UsenetArticleUnverifiableException>(() =>
+            client.CheckAllSegmentsPipelinedAsync(["present", "gap"], 2, 2, null,
+                CancellationToken.None, qualifyProviders: false).WaitAsync(TestTimeout));
+    }
+
     private static MultiProviderNntpClient CreateClient(
         List<MultiConnectionNntpClient> providers,
         TimeSpan? recoveryBudget = null,
@@ -1043,6 +1260,7 @@ public class HealthStatVerdictTests
         private readonly System.Collections.Concurrent.ConcurrentQueue<int> _batchSizes = new();
         public int Calls => Volatile.Read(ref _calls);
         public int SequentialCalls => Volatile.Read(ref _sequentialCalls);
+        public int ActiveCalls => Volatile.Read(ref _activeCalls);
         public int MaxConcurrentCalls => Volatile.Read(ref _maxConcurrentCalls);
         public int[] BatchSizes => _batchSizes.ToArray();
 
