@@ -180,7 +180,12 @@ public class MultiProviderNntpClient(
     // mutate Host on a non-"missing" response. AsyncLocal reliably flows the holder
     // reference DOWN to us; mutating its property is then visible to the caller via
     // their reference (which sidesteps AsyncLocal's child→parent non-propagation).
-    public sealed class ResponderAttribution { public string? Host; }
+    public sealed class ResponderAttribution
+    {
+        public string? Host;
+        internal string? ProviderId;
+        internal IReadOnlySet<string>? ExcludedProviderIds { get; init; }
+    }
     public static readonly AsyncLocal<ResponderAttribution?> AttributionContext = new();
 
     private readonly object _selectLock = new();
@@ -788,7 +793,7 @@ public class MultiProviderNntpClient(
     {
         var playback = PlaybackDiagnosticContext.Current;
         var attribution = AttributionContext.Value;
-        if (attribution != null) attribution.Host = null;
+        if (attribution != null) attribution.Host = attribution.ProviderId = null;
         ExceptionDispatchInfo? lastException = null;
         List<(string Host, SegmentFetch.FetchStatus Reason)>? priorMisses = null;
         var attemptedProviders = 0;
@@ -800,9 +805,14 @@ public class MultiProviderNntpClient(
         if (playbackArticleRead && _playbackMisses.Contains(playbackSegmentId!))
             throw new UsenetArticleNotFoundException(playbackSegmentId!);
         var deferredPlaybackProviders = new HashSet<MultiConnectionNntpClient>();
+        var excluded = attribution?.ExcludedProviderIds;
         var orderedProviders = statOperation
             ? SelectOrderedProvidersForStat(cancellationToken, out var reserved)
-            : SelectOrderedProviders(cancellationToken, out reserved, prep: prepFallback);
+            : SelectOrderedProviders(cancellationToken, out reserved,
+                excluded: excluded is null ? null : providers.Where(p => excluded.Contains(p.Id) || p.PrepOnly).ToHashSet(),
+                prep: prepFallback);
+        if (excluded is not null && orderedProviders.Count == 0)
+            throw new UsenetArticleUnverifiableException([playbackSegmentId!], []);
         using var releasePending = new ScopeReleaser(() => reserved?.ReleasePending());
         // A circuit breaker or quarantine can omit an eligible STAT provider.
         // Its silence cannot establish that an article is missing everywhere.
@@ -1093,7 +1103,10 @@ public class MultiProviderNntpClient(
                 // attribute the response to this provider, unless it was a "missing" hit
                 // from the last provider (in which case nobody actually answered).
                 if (attribution != null && result.ResponseType != UsenetResponseType.NoArticleWithThatMessageId)
+                {
                     attribution.Host = provider.Host;
+                    attribution.ProviderId = provider.Id;
+                }
 
                 var returnedArticle =
                     result.ResponseType != UsenetResponseType.NoArticleWithThatMessageId;

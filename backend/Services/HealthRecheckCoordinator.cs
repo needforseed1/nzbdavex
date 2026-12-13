@@ -10,6 +10,7 @@ public sealed class HealthRecheckCoordinator(
     // Serialize only database decisions, never network work. API cancellation
     // and completion cannot overwrite one another within this application.
     public SemaphoreSlim Mutation { get; } = new(1, 1);
+    internal PlaybackContentChecks ContentChecks { get; } = new();
     internal BackgroundHealthBudget ConnectionBudget { get; } = new(() => HealthCheckOptions.Read(config).Connections);
     private readonly object _sync = new();
     private Guid? _activeRun;

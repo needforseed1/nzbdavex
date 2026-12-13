@@ -289,6 +289,13 @@ public class HealthCheckService(
                         deferrable: e => e is UsenetArticleUnverifiableException or TimeoutException).ConfigureAwait(false);
                 }
                 EnsureAllowed(job, options, providers, work);
+                if (damage.MissingCount == 0)
+                {
+                    await coordinator.ContentChecks.VerifyAsync(id, segments,
+                        (segmentId, size, count, ct) => ArticleContentRecovery.VerifyAsync(
+                            usenetClient, segmentId, size, count, ct), work.Token).ConfigureAwait(false);
+                    EnsureAllowed(job, options, providers, work);
+                }
                 // A file may have been replaced or its lazy metadata resolved
                 // while this attempt was running. Never publish the old verdict
                 // for a changed article list.

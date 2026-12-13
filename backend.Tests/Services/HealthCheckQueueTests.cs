@@ -1,8 +1,11 @@
+using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
+using NzbWebDAV.Exceptions;
+using NzbWebDAV.Middlewares;
 using NzbWebDAV.Services;
 using static NzbWebDAV.Database.Models.HealthCheckResult;
 
@@ -126,6 +129,44 @@ public class HealthCheckQueueTests : IAsyncLifetime
         var job = await _db.HealthCheckJobs.AsNoTracking().SingleAsync();
         Assert.Equal(("Pending", false), (job.State, job.Manual));
         Assert.False(await service.QueueAsync(_db, damaged.Id, default));
+    }
+
+    [Fact]
+    public async Task ConflictingPlaybackQueuesOnceAndRequiresMatchingContentBeforeHealthCanRecover()
+    {
+        var file = File("conflicting", Guid.NewGuid(), Now);
+        var coordinator = new HealthRecheckCoordinator(new ConfigManager(), null!, null!, null!);
+        var notifications = new List<Guid>();
+        coordinator.ContentChecks.Reported += notifications.Add;
+        var middleware = new ExceptionMiddleware(_ =>
+            throw new ArticleContentMismatchException("first", 40_000_000, 53), coordinator);
+        for (var i = 0; i < 3; i++)
+        {
+            var context = new DefaultHttpContext();
+            context.Items["DavItem"] = file;
+            await middleware.InvokeAsync(context);
+            Assert.Equal(404, context.Response.StatusCode);
+        }
+        Assert.Equal([file.Id], notifications);
+
+        var checks = coordinator.ContentChecks;
+        var seen = new List<(string, long, int)>();
+        Task Verify(string segment, long size, int count, CancellationToken ct)
+        {
+            seen.Add((segment, size, count));
+            if (seen.Count == 1) throw new UsenetArticleNotFoundException(segment);
+            return Task.CompletedTask;
+        }
+        var segments = new[] { "first", "second" };
+        await checks.VerifyAsync(Guid.NewGuid(), segments, Verify, default);
+        Assert.Empty(seen);
+        var failure = await Assert.ThrowsAsync<IOException>(() => checks.VerifyAsync(file.Id, segments, Verify, default));
+        Assert.Equal(HealthResult.Unverified, HealthCheckService.IncompleteVerdict(0, failure).Result);
+        Assert.DoesNotContain("first", failure.Message);
+        await checks.VerifyAsync(file.Id, segments, Verify, default);
+        await checks.VerifyAsync(file.Id, segments, Verify, default);
+        Assert.Equal(2, seen.Count);
+        Assert.All(seen, entry => Assert.Equal(("first", 40_000_000L, 53), entry));
     }
 
     [Fact]

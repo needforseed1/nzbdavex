@@ -18,7 +18,7 @@ namespace NzbWebDAV.Services;
 public sealed class PlaybackDamageRecheckService(
     PlaybackSessionStats stats,
     ActiveReadRegistry reads,
-    HealthRecheckCoordinator coordinator) : BackgroundService
+    HealthRecheckCoordinator coordinator, HealthCheckLinkFilter? linkFilter = null) : BackgroundService
 {
     internal static readonly TimeSpan RepeatGrace = TimeSpan.FromHours(1);
     private readonly Channel<Guid> _files = Channel.CreateBounded<Guid>(
@@ -28,6 +28,7 @@ public sealed class PlaybackDamageRecheckService(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         stats.ArticleMissing += OnArticleMissing;
+        coordinator.ContentChecks.Reported += OnContentMismatch;
         try
         {
             await foreach (var id in _files.Reader.ReadAllAsync(stoppingToken).ConfigureAwait(false))
@@ -39,12 +40,21 @@ public sealed class PlaybackDamageRecheckService(
                 }
                 catch (Exception e) when (!e.IsCancellationException())
                 {
-                    Log.Warning(e, "Could not queue a health check after playback hit a missing article");
+                    Log.Warning(e, "Could not queue a health check after a playback failure");
                 }
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
-        finally { stats.ArticleMissing -= OnArticleMissing; }
+        finally
+        {
+            stats.ArticleMissing -= OnArticleMissing;
+            coordinator.ContentChecks.Reported -= OnContentMismatch;
+        }
+    }
+
+    private void OnContentMismatch(Guid id)
+    {
+        if (coordinator.IsAutomaticEnabled) _files.Writer.TryWrite(id);
     }
 
     // Runs on the playback path: look up and hand off, nothing more.
@@ -66,6 +76,8 @@ public sealed class PlaybackDamageRecheckService(
     internal async Task<bool> QueueAsync(DavDatabaseContext db, Guid id, CancellationToken ct)
     {
         if (!coordinator.IsAutomaticEnabled) return false;
+        if (linkFilter is not null && (await linkFilter.GetSkippedAsync(ct).ConfigureAwait(false)).Contains(id))
+            return false;
         // A known failure is already in Health and on its retry schedule.
         var latest = await HealthCheckQueries.LatestResults(db.HealthCheckResults).AsNoTracking()
             .Where(x => x.DavItemId == id).Select(x => (HealthCheckResult.HealthResult?)x.Result)
@@ -78,7 +90,7 @@ public sealed class PlaybackDamageRecheckService(
         if (queued == 0) return false;
         var path = await db.Items.AsNoTracking().Where(x => x.Id == id).Select(x => x.Path)
             .FirstOrDefaultAsync(ct).ConfigureAwait(false);
-        Log.Information("Playback hit a missing article in {Path}; queued a health check", path);
+        Log.Information("Playback detected an article problem in {Path}. Queued a health check", path);
         return true;
     }
 }

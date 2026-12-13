@@ -1,12 +1,13 @@
 ﻿using Microsoft.AspNetCore.Http;
 using NzbWebDAV.Database.Models;
 using NzbWebDAV.Exceptions;
+using NzbWebDAV.Services;
 using NzbWebDAV.Utils;
 using Serilog;
 
 namespace NzbWebDAV.Middlewares;
 
-public class ExceptionMiddleware(RequestDelegate next)
+public class ExceptionMiddleware(RequestDelegate next, HealthRecheckCoordinator? coordinator = null)
 {
     public async Task InvokeAsync(HttpContext context)
     {
@@ -43,11 +44,18 @@ public class ExceptionMiddleware(RequestDelegate next)
                 context.Abort();
             }
         }
-        catch (SeekPositionNotFoundException)
+        catch (SeekPositionNotFoundException e)
         {
             var filePath = GetRequestFilePath(context);
             var seekPosition = HttpByteRange.Parse(context.Request)?.Start?.ToString() ?? "unknown";
-            Log.Error($"File `{filePath}` could not seek to byte position: {seekPosition}");
+            if (e is ArticleContentMismatchException mismatch && context.Items["DavItem"] is DavItem item)
+            {
+                if (coordinator?.ContentChecks.Report(item.Id, mismatch) != false)
+                    Log.Error("File {Path} could not seek to byte {Offset}. No provider returned matching article content",
+                        filePath, seekPosition);
+            }
+            else
+                Log.Error($"File `{filePath}` could not seek to byte position: {seekPosition}");
 
             if (!context.Response.HasStarted)
             {

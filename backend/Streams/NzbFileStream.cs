@@ -1,7 +1,6 @@
 ﻿using System.Runtime.CompilerServices;
 using NzbWebDAV.Clients.Usenet;
 using NzbWebDAV.Clients.Usenet.Concurrency;
-using NzbWebDAV.Clients.Usenet.Models;
 using NzbWebDAV.Exceptions;
 using NzbWebDAV.Extensions;
 using NzbWebDAV.Models;
@@ -359,31 +358,27 @@ public class NzbFileStream(
         for (var step = 0; step <= MaxSeekGuessCorrection; step++)
         {
             (visited ??= new HashSet<int>(MaxSeekGuessCorrection + 1)).Add(index);
-            UsenetDecodedBodyResponse response;
-            try
-            {
-                response = await usenetClient.DecodedBodyAsync(fileSegmentIds[index], ct).ConfigureAwait(false);
-            }
-            catch (Exception e) when (!ct.IsCancellationRequested && !e.IsCancellationException())
-            {
-                return Fallback();
-            }
-
-            var body = response.Stream;
-            if (body is null) return Fallback();
+            var id = fileSegmentIds[index];
+            var first = index == 0 && fileSegmentIds.Length > 1;
+            YencStream? body = null;
             UsenetYencHeader? header;
             try
             {
+                if (first && ArticleContentRecovery.HasConflict(usenetClient, id, SegmentSearchSize, fileSegmentIds.Length))
+                    body = await ArticleContentRecovery.RecoverAsync(usenetClient, id, SegmentSearchSize, fileSegmentIds.Length, ct);
+                else
+                    body = (await usenetClient.DecodedBodyAsync(id, ct).ConfigureAwait(false)).Stream;
+                if (body is null) return Fallback();
                 header = await body.GetYencHeadersAsync(ct).ConfigureAwait(false);
             }
-            catch (Exception e) when (!ct.IsCancellationRequested && !e.IsCancellationException())
+            catch (Exception e) when (e is not ArticleContentMismatchException && !ct.IsCancellationRequested && !e.IsCancellationException())
             {
-                await body.DisposeAsync().ConfigureAwait(false);
+                if (body != null) await body.DisposeAsync().ConfigureAwait(false);
                 return Fallback();
             }
             catch
             {
-                await body.DisposeAsync().ConfigureAwait(false);
+                if (body != null) await body.DisposeAsync().ConfigureAwait(false);
                 throw;
             }
 
@@ -391,6 +386,15 @@ public class NzbFileStream(
             {
                 await body.DisposeAsync().ConfigureAwait(false);
                 return Fallback();
+            }
+
+            // A stale volume size can be legitimate. A first article that begins
+            // inside another volume cannot contain the requested leading bytes.
+            if (first && header.PartOffset > rangeStart && header.PartNumber > 1)
+            {
+                await body.DisposeAsync().ConfigureAwait(false);
+                body = await ArticleContentRecovery.RecoverAsync(usenetClient, id, SegmentSearchSize, fileSegmentIds.Length, ct);
+                header = (await body.GetYencHeadersAsync(ct).ConfigureAwait(false))!;
             }
 
             var start = header.PartOffset;
