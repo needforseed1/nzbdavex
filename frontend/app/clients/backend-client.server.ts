@@ -1012,15 +1012,19 @@ export type HealthRecovery = {
     releaseTitle: string | null; canRetry: boolean; canDismiss: boolean; scope: string; sourceNzbId: string | null;
 };
 
-export type HealthCheckResult = {
+export type HealthCheckObservation = {
     id: string,
     createdAt: string,
-    davItemId: string,
-    path: string,
     result: HealthResult,
-    repairStatus: RepairAction,
     message: string | null,
     details: HealthCheckDetails | null,
+}
+
+export type HealthCheckResult = HealthCheckObservation & {
+    latestCheck?: HealthCheckObservation | null,
+    davItemId: string,
+    path: string,
+    repairStatus: RepairAction,
     nzbBlobId: string | null,
     nzbName: string | null,
     issueGroup?: {

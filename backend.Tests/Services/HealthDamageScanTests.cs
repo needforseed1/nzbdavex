@@ -8,6 +8,30 @@ namespace NzbWebDAV.Tests.Services;
 public class HealthDamageScanTests
 {
     [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task OnlyAutomaticChecksStopAfterFiftyConfirmedMisses(bool manual, bool pipelined)
+    {
+        var ids = Enumerable.Range(0, 81).Select(i => $"article-{i}").ToArray();
+        var scan = new HealthDamageScan(ids.Take(49));
+        var threshold = HealthCheckService.DamageThreshold(manual);
+        var checkpoint = 49;
+        Task Save(int through, CancellationToken _) { checkpoint = through; return Task.CompletedTask; }
+
+        var stopped = pipelined
+            ? await scan.ScanMissingAsync(ids, 49, 1, 8, threshold,
+                (batch, _) => Task.FromResult(batch), Save, default)
+            : await scan.ScanAsync(ids, 49, 1, 8, threshold,
+                (batch, _) => throw new UsenetArticleNotFoundException(batch[0]), Save, default);
+
+        Assert.Equal(!manual, stopped);
+        Assert.Equal(manual ? ids.Length : pipelined ? 57 : 50, scan.MissingCount);
+        if (manual) Assert.Equal(ids.Length, checkpoint);
+    }
+
+    [Theory]
     [InlineData(10, false)] // Light damage is counted exactly.
     [InlineData(300, true)] // Heavy damage stops once the threshold is confirmed.
     public async Task ScanStopsOnceEnoughMissingArticlesAreConfirmed(int missingCount, bool stops)

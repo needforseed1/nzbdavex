@@ -24,6 +24,7 @@ public sealed partial class HealthRecoveryService
             throw new BadHttpRequestException("Select between 1 and 100 distinct failed files.");
         if (scope is not (null or "episode" or "season-pack"))
             throw new BadHttpRequestException("Choose damaged episodes or a full season pack.");
+        if (!automatic && linkFilter is not null) await linkFilter.GetSkippedAsync(ct);
         await _mutation.WaitAsync(ct);
         try
         {
@@ -31,6 +32,8 @@ public sealed partial class HealthRecoveryService
                 ?? throw new BadHttpRequestException("The health result no longer exists. Refresh health checks.");
             var anchorJob = await db.HealthRecoveries.AsNoTracking().SingleOrDefaultAsync(x => x.DavItemId == anchor.DavItemId, ct);
             var savedAnchor = SavedDeletionTarget(anchorJob);
+            if (savedAnchor is null && linkFilter?.CachedSkipped.Contains(anchor.DavItemId) == true)
+                throw new BadHttpRequestException(NoLibraryLinkMessage);
             scope ??= savedAnchor is not null && anchorJob!.Scope == "SeasonPack" ? "season-pack" : "episode";
             if (savedAnchor is not null && (ids.Length != 1 || ids[0] != anchorResultId
                 || anchorResultId != anchorJob!.ResultId || scope != (savedAnchor.SeasonPack ? "season-pack" : "episode")))
@@ -122,6 +125,7 @@ public sealed partial class HealthRecoveryService
         if (!config.IsAutomaticHealthRecoveryEnabled() || config.GetArrConfig().GetInstanceCount() == 0
             || config.GetLibraryDir() is null) return 0;
         var scope = config.GetHealthRecoveryScope();
+        var skipped = linkFilter is null ? null : await linkFilter.GetSkippedAsync(ct);
         var episodeConflicts = db.HealthRecoveries.Where(x => x.Scope == "Episode" && x.State != "Replaced")
             .Select(x => x.SourceNzbId)
             .Concat(db.HealthRecoveryDismissals.Where(x => x.Scope == "Episode").Select(x => x.SourceNzbId));
@@ -144,8 +148,8 @@ public sealed partial class HealthRecoveryService
                     && !db.HealthRecoveryDismissals.Any(dismissal => dismissal.DavItemId == file.Id
                         || (dismissal.SourceNzbId == file.NzbBlobId && dismissal.Scope != "Episode"))
                 orderby result.CreatedAt, result.Id
-                select new { result.Id, file.NzbBlobId, file.Path }).ToListAsync(ct))
-            .Where(x => FilenameUtil.IsVideoFile(x.Path))
+                select new { result.Id, result.DavItemId, file.NzbBlobId, file.Path }).ToListAsync(ct))
+            .Where(x => skipped?.Contains(x.DavItemId) != true && FilenameUtil.IsVideoFile(x.Path))
             .Take(100).ToList();
         var queued = (await RetryDeferredFailuresAsync(db, ct)).ToHashSet();
         foreach (var candidate in candidates)
@@ -194,7 +198,7 @@ public sealed partial class HealthRecoveryService
         foreach (var job in failed)
         {
             if (!config.IsAutomaticHealthRecoveryEnabled() || queued.Count >= 20) break;
-            if (!FilenameUtil.IsVideoFile(job.Path)) continue;
+            if (linkFilter?.CachedSkipped.Contains(job.DavItemId) == true || !FilenameUtil.IsVideoFile(job.Path)) continue;
             var delay = RetryDelayFor(job.DavItemId, job.Message);
             if (nowMs - job.RequestedAt < delay.TotalMilliseconds) continue;
             try

@@ -37,7 +37,8 @@ internal static class HealthCheckQueries
     // Keep saved recovery attempts actionable after cleanup; otherwise only mounted files are active issues.
     // Group before counting/paging. Prefer a confirmed failure as the action anchor,
     // then the newest check. Never merge unrelated NZBs by their display name.
-    internal static IQueryable<HealthCheckResult> IssueResults(DbSet<HealthCheckResult> results) =>
+    internal static IQueryable<HealthCheckResult> IssueResults(DbSet<HealthCheckResult> results,
+        IReadOnlySet<Guid>? skipped = null) =>
         results.FromSql($"""
             SELECT result.* FROM "HealthCheckResults" AS result
             WHERE result.rowid IN (
@@ -55,6 +56,12 @@ internal static class HealthCheckQueries
                             OR EXISTS (SELECT 1 FROM "HistoryItems" AS job WHERE job."Id" = file."HistoryItemId"
                                 AND job."SubmissionSource" = {SabRequestSource.StreamingSubmissionSource})))
                         OR recovery."DavItemId" IS NOT NULL)
+                    -- Filter before ranking so a linked sibling can still represent this NZB.
+                    -- A saved recovery deliberately survives removal of its original library link.
+                    AND (recovery."DavItemId" IS NOT NULL OR file."HistoryItemId" IS NOT NULL
+                        OR current."DavItemId" NOT IN (
+                            SELECT upper(value) FROM json_each({System.Text.Json.JsonSerializer.Serialize(skipped?.ToArray() ?? [])})
+                        ))
                     AND current."Result" != 0 AND current."RepairStatus" != 4
                     AND NOT EXISTS (
                         SELECT 1 FROM "HealthRecoveries" AS retired WHERE retired."State" = 'Replaced'

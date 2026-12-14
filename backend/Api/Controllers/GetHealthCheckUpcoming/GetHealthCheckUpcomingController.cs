@@ -87,7 +87,7 @@ public class GetHealthCheckUpcomingController(
         foreach (var file in candidates)
         {
             var hasPending = pendingJobs.TryGetValue(file.Id, out var job);
-            if (!hasPending && (!automaticEnabled || skipped?.Contains(file.Id) == true)) continue;
+            if (skipped?.Contains(file.Id) == true || (!hasPending && !automaticEnabled)) continue;
             if (!hasPending && file.NextHealthCheck > horizon) continue;
 
             var groupKey = (file.NzbBlobId ?? file.Id).ToString("D");

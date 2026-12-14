@@ -10,22 +10,30 @@ namespace NzbWebDAV.Services;
 
 /// <summary>
 /// Released files that no library link uses are Arr leftovers: nothing plays them and they
-/// cannot be repaired. Scheduled health checks skip them, but only while the latest link scan
+/// cannot be repaired. Health checks skip them, but only while the latest link scan
 /// can be trusted. A wrong mount makes the whole library look unlinked, so any doubt means
-/// checking everything. Manual rechecks are never filtered.
+/// checking everything.
 /// </summary>
 public sealed class HealthCheckLinkFilter(ConfigManager config)
 {
-    internal static readonly TimeSpan RefreshInterval = TimeSpan.FromHours(6);
+    internal static readonly TimeSpan RefreshInterval = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan FailureRetryInterval = TimeSpan.FromMinutes(10);
     private static readonly IReadOnlySet<Guid> None = new HashSet<Guid>();
     private readonly SemaphoreSlim _refresh = new(1, 1);
     private readonly Func<CancellationToken, Task<LibraryLinkScanner.ScanResult>>? _scan;
-    private DateTimeOffset _refreshedAt = DateTimeOffset.MinValue;
+    private long _refreshAfter;
     private IReadOnlySet<Guid> _skipped = None;
 
     internal HealthCheckLinkFilter(ConfigManager config,
         Func<CancellationToken, Task<LibraryLinkScanner.ScanResult>> scan) : this(config) => _scan = scan;
+
+    internal HealthCheckLinkFilter(ConfigManager config, IReadOnlySet<Guid> skipped) : this(config)
+    {
+        _skipped = skipped;
+        _refreshAfter = long.MaxValue;
+    }
+
+    public void Invalidate() => Volatile.Write(ref _refreshAfter, 0);
 
     /// <summary>Latest cached set of unlinked file IDs, without triggering a filesystem scan.</summary>
     public IReadOnlySet<Guid> CachedSkipped => Volatile.Read(ref _skipped);
@@ -33,21 +41,21 @@ public sealed class HealthCheckLinkFilter(ConfigManager config)
     /// <summary>File IDs that scheduled checks skip. Files released after the scan are not included.</summary>
     public async Task<IReadOnlySet<Guid>> GetSkippedAsync(CancellationToken ct)
     {
-        if (DateTimeOffset.UtcNow - _refreshedAt < RefreshInterval) return Volatile.Read(ref _skipped);
+        if (DateTime.UtcNow.Ticks < Volatile.Read(ref _refreshAfter)) return Volatile.Read(ref _skipped);
         await _refresh.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (DateTimeOffset.UtcNow - _refreshedAt < RefreshInterval) return Volatile.Read(ref _skipped);
+            if (DateTime.UtcNow.Ticks < Volatile.Read(ref _refreshAfter)) return Volatile.Read(ref _skipped);
             try
             {
                 Volatile.Write(ref _skipped, await RefreshAsync(ct).ConfigureAwait(false));
-                _refreshedAt = DateTimeOffset.UtcNow;
+                Volatile.Write(ref _refreshAfter, DateTime.UtcNow.Add(RefreshInterval).Ticks);
             }
             catch (Exception e) when (!e.IsCancellationException())
             {
-                Log.Warning(e, "Scheduled health checks include files with no library link: the link check failed");
+                Log.Warning(e, "Health checks include files with no library link: the link check failed");
                 Volatile.Write(ref _skipped, None);
-                _refreshedAt = DateTimeOffset.UtcNow - RefreshInterval + FailureRetryInterval;
+                Volatile.Write(ref _refreshAfter, DateTime.UtcNow.Add(FailureRetryInterval).Ticks);
             }
             return Volatile.Read(ref _skipped);
         }
@@ -70,10 +78,10 @@ public sealed class HealthCheckLinkFilter(ConfigManager config)
         var videoIds = released.Where(x => FilenameUtil.IsVideoFile(x.Path)).Select(x => x.Id).ToList();
         var (skipped, reason) = Evaluate(scan, releasedIds, videoIds.Count > 0 ? videoIds : null);
         if (reason is null)
-            Log.Information("Scheduled health checks skip {Unlinked} of {Released} released files with no library link",
+            Log.Information("Health checks skip {Unlinked} of {Released} released files with no library link",
                 skipped.Count, releasedIds.Count);
         else
-            Log.Information("Scheduled health checks include files with no library link: {Reason}", reason);
+            Log.Information("Health checks include files with no library link: {Reason}", reason);
         return skipped;
     }
 

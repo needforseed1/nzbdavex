@@ -32,9 +32,9 @@ public class HealthCheckService(
     private HealthCheckOptions? _cachedOptions;
     private string? _cachedProviderFingerprint;
     internal static readonly TimeSpan IncompleteCheckRetryInterval = TimeSpan.FromHours(1);
-    // Beyond this many confirmed missing articles the file is plainly damaged.
-    // Confirming each further miss means asking every provider, so stop there.
-    internal const int DamageThreshold = 50;
+    // Automatic checks only need enough evidence to flag damage. A manual
+    // recheck requests the full count, including when resuming a saved scan.
+    internal static int DamageThreshold(bool manual) => manual ? 0 : 50;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -48,10 +48,8 @@ public class HealthCheckService(
                 try
                 {
                     var options = ReadCachedOptions();
-                    // Scanning the library can take seconds; do it outside the selection lock
-                    // and only when scheduled automatic checks are actually eligible to run.
-                    var skipped = options.Enabled && linkFilter is not null
-                        && coordinator.PauseReason(false, false, options) is null
+                    // Keep the shared health views current even outside the automatic check window.
+                    var skipped = linkFilter is not null
                         ? await linkFilter.GetSkippedAsync(stoppingToken).ConfigureAwait(false)
                         : null;
                     var jobId = await SelectJob(options, skipped, stoppingToken).ConfigureAwait(false);
@@ -100,6 +98,11 @@ public class HealthCheckService(
             }
             if (coordinator.PauseReason(true, true, options) is not null) return null;
             var pending = db.HealthCheckJobs.Where(x => x.State == "Pending");
+            if (skipped is { Count: > 0 })
+            {
+                var ids = skipped.ToArray();
+                pending = pending.Where(x => !ids.Contains(x.DavItemId));
+            }
             if (!options.Enabled) pending = pending.Where(x => x.Manual);
             if (!options.Allows(DateTimeOffset.UtcNow)) pending = pending.Where(x => x.OverrideWindow);
             var job = await pending.OrderByDescending(x => x.Manual).ThenBy(x => x.RequestedAt)
@@ -246,10 +249,11 @@ public class HealthCheckService(
                     await Notify(WebsocketTopic.HealthItemProgress,
                         $"{id}|{job.CheckedSegments * 100L / job.TotalSegments}").ConfigureAwait(false);
                 };
+                var threshold = DamageThreshold(job.Manual);
                 if (pipelined)
                 {
                     stoppedAtThreshold = await damage.ScanMissingAsync(
-                        segments, job.CheckedSegments, options.Connections, depth, DamageThreshold,
+                        segments, job.CheckedSegments, options.Connections, depth, threshold,
                         async (remaining, token) =>
                         {
                             EnsureAllowed(job, options, providers, work);
@@ -266,12 +270,16 @@ public class HealthCheckService(
                             { throw new TimeoutException("Article availability check timed out."); }
                         },
                         checkpoint, work.Token,
-                        deferrable: e => e is UsenetArticleUnverifiableException or TimeoutException).ConfigureAwait(false);
+                        deferrable: e => e is UsenetArticleUnverifiableException or TimeoutException,
+                        // Group up to four pipelines for gap confirmation without
+                        // changing wire depth or advancing past an unverified ID.
+                        nextBatchSize: () => StatCoverageTracker.UsingRescueProvider
+                            ? Math.Min(128, depth * 4) : depth).ConfigureAwait(false);
                 }
                 else
                 {
                     stoppedAtThreshold = await damage.ScanAsync(
-                        segments, job.CheckedSegments, options.Connections, 8, DamageThreshold,
+                        segments, job.CheckedSegments, options.Connections, 8, threshold,
                         async (remaining, token) =>
                         {
                             EnsureAllowed(job, options, providers, work);

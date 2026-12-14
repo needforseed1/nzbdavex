@@ -22,7 +22,11 @@ public sealed record HealthCheckHistoryItem(
     string? NzbName)
 {
     public HealthIssueGroup? IssueGroup { get; init; }
+    public HealthCheckObservation? LatestCheck { get; init; }
 }
+
+public sealed record HealthCheckObservation(Guid Id, DateTimeOffset CreatedAt,
+    HealthCheckResult.HealthResult Result, string? Message, HealthCheckDetails? Details);
 
 public sealed record HealthIssueGroup(int? ConfirmedMissingArticles, int? RecordedFailedChecks,
     List<HealthIssueFile> Files)

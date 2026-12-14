@@ -54,6 +54,8 @@ public sealed class LibraryLinkScannerTests
             4 0 0:4 / /user/media/remote rw - xfs /dev/sdb1 rw
             5 0 0:5 / /user/media/remote/mount rw - fuse.rclone davex: rw
             6 0 0:6 / /proc rw - proc proc rw
+            7 0 0:7 / /user/media/remote/infinidysk rw - fuse infinidysk rw
+            8 0 0:8 / /user/media/remote/infinidysk/nested ro - xfs /dev/sdb2 rw
             """;
 
         var folders = LibraryLinkScanner.CountLinksPerFolder("/user/media", mountInfo, [

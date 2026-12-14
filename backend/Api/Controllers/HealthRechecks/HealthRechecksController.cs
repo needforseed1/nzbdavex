@@ -11,7 +11,7 @@ namespace NzbWebDAV.Api.Controllers.HealthRechecks;
 [ApiController]
 [Route("api/health-rechecks")]
 public sealed class HealthRechecksController(
-    DavDatabaseClient db, ConfigManager config, HealthRecheckCoordinator coordinator) : BaseApiController
+    DavDatabaseClient db, ConfigManager config, HealthRecheckCoordinator coordinator, HealthCheckLinkFilter? linkFilter = null) : BaseApiController
 {
     protected override async Task<IActionResult> HandleRequest()
     {
@@ -29,11 +29,17 @@ public sealed class HealthRechecksController(
             }
             var runIds = Ids("runIds");
             var itemIds = Ids("itemIds");
-            var targeted = db.Ctx.HealthCheckJobs.AsNoTracking().Where(job => runIds.Contains(job.RunId));
+            var visible = db.Ctx.HealthCheckJobs.AsNoTracking();
+            if (linkFilter?.CachedSkipped is { Count: > 0 } skipped)
+            {
+                var excluded = skipped.ToArray();
+                visible = visible.Where(job => !excluded.Contains(job.DavItemId));
+            }
+            var targeted = visible.Where(job => runIds.Contains(job.RunId));
             // The caller already knows the owning files; use their primary keys for lightweight polling.
             if (itemIds.Length > 0) targeted = targeted.Where(job => itemIds.Contains(job.DavItemId));
             var jobs = runIds.Length > 0 ? await targeted.ToListAsync(ct).ConfigureAwait(false)
-                : progressOnly ? new List<HealthCheckJob>() : await db.Ctx.HealthCheckJobs.AsNoTracking()
+                : progressOnly ? new List<HealthCheckJob>() : await visible
                 .OrderByDescending(x => x.State == "Pending").ThenByDescending(x => x.RequestedAt)
                 .Take(100).ToListAsync(ct).ConfigureAwait(false);
             var active = coordinator.ActiveRun;
@@ -55,7 +61,7 @@ public sealed class HealthRechecksController(
                 Timezone = options.TimeZone.Id,
                 NextOpening = options.NextOpening(DateTimeOffset.UtcNow),
                 SchedulerState = coordinator.PauseReason(false, false, options) ?? "Ready",
-                PendingCount = progressOnly ? 0 : await db.Ctx.HealthCheckJobs.CountAsync(x => x.State == "Pending", ct),
+                PendingCount = progressOnly ? 0 : await visible.CountAsync(x => x.State == "Pending", ct),
                 ActiveJob = activeJob is null ? null : new
                 {
                     activeJob.DavItemId, activeJob.RunId, activeJob.Path,
@@ -80,6 +86,12 @@ public sealed class HealthRechecksController(
             ?? throw new BadHttpRequestException("A recheck request is required.");
         Validate(request);
         var ids = request.ItemIds.Distinct().ToArray();
+        if (request.Action == "enqueue" && linkFilter is not null)
+        {
+            var skipped = await linkFilter.GetSkippedAsync(ct);
+            ids = ids.Where(id => !skipped.Contains(id)).ToArray();
+            if (ids.Length == 0) throw new BadHttpRequestException("The selected files are no longer linked in the library.");
+        }
         await coordinator.Mutation.WaitAsync(ct).ConfigureAwait(false);
         try
         {

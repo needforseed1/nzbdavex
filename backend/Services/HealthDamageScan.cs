@@ -59,7 +59,7 @@ internal sealed class HealthDamageScan(IEnumerable<string>? missing = null, Acti
     internal async Task<bool> ScanMissingAsync(IReadOnlyList<string> segments, int start, int concurrency, int batchSize,
         int threshold, Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlyList<string>>> checkMissing,
         Func<int, CancellationToken, Task> checkpoint, CancellationToken ct,
-        Func<Exception, bool>? deferrable = null)
+        Func<Exception, bool>? deferrable = null, Func<int>? nextBatchSize = null)
     {
         if (threshold > 0 && MissingCount >= threshold) return true;
         using var enough = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -70,7 +70,8 @@ internal sealed class HealthDamageScan(IEnumerable<string>? missing = null, Acti
                 {
                     await CheckBatchMissingAsync(batch, checkMissing, token, threshold).ConfigureAwait(false);
                     if (threshold > 0 && MissingCount >= threshold) enough.Cancel();
-                }, checkpoint, enough.Token, deferrable: deferrable).ConfigureAwait(false);
+                }, checkpoint, enough.Token, deferrable: deferrable,
+                nextBatchSize: nextBatchSize).ConfigureAwait(false);
             return threshold > 0 && MissingCount >= threshold;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && threshold > 0 && MissingCount >= threshold)

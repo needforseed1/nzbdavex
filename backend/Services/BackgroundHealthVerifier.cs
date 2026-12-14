@@ -31,7 +31,8 @@ internal static class BackgroundHealthVerifier
         TimeSpan? checkpointInterval = null,
         Func<Exception, bool>? deferrable = null,
         int maxConsecutiveLastLaneDeferrals = 3,
-        TimeSpan? deferredRetryDelay = null)
+        TimeSpan? deferredRetryDelay = null,
+        Func<int>? nextBatchSize = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(start);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(start, segments.Count);
@@ -111,7 +112,8 @@ internal static class BackgroundHealthVerifier
                                 else
                                 {
                                     offset = next;
-                                    var count = Math.Min(batchSize, segments.Count - next);
+                                    var size = nextBatchSize?.Invoke() ?? batchSize;
+                                    var count = Math.Min(Math.Max(batchSize, size), segments.Count - next);
                                     batch = new string[count];
                                     for (var i = 0; i < count; i++) batch[i] = segments[next + i];
                                     next += count;

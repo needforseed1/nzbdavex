@@ -29,7 +29,7 @@ export function HealthResultExpansion(props: ComponentProps<typeof HealthResultD
         };
         update();
         return () => { controller.abort(); clearTimeout(timer); };
-    }, [item.id, replaced, revision, retry]);
+    }, [item.id, item.latestCheck?.id, replaced, revision, retry]);
 
     const details = loaded?.id === item.id ? loaded : null;
     return <div id={id}>

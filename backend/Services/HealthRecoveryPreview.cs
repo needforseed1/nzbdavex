@@ -39,6 +39,9 @@ public sealed partial class HealthRecoveryService
             (result, resultId) = (current, current.Id);
         var resuming = saved?.DeleteBeforeSearch == true && initiatingJob!.ResultId == resultId
             && HealthRecovery.CanRetry(initiatingJob.State);
+        var skipped = linkFilter is null ? null : await linkFilter.GetSkippedAsync(ct);
+        if (!resuming && skipped?.Contains(result.DavItemId) == true)
+            throw new BadHttpRequestException(NoLibraryLinkMessage);
         var item = await db.Items.AsNoTracking().SingleOrDefaultAsync(x => x.Id == result.DavItemId
             && x.Type == DavItem.ItemType.UsenetFile && x.HistoryItemId == null, ct);
         if (result.Result != HealthCheckResult.HealthResult.Unhealthy
@@ -62,7 +65,7 @@ public sealed partial class HealthRecoveryService
             throw new BadHttpRequestException("This file has already been replaced. Refresh health checks.");
         bool Available(Guid id) => !jobs.Any(x => (x.Scope != "Episode" || x.DavItemId == id)
             && (x.DavItemId != result.DavItemId || !HealthRecovery.CanRetry(x.State)));
-        var files = sourceFiles.Where(x => !Retired(x.Id)).Select(file =>
+        var files = sourceFiles.Where(x => !Retired(x.Id) && skipped?.Contains(x.Id) != true).Select(file =>
         {
             var health = latest.GetValueOrDefault(file.Id);
             return new RecoveryPreviewFile(file.Id, file.Path, health?.Id, health?.Result,

@@ -15,6 +15,24 @@ namespace NzbWebDAV.Tests.Services;
 public class AutomaticHealthRecoveryTests
 {
     [Fact]
+    public async Task UnlinkedEpisodeIsExcludedFromRepairChoicesSubmissionAndAutomaticEnrollment()
+    {
+        await using var f = await Fixture.Create(enabled: true);
+        var old = await f.AddFile(HealthResult.Unhealthy, fileName: "Show.S22E01.mkv");
+        var linked = await f.AddFile(HealthResult.Unhealthy, fileName: "Show.S22E02.mkv");
+        var filter = new HealthCheckLinkFilter(f.Config, new HashSet<Guid> { old.DavItemId });
+        using var service = new HealthRecoveryService(f.Config, filter);
+
+        var preview = await service.PreviewAsync(f.Db, linked.Id, default);
+        Assert.Equal(linked.DavItemId, Assert.Single(preview.Files).DavItemId);
+        await Assert.ThrowsAsync<Microsoft.AspNetCore.Http.BadHttpRequestException>(() =>
+            service.EnqueueBatchAsync(f.Db, linked.Id, [linked.Id, old.Id], "episode", null, default));
+        Assert.Empty(await f.Db.HealthRecoveries.ToListAsync());
+        Assert.Equal(1, await service.EnqueueAutomaticAsync(f.Db, default));
+        Assert.Equal(linked.DavItemId, (await f.Db.HealthRecoveries.SingleAsync()).DavItemId);
+    }
+
+    [Fact]
     public async Task DisabledByDefaultAndIndependentOfAutomaticHealthChecks()
     {
         await using var f = await Fixture.Create();

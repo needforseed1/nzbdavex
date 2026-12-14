@@ -123,6 +123,35 @@ public class HealthRecoveryRetryMonitoringTests
         Assert.Contains("removed or ignored", fixture.Job.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Theory]
+    [InlineData("clear", "Failed")]
+    [InlineData("pending", "Attention")]
+    [InlineData("incomplete", "Attention")]
+    [InlineData("newGrab", "Attention")]
+    public async Task DeletedSeasonImportsAllowManualRetryOnlyAfterDownloadsSettle(string scenario, string expected)
+    {
+        await using var fixture = await Fixture.Create(sonarr: true);
+        fixture.Arr.Missing = true;
+        fixture.Arr.Add(11, "grabbed", fixture.First, 12);
+        fixture.Arr.Add(12, "downloadFolderImported", fixture.First, 12);
+        fixture.Arr.Add(13, "downloadFolderImported", fixture.First, 13);
+        fixture.Arr.Add(14, "episodeFileDeleted", "", 12);
+        await fixture.Poll();
+        Assert.Equal("Attention", fixture.Job.State);
+        fixture.Arr.Add(15, "episodeFileDeleted", "", 13);
+        if (scenario == "newGrab") fixture.Arr.Add(16, "grabbed", Guid.NewGuid().ToString(), 13);
+        fixture.Arr.Queue = scenario switch
+        {
+            "pending" => """{"totalRecords":1,"records":[{"seriesId":1,"episodeId":13}]}""",
+            "incomplete" => """{"totalRecords":1,"records":[]}""",
+            _ => """{"totalRecords":1,"records":[{"seriesId":1,"episodeId":14}]}"""
+        };
+        await fixture.Poll();
+        Assert.Equal(expected, fixture.Job.State);
+        Assert.Equal(scenario == "clear", HealthRecovery.CanRetry(fixture.Job.State));
+        Assert.NotNull(fixture.Job.TargetJson);
+    }
+
     private sealed class Fixture(SqliteConnection connection, DavDatabaseContext db, HttpClient http,
         HealthRecoveryService service, FakeArr arr, HealthRecovery job) : IAsyncDisposable
     {
@@ -185,6 +214,8 @@ public class HealthRecoveryRetryMonitoringTests
 
     private sealed class FakeArr : HttpMessageHandler
     {
+        public bool Missing { get; set; }
+        public string Queue { get; set; } = """{"totalRecords":0,"records":[]}""";
         private readonly List<object> _history = [];
         public List<string> Requests { get; } = [];
         public void Add(int id, string eventType, string downloadId, int episodeId = 0) =>
@@ -196,7 +227,8 @@ public class HealthRecoveryRetryMonitoringTests
             var body = request.RequestUri.AbsolutePath switch
             {
                 "/api/v3/history" => JsonSerializer.Serialize(new { records = _history }),
-                "/api/v3/queue" => "{\"records\":[]}",
+                "/api/v3/queue" => Queue,
+                "/api/v3/episode" when Missing => """[{"id":12,"seasonNumber":1,"episodeFileId":0},{"id":13,"seasonNumber":1,"episodeFileId":0}]""",
                 "/api/v3/movie/1" => "{\"id\":1,\"movieFile\":{\"id\":8,\"path\":\"/library/new.mkv\"}}",
                 "/api/v3/series/1" => "{\"id\":1}",
                 "/api/v3/episodefile" => "[{\"id\":8,\"path\":\"/library/one.mkv\"},{\"id\":9,\"path\":\"/library/two.mkv\"}]",

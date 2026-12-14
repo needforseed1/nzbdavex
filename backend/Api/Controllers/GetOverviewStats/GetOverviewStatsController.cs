@@ -24,7 +24,8 @@ public class GetOverviewStatsController(
     ProviderBytesTracker bytesTracker,
     MetricsWriter metricsWriter,
     QueueManager queueManager,
-    StatTrustTracker? statTrustTracker = null
+    StatTrustTracker? statTrustTracker = null,
+    HealthCheckLinkFilter? linkFilter = null
 ) : BaseApiController
 {
     private const long OneMinute = 60_000;
@@ -988,7 +989,7 @@ public class GetOverviewStatsController(
         var firstDay = today.AddDays(-29);
 
         var stats = await davDb.GetHealthCheckStatsAsync(firstDay, tomorrow, ct).ConfigureAwait(false);
-        var attentionCount = await HealthCheckQueries.IssueResults(davDb.Ctx.HealthCheckResults)
+        var attentionCount = await HealthCheckQueries.IssueResults(davDb.Ctx.HealthCheckResults, linkFilter?.CachedSkipped)
             .CountAsync(ct).ConfigureAwait(false);
         var resolvedCount = await HealthCheckQueries
             .RepairedResults(davDb.Ctx.HealthCheckResults, davDb.Ctx.HealthRecoveries)

@@ -15,7 +15,7 @@ test("failed check copy is concise, grammatical, and keeps the retention outcome
         "Check stopped after confirming 50 missing articles. File retained; replacement needs attention.",
         { ...details, scanComplete: false, stoppedAtDamageThreshold: true,
             missingArticleIds: Array.from({ length: 50 }, (_, i) => `missing-${i}@test`) }),
-    "At least 50 missing articles found; check stopped there; file left in place.");
+    "At least 50 missing articles confirmed. The check stopped at the damage threshold. The file was kept.");
     assert.equal(missingArticleLabel(1), "1 missing article");
     assert.equal(missingArticleLabel(23), "23 missing articles");
 });

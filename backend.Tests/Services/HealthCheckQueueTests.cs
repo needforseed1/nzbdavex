@@ -170,6 +170,20 @@ public class HealthCheckQueueTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task PlaybackRechecksSkipUnlinkedFiles()
+    {
+        var file = File("unlinked", Guid.NewGuid(), Now);
+        await _db.SaveChangesAsync();
+        var config = new ConfigManager();
+        config.UpdateValues([new() { ConfigName = "repair.enable", ConfigValue = "true" }]);
+        var service = new PlaybackDamageRecheckService(new PlaybackSessionStats(), new ActiveReadRegistry(),
+            new HealthRecheckCoordinator(config, null!, null!, null!),
+            new HealthCheckLinkFilter(config, new HashSet<Guid> { file.Id }));
+        Assert.False(await service.QueueAsync(_db, file.Id, default));
+        Assert.Empty(await _db.HealthCheckJobs.ToListAsync());
+    }
+
+    [Fact]
     public async Task PlaybackMissDoesNotQueueWhenAutomaticChecksAreDisabled()
     {
         var file = File("playing", Guid.NewGuid(), Now.AddDays(-3));

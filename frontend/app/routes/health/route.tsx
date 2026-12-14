@@ -40,6 +40,7 @@ function HealthResultRow({ item, busy, recheck, recheckPending, recovery, recove
     const [expanded, setExpanded] = useState(false);
     const detailsId = `health-details-${item.id}`;
     const group = item.issueGroup;
+    const latest = item.latestCheck ?? item;
     const newRecoveryResultId = group ? group.newRecoveryResultId
         : !recovery && item.result === 1 ? item.id : null;
     // Saved deletion targets pin the group result; preflight failures use the latest verdict.
@@ -60,9 +61,7 @@ function HealthResultRow({ item, busy, recheck, recheckPending, recovery, recove
                 ? <span title={item.path}>{item.path.split("/").at(-1)}</span> : <NzbName path={item.path} />}</td>
             <td className={styles.issueStatus}>
                 {!replaced && <div className={styles.reasonSummary}>
-                    {item.result === 2 ? "Unverified" : group?.confirmedMissingArticles != null && group.confirmedMissingArticles > 0
-                        ? `${group.confirmedMissingArticles.toLocaleString()} missing articles${group.files.length > 1 ? ` · ${group.files.length} files` : ""}`
-                        : "Missing articles"}
+                    {latest.result === 0 ? "Latest check healthy" : latest.result === 2 ? "Unverified" : "Missing articles"}
                 </div>}
                 <button type="button" className={styles.detailsToggle}
                     aria-label={`${statusLabel} — ${expanded ? "Hide details" : "Show details"}`}
@@ -79,7 +78,7 @@ function HealthResultRow({ item, busy, recheck, recheckPending, recovery, recove
                 {!replaced && <>
                     <Button size="sm" variant="secondary" className={styles.actionButton}
                         title={!hasRecheckFiles ? "No mounted files remain to recheck"
-                            : recheckPending ? "Health recheck queued or running" : "Recheck all files in this NZB"}
+                            : recheckPending ? "Health recheck queued or running" : "Check every article in all files in this NZB"}
                         disabled={busy || recheckPending || !hasRecheckFiles || item.repairStatus === 1 || item.repairStatus === 2} onClick={recheck}>
                         {recheckPending ? "Queued" : "Recheck"}
                     </Button>
@@ -92,9 +91,9 @@ function HealthResultRow({ item, busy, recheck, recheckPending, recovery, recove
                 </>}
                 {recovery?.canDismiss && dismissRecovery && <Button size="sm" variant="secondary"
                     className={styles.actionButton} disabled={busy}
-                    title="Stop tracking this repair. Automatic repair stays off for it; manual repair remains available."
+                    title="Keep the file and health result. Stop monitoring this attempt and disable automatic repair for this selection."
                     onClick={() => dismissRecovery(recovery.resultId, recovery.runId)}>
-                    Dismiss
+                    Stop tracking
                 </Button>}
             </div></td>
         </tr>
@@ -284,7 +283,7 @@ export default function Health({ loaderData }: Route.ComponentProps) {
         finally { setBusy(false); }
     };
     const dismissRecovery = async (resultId: string, runId: string) => {
-        if (busy || !window.confirm("Stop tracking this replacement? Automatic repair will stay disabled for this scope; manual replacement remains available. This does not cancel downloads in Arr.")) return;
+        if (busy || !window.confirm("Stop tracking this repair? The file and health result will stay. This discards the saved repair target and disables automatic repair for this selection. Downloads in Arr will continue.")) return;
         setBusy(true); setError(null);
         try {
             const response = await fetch("/api/health-recoveries", {
@@ -293,10 +292,11 @@ export default function Health({ loaderData }: Route.ComponentProps) {
             });
             const result = await response.json();
             if (!response.ok || result.status !== true)
-                throw new Error(result.error || "Could not dismiss replacement.");
-            setRecoveries(current => current.filter(job => job.runId !== runId));
+                throw new Error(result.error || "Could not stop tracking this repair.");
             setRefresh(value => value + 1);
-        } catch (e) { actionFailed(e, "Could not dismiss replacement."); }
+            if (!result.dismissed) throw new Error("The repair changed. Review its current status before trying again.");
+            setRecoveries(current => current.filter(job => job.runId !== runId));
+        } catch (e) { actionFailed(e, "Could not stop tracking this repair."); }
         finally { setBusy(false); }
     };
     const removeStreamed = async (jobId: string) => {

@@ -151,6 +151,24 @@ public sealed class HealthRecoveryArrClient(string host, string apiKey, string k
     public async Task<bool> IsMissingAsync(Target target, CancellationToken ct) =>
         (await CurrentScopeFilesAsync(target, ct)).Length == 0;
 
+    public async Task<bool> IsQueueClearAsync(Target target, CancellationToken ct)
+    {
+        // Include every protocol. An incomplete queue cannot rule out a pending replacement.
+        var queue = await Get<JsonElement>("/queue?pageSize=5000", ct);
+        var records = Array(queue, "records");
+        if (Object(queue, "records").ValueKind != JsonValueKind.Array
+            || Object(queue, "totalRecords").ValueKind != JsonValueKind.Number
+            || Number(queue, "totalRecords") != records.Length) return false;
+        return records.All(record =>
+        {
+            var mediaId = Number(record, Kind == "Radarr" ? "movieId" : "seriesId");
+            if (mediaId <= 0) return false;
+            if (mediaId != target.MediaId) return true;
+            var episodeId = Number(record, "episodeId");
+            return Kind == "Sonarr" && episodeId > 0 && !target.EpisodeIds.Contains(episodeId);
+        });
+    }
+
     public async Task<bool> HasReplacementFilesAsync(Target target, CancellationToken ct)
     {
         var originals = target.DeletionFiles

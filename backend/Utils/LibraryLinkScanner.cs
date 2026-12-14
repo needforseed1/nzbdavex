@@ -176,19 +176,19 @@ public static class LibraryLinkScanner
     /// <summary>
     /// Counts links under each library folder mounted into the container. A folder with no
     /// links usually means its bind mount is missing, empty, or points at the wrong host path.
-    /// Folders that hold an rclone download mount are aliases of it, not libraries.
+    /// Exclude download mounts and their container folders.
     /// </summary>
     internal static IReadOnlyList<FolderLinkCount> CountLinksPerFolder(
         string libraryRoot, string mountInfo, IEnumerable<string> linkPaths)
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(libraryRoot));
         var mounts = SymlinkAndStrmUtil.ParseMountInfo(mountInfo);
-        var rclone = mounts.Where(x => x.FsType == "fuse.rclone").Select(x => x.MountPoint).ToArray();
+        var downloads = mounts.Where(x => x.IsDownloadMount).Select(x => x.MountPoint).ToArray();
         var folders = mounts
-            .Where(x => x.FsType != "fuse.rclone")
+            .Where(x => !x.IsDownloadMount)
             .Select(x => Path.TrimEndingDirectorySeparator(x.MountPoint))
             .Where(x => IsUnder(x, root))
-            .Where(x => !rclone.Any(mount => mount == x || IsUnder(mount, x)))
+            .Where(x => !downloads.Any(mount => mount == x || IsUnder(mount, x) || IsUnder(x, mount)))
             .Distinct(StringComparer.Ordinal)
             .OrderByDescending(x => x.Length)
             .ToArray();

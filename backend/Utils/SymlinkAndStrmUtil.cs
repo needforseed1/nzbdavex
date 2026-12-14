@@ -97,15 +97,15 @@ public static class SymlinkAndStrmUtil
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directoryPath));
         var mounts = ParseMountInfo(mountInfo)
-            .Where(mount => mount.FsType == "fuse.rclone")
+            .Where(mount => mount.IsDownloadMount)
             .Select(mount => mount.MountPoint)
             .Distinct(StringComparer.Ordinal).ToArray();
         if (mounts.Any(mount => root == mount || root.StartsWith(mount.TrimEnd('/') + "/", StringComparison.Ordinal)))
-            throw new InvalidOperationException("The library directory must not be inside an rclone download mount.");
+            throw new InvalidOperationException("The library directory must not be inside a download mount.");
 
         var arguments = new List<string> { root };
-        // The library's common parent may also contain aliases of the rclone
-        // download mount. Never traverse those as if they were imported media.
+        // The library's common parent may also contain aliases of download
+        // mounts. Never traverse those as if they were imported media.
         // Do not use -xdev: Unraid's actual library bind mounts use fuse.shfs.
         var nested = mounts.Where(mount => mount.StartsWith(root.TrimEnd('/') + "/", StringComparison.Ordinal)).ToArray();
         if (nested.Length > 0)
@@ -145,16 +145,30 @@ public static class SymlinkAndStrmUtil
     private static bool IsSymLink(FileInfo x) =>
         x.Attributes.HasFlag(FileAttributes.ReparsePoint) && x.LinkTarget is not null;
 
-    /// <summary>Mount points and filesystem types from /proc/self/mountinfo, with octal escapes decoded.</summary>
-    internal static IReadOnlyList<(string MountPoint, string FsType)> ParseMountInfo(string mountInfo) =>
-        mountInfo.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-            .Select(line => line.Split(" - ", 2))
-            .Where(parts => parts.Length == 2 && parts[0].Split(' ').Length > 4)
-            .Select(parts => (
-                MountPoint: System.Text.RegularExpressions.Regex.Replace(parts[0].Split(' ')[4], @"\\([0-7]{3})",
-                    match => ((char)Convert.ToInt32(match.Groups[1].Value, 8)).ToString()),
-                FsType: parts[1].Split(' ')[0]))
-            .ToArray();
+    internal readonly record struct LibraryMount(string MountPoint, string FsType, string? Source)
+    {
+        // InfiniDysk reports plain FUSE on Unraid. Other FUSE filesystems,
+        // including the library itself, must remain visible to the scanner.
+        public bool IsDownloadMount => FsType is "fuse.rclone" or "fuse.infinidysk" ||
+            (FsType == "fuse" && string.Equals(Source, "infinidysk", StringComparison.OrdinalIgnoreCase));
+    }
+
+    internal static IReadOnlyList<LibraryMount> ParseMountInfo(string mountInfo)
+    {
+        var mounts = new List<LibraryMount>();
+        foreach (var line in mountInfo.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var parts = line.Split(" - ", 2);
+            if (parts.Length != 2) continue;
+            var fields = parts[0].Split(' ');
+            if (fields.Length < 5) continue;
+            var mountPoint = System.Text.RegularExpressions.Regex.Replace(fields[4], @"\\([0-7]{3})",
+                match => ((char)Convert.ToInt32(match.Groups[1].Value, 8)).ToString());
+            var filesystem = parts[1].Split(' ', 3);
+            mounts.Add(new LibraryMount(mountPoint, filesystem[0], filesystem.ElementAtOrDefault(1)));
+        }
+        return mounts;
+    }
 
     public interface ISymlinkOrStrmInfo;
 

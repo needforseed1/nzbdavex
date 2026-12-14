@@ -7,11 +7,17 @@ namespace NzbWebDAV.Api.Controllers.GetHealthCheckQueue;
 
 [ApiController]
 [Route("api/get-health-check-queue")]
-public class GetHealthCheckQueueController(DavDatabaseClient dbClient) : BaseApiController
+public class GetHealthCheckQueueController(DavDatabaseClient dbClient, HealthCheckLinkFilter? linkFilter = null) : BaseApiController
 {
     private async Task<GetHealthCheckQueueResponse> GetHealthCheckQueue(GetHealthCheckQueueRequest request)
     {
-        var query = HealthCheckQueries.VisibleFiles(HealthCheckService.GetHealthCheckQueueItemsQuery(dbClient),
+        var checkable = HealthCheckService.GetHealthCheckQueueItemsQuery(dbClient);
+        if (linkFilter?.CachedSkipped is { Count: > 0 } skipped)
+        {
+            var ids = skipped.ToArray();
+            checkable = checkable.Where(x => !ids.Contains(x.Id));
+        }
+        var query = HealthCheckQueries.VisibleFiles(checkable,
             dbClient.Ctx.HealthCheckResults, request.IncludeSuccessful);
         if (request.Search.Length > 0) query = query.Where(x => x.Path.Contains(request.Search));
         var total = await query.CountAsync(request.CancellationToken).ConfigureAwait(false);
@@ -20,7 +26,7 @@ public class GetHealthCheckQueueController(DavDatabaseClient dbClient) : BaseApi
             .Take(request.PageSize)
             .ToListAsync(request.CancellationToken).ConfigureAwait(false);
 
-        var uncheckedCount = await HealthCheckService.GetHealthCheckQueueItemsQuery(dbClient)
+        var uncheckedCount = await checkable
             .Where(x => x.NextHealthCheck == null)
             .CountAsync().ConfigureAwait(false);
 

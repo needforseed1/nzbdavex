@@ -860,7 +860,7 @@ public class HealthRecoveryTests
                 "/api/v3/downloadclient" => Json("[{\"id\":5,\"enable\":true,\"implementation\":\"Sabnzbd\",\"fields\":[{\"name\":\"apiKey\",\"value\":\"********\"},{\"name\":\"host\",\"value\":\"nzbdavex.test\"},{\"name\":\"port\",\"value\":3000},{\"name\":\"" + (Sonarr ? "tvCategory" : "movieCategory") + "\",\"value\":\"" + Category + "\"}]}]"),
                 "/api/v3/release" => Releases(request),
                 "/api/v3/history" => Json(JsonSerializer.Serialize(new { records = History() })),
-                "/api/v3/queue" => Json("{\"records\":[]}"),
+                "/api/v3/queue" => Json("{\"totalRecords\":0,\"records\":[]}"),
                 _ => throw new InvalidOperationException("Unexpected fake Arr path: " + path),
             };
         }

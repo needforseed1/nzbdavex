@@ -233,6 +233,33 @@ public class HealthCheckVisibilityTests
     }
 
     [Fact]
+    public async Task UnlinkedFailuresAreExcludedBeforeGroupingCountingAndCollectingEvidence()
+    {
+        await using var db = await TestDatabase.Create();
+        var source = Guid.NewGuid();
+        var removed = await db.AddFile("season/episode-12");
+        var remaining = await db.AddFile("season/episode-13");
+        removed.NzbBlobId = remaining.NzbBlobId = source;
+        await db.AddResult(removed, HealthResult.Unhealthy, seconds: 10);
+        var failure = await db.AddResult(remaining, HealthResult.Unhealthy);
+        var orphan = await db.AddFile("movie/unlinked.mkv");
+        await db.AddResult(orphan, HealthResult.Unhealthy);
+        var skipped = new HashSet<Guid> { removed.Id, orphan.Id };
+        await db.SaveChangesAsync();
+
+        var issues = HealthCheckQueries.IssueResults(db.Results, skipped);
+        Assert.Equal(1, await issues.CountAsync());
+        var row = await issues.OrderByDescending(x => x.CreatedAt).Take(1).SingleAsync();
+        Assert.Equal(failure.Id, row.Id);
+        var page = await GetHealthCheckHistoryController.EnrichIssueGroups(
+            [new(row.Id, row.CreatedAt, row.DavItemId, row.Path, row.Result, row.RepairStatus,
+                row.Message, row.Details, source, null)], db.Items, db.Results, skipped: skipped);
+        Assert.Equal([remaining.Id], page.Single().IssueGroup!.FileIds);
+        Assert.Single(page.Single().IssueGroup!.Files);
+        Assert.Equal(3, await HealthCheckQueries.VisibleResults(db.Results, true).CountAsync());
+    }
+
+    [Fact]
     public async Task CleanupChoosesRemainingFailedEpisodeBeforeGroupingAndPaging()
     {
         await using var db = await TestDatabase.Create();
@@ -527,6 +554,45 @@ public class HealthCheckVisibilityTests
         Assert.Equal(anchor.Id, item.Id);
         Assert.Equal(source, item.NzbBlobId);
         Assert.Null(item.IssueGroup!.NewRecoveryResultId);
+    }
+
+    [Theory]
+    [InlineData(HealthResult.Healthy)]
+    [InlineData(HealthResult.Unverified)]
+    [InlineData(HealthResult.Unhealthy)]
+    public async Task PendingReplacementKeepsActionIdAndShowsLatestSameFileCheck(HealthResult verdict)
+    {
+        await using var db = await TestDatabase.Create();
+        var file = await db.AddFile("season/episode-12.mkv");
+        var sibling = await db.AddFile("season/episode-13.mkv");
+        file.NzbBlobId = sibling.NzbBlobId = Guid.NewGuid();
+        var original = await db.AddResult(file, HealthResult.Unhealthy, article: "old");
+        db.Recoveries.Add(new HealthRecovery { DavItemId = file.Id, ResultId = original.Id,
+            SourceNzbId = file.NzbBlobId, Scope = "Episode", State = "Attention", TargetJson = "{}" });
+        // Same timestamp, so insertion order must break the tie.
+        var latest = new HealthCheckResult { Id = Guid.NewGuid(), DavItemId = file.Id, Path = file.Path,
+            CreatedAt = original.CreatedAt, Result = verdict, Message = "Latest",
+            Details = new HealthCheckDetails { Manual = true, TotalSegments = 8641,
+                MissingArticleIds = verdict == HealthResult.Unhealthy ? ["new"] : [] } };
+        db.Results.Add(latest);
+        await db.SaveChangesAsync();
+        await db.AddResult(sibling, HealthResult.Unhealthy, seconds: 10, article: "sibling");
+
+        var row = await HealthCheckQueries.IssueResults(db.Results).SingleAsync();
+        var item = await EnrichIssue(db, row);
+        Assert.Equal(original.Id, item.Id);
+        Assert.Equal("old", item.Details!.MissingArticleId);
+        Assert.Equal(latest.Id, item.LatestCheck!.Id);
+        Assert.Equal(verdict, item.LatestCheck.Result);
+        Assert.Equal("Latest", item.LatestCheck.Message);
+        Assert.True(item.LatestCheck.Details!.Manual);
+        Assert.Equal(latest.Details!.MissingArticleIds, item.LatestCheck.Details.MissingArticleIds);
+
+        var summary = Assert.Single(await GetHealthCheckHistoryController.EnrichIssueGroups(
+            [item], db.Items, db.Results, recoveries: db.Recoveries, includeEvidence: false));
+        Assert.Equal(latest.Id, summary.LatestCheck!.Id);
+        Assert.Null(summary.LatestCheck.Details);
+        Assert.Null(summary.LatestCheck.Message);
     }
 
     private static async Task<HealthCheckHistoryItem> EnrichIssue(TestDatabase db, HealthCheckResult anchor) =>

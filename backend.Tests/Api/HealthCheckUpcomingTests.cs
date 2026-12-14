@@ -61,7 +61,9 @@ public class HealthCheckUpcomingTests : IAsyncLifetime
         });
         await _db.SaveChangesAsync();
 
-        var skipped = new HashSet<Guid> { skippedFile.Id, manualFile.Id }; // Manual pending job is never skipped.
+        AddPendingJob(skippedFile, manual: true, requestedAt: 300);
+        await _db.SaveChangesAsync();
+        var skipped = new HashSet<Guid> { skippedFile.Id };
         var full = await GetHealthCheckUpcomingController.QueryAsync(
             new DavDatabaseClient(_db), automaticEnabled: true, activeJob.RunId, skipped,
             new GetHealthCheckUpcomingRequest { Scope = "24h", PageSize = 30 }, Now);

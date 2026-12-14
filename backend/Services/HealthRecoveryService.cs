@@ -16,7 +16,7 @@ using static NzbWebDAV.Clients.RadarrSonarr.HealthRecoveryArrClient;
 namespace NzbWebDAV.Services;
 
 /// <summary>Starts scoped recovery and verifies completion across Arr-owned download retries and imports.</summary>
-public sealed partial class HealthRecoveryService(ConfigManager config) : BackgroundService
+public sealed partial class HealthRecoveryService(ConfigManager config, HealthCheckLinkFilter? linkFilter = null) : BackgroundService
 {
     internal const string SubmissionPrefix = "health-recovery:";
     private static readonly HttpClient Transport = new() { Timeout = TimeSpan.FromMinutes(3) };
@@ -37,6 +37,7 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
 
     public async Task<HealthRecovery> EnqueueAsync(DavDatabaseContext db, Guid resultId, Guid? previousRunId, CancellationToken ct)
     {
+        if (linkFilter is not null) await linkFilter.GetSkippedAsync(ct);
         await _mutation.WaitAsync(ct);
         try { return await EnqueueCoreAsync(db, resultId, previousRunId, config.GetHealthRecoveryScope(), false, false, ct); }
         finally { _mutation.Release(); }
@@ -51,6 +52,9 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
         var existing = await db.HealthRecoveries.SingleOrDefaultAsync(x => x.DavItemId == result.DavItemId, ct);
         var saved = existing?.TargetJson is { } json ? JsonSerializer.Deserialize<Target>(json) : null;
         var resuming = saved?.DeleteBeforeSearch == true;
+        // Saved targets deliberately lost their links during the previous repair.
+        if (!resuming && linkFilter?.CachedSkipped.Contains(result.DavItemId) == true)
+            throw new BadHttpRequestException(NoLibraryLinkMessage);
         var item = await db.Items.AsNoTracking().SingleOrDefaultAsync(x => x.Id == result.DavItemId
             && x.Type == DavItem.ItemType.UsenetFile && x.HistoryItemId == null, ct);
         if (result.Result != HealthCheckResult.HealthResult.Unhealthy || (!resuming && (item is null
@@ -135,6 +139,7 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
             var sourceNzbId = job.SourceNzbId;
             db.HealthRecoveries.Remove(job);
             await db.SaveChangesAsync(ct);
+            linkFilter?.Invalidate();
             if (sourceNzbId is { } blobId)
                 await db.Database.ExecuteSqlInterpolatedAsync(
                     $"INSERT OR IGNORE INTO NzbBlobCleanupItems (Id) VALUES ({blobId})", ct);
@@ -419,7 +424,8 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
                 .Where(x => x.Id == job.DavItemId || FilenameUtil.IsVideoFile(x.Path))
                 .Select(x => x.Id).ToList();
             var paths = scan.Links.Where(x => sourceIds.Contains(x.DavItemId)).Select(x => x.LinkPath).ToHashSet(StringComparer.Ordinal);
-            if (paths.Count == 0)
+            // A linked sibling cannot justify a season deletion if the failed file lost its link.
+            if (!scan.Links.Any(x => x.DavItemId == job.DavItemId))
             {
                 if (HealthCheckLinkFilter.Distrust(scan) is { } doubt)
                     // An unmounted library folder hides its links; do not call the file unlinked.
@@ -475,6 +481,8 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
             throw new InvalidOperationException("A replacement for this Arr movie or episode is already pending.");
 
         if (excluded.Count == 0) throw new InvalidOperationException("The original release identity is unavailable; recover this file in Arr.");
+        if (prepared && !await arr.IsQueueClearAsync(target, ct))
+            throw new InvalidOperationException("Cannot rule out a pending replacement in Arr. Check its queue before retrying.");
         target = await arr.RefreshProfileAsync(target, ct);
         HealthRecoverySelection.ValidateDownloadSettings(await arr.DownloadSettingsAsync(ct));
         var downloadClients = await arr.DownloadClientsAsync(ct);
@@ -530,6 +538,8 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
             throw new InvalidOperationException("This replacement release is already pending.");
         // Re-read history immediately before the durable send boundary.
         history = await arr.HistoryAsync(target, null, ct);
+        if (prepared && !await arr.IsQueueClearAsync(target, ct))
+            throw new InvalidOperationException("The Arr queue could not be confirmed clear during the search. No download was sent.");
         job.HistoryBaseline = history.Select(h => Number(h, "id")).DefaultIfEmpty().Max();
         job.ArrHost = arr.Host; job.ArrKind = arr.Kind;
         job.TargetJson = JsonSerializer.Serialize(target);
@@ -604,6 +614,27 @@ public sealed partial class HealthRecoveryService(ConfigManager config) : Backgr
             : target.EpisodeIds.All(id => imported.Any(h => Number(h, "episodeId") == id));
         if (allImported)
         {
+            // Import history survives deletion. Only release the saved target for
+            // manual retry when every latest import was deleted and no grab is unresolved.
+            var deleted = arr.Kind == "Radarr" ? "movieFileDeleted" : "episodeFileDeleted";
+            if (target.DeleteBeforeSearch && imported.All(i => history.Any(h =>
+                    Text(h, "eventType") == deleted && Number(h, "id") > Number(i, "id")
+                    && (arr.Kind == "Radarr" || Number(h, "episodeId") == Number(i, "episodeId"))))
+                && await arr.IsMissingAsync(target, ct))
+            {
+                var settled = history.Any(h => string.Equals(Text(h, "downloadId"), job.DownloadId, StringComparison.OrdinalIgnoreCase)
+                        && Text(h, "eventType") is "downloadFolderImported" or "downloadFailed" or "downloadIgnored")
+                    && history.Where(h => Text(h, "eventType") is "grabbed" or "downloadFolderImported"
+                        or "downloadFailed" or "downloadIgnored")
+                    .GroupBy(h => Text(h, "downloadId"), StringComparer.OrdinalIgnoreCase)
+                    .All(events => !string.IsNullOrWhiteSpace(events.Key)
+                        && Text(events.MaxBy(h => Number(h, "id")), "eventType") != "grabbed");
+                var retry = settled && await arr.IsQueueClearAsync(target, ct);
+                await SetState(db, job, retry ? "Failed" : "Attention", retry
+                    ? "Arr deleted the imported files. Retry repair to search again using the saved selection."
+                    : "Arr deleted the imported files. Another download may be pending. Check the Arr queue.", ct);
+                return;
+            }
             // Verification survives SAB history cleanup and covers every download
             // contributing to a season, including Arr's individual-episode retries.
             var importedIds = imported.Select(h => Text(h, "downloadId") ?? "")

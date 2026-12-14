@@ -16,7 +16,7 @@ export function RecoveryActions({ newRecoveryResultId, recovery, busy, onRecover
         </Button>}
         {(!recovery?.canRetry || !!newRecoveryResultId) && <Button size="sm" variant="secondary"
             className={className}
-            title={newRecoveryResultId ? "Find a replacement in Arr" : "No files currently available for replacement"}
+            title={newRecoveryResultId ? "Find a replacement in Arr" : recovery ? "An existing repair prevents another search. Expand the row for details." : "No files currently available for replacement"}
             disabled={busy || !newRecoveryResultId}
             onClick={() => newRecoveryResultId && onRecover(newRecoveryResultId)}>
             Repair
