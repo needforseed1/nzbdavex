@@ -1,0 +1,15 @@
+ARG BASE=local/aiostreams:v2.39.0-davex-range.1
+FROM ${BASE} AS verify
+USER root
+COPY patch-playback.mjs playback.test.mjs /tmp/
+COPY playback-cache.js /app/packages/core/dist/main/playback-cache.js
+ENV BASE_URL=http://127.0.0.1:3000 SECRET_KEY=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb AIOSTREAMS_AUTH=test-user:test-pass LOG_LEVEL=error
+RUN ["/nodejs/bin/node", "/tmp/patch-playback.mjs"]
+RUN ["/nodejs/bin/node", "--test", "--test-force-exit", "/tmp/playback.test.mjs"]
+
+FROM ${BASE}
+COPY --from=verify /app/packages/core/dist/main/playback-cache.js /app/packages/core/dist/main/playback-cache.js
+COPY --from=verify /app/packages/core/dist/main/resources.js /app/packages/core/dist/main/resources.js
+COPY --from=verify /app/packages/core/dist/main/wrapper.js /app/packages/core/dist/main/wrapper.js
+COPY --from=verify /app/packages/server/dist/routes/api/debrid.js /app/packages/server/dist/routes/api/debrid.js
+LABEL org.nzbdavex.aiostreams-patch="completion-manifest-v1,proxy-upstream-cleanup-v1,dav-range-v1,playback-cache-v1"
