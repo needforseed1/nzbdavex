@@ -280,13 +280,13 @@
 
 .table {
     width: 100%;
-    min-width: 720px;
+    min-width: 840px;
     border-collapse: collapse;
     table-layout: fixed;
 }
 
 .table thead th {
-    padding: 9px 5px;
+    padding: 9px 10px;
     text-align: left;
     color: var(--text-muted);
     font-size: 10.5px;
@@ -304,7 +304,7 @@
 }
 
 .row td {
-    padding: 10px 5px;
+    padding: 10px 10px;
     border-bottom: 1px solid var(--border-subtle);
     vertical-align: middle;
 }
@@ -336,45 +336,54 @@
 }
 
 .colCheck {
-    width: 28px;
-    padding-left: 10px !important;
-    padding-right: 2px !important;
+    width: 34px;
+    padding-left: 12px !important;
+    padding-right: 4px !important;
 }
 
 .colName {
     width: auto;
     min-width: 260px;
     padding-left: 6px !important;
-    padding-right: 10px !important;
+    padding-right: 16px !important;
 }
 
 .colCategory {
-    width: 86px;
+    width: 122px;
+    padding-left: 10px !important;
+    padding-right: 8px !important;
+}
+
+.colCategory .mutedCell {
+    overflow: visible;
+    text-overflow: clip;
 }
 
 .colSize {
-    width: 66px;
+    width: 82px;
     text-align: right !important;
 }
 
 .colStatus {
-    width: 94px;
+    width: 108px;
+    padding-left: 12px !important;
+    padding-right: 8px !important;
 }
 
 .colTook {
-    width: 56px;
+    width: 76px;
     text-align: right !important;
 }
 
 .colTime {
-    width: 64px;
+    width: 82px;
     text-align: right !important;
 }
 
 .colActions {
-    width: 54px;
-    padding-left: 4px !important;
-    padding-right: 8px !important;
+    width: 68px;
+    padding-left: 8px !important;
+    padding-right: 12px !important;
 }
 
 .nameWrap {
@@ -386,9 +395,9 @@
 
 .nameCell {
     display: flex;
-    align-items: baseline;
-    flex-wrap: wrap;
-    gap: 4px 7px;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: 7px;
     min-width: 0;
 }
 
@@ -409,16 +418,16 @@
 }
 
 .nameText {
+    display: block;
+    flex: 0 1 auto;
+    min-width: 0;
     color: var(--text-primary);
     font-weight: 500;
     font-size: 13px;
     line-height: 1.32;
     overflow: hidden;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow-wrap: anywhere;
-    word-break: break-word;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .attemptsPill,
@@ -533,7 +542,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: flex-end;
-    gap: 1px;
+    gap: 4px;
     width: 100%;
 }
 
@@ -597,9 +606,15 @@
     font-size: 12px;
 }
 
-@container queue-table (max-width: 740px) {
+@container queue-table (max-width: 840px) {
     .table {
         min-width: 0;
+    }
+
+    .table thead th,
+    .row td {
+        padding-left: 8px;
+        padding-right: 8px;
     }
 
     .colName {
@@ -644,8 +659,18 @@
         padding-top: 9px;
     }
 
+    .nameCell {
+        flex-wrap: wrap;
+        gap: 4px 7px;
+    }
+
     .nameText {
+        white-space: normal;
+        display: -webkit-box;
         -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
+        overflow-wrap: anywhere;
+        word-break: break-word;
     }
 
     .subMetaCompactOnly {
