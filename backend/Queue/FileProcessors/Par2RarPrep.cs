@@ -70,6 +70,9 @@ internal sealed record Par2RarPrep(
 
     internal bool ConfirmProbes(List<FileInfo> infos)
     {
+        // A probe identified as parity is absent from the payload list.
+        // Never accept the shortcut if any expected volume disappeared.
+        if (infos.Count(info => Matches.ContainsKey(info.NzbFile)) != Matches.Count) return false;
         foreach (var info in infos)
         {
             if (!Matches.TryGetValue(info.NzbFile, out var desc) || Plan.DeferredVolumes.Contains(info.NzbFile))

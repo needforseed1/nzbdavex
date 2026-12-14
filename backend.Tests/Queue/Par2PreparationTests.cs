@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using NzbWebDAV.Config;
+using NzbWebDAV.Database.Models;
 using NzbWebDAV.Exceptions;
 using NzbWebDAV.Models.Nzb;
 using NzbWebDAV.Par2Recovery;
@@ -14,6 +15,29 @@ namespace NzbWebDAV.Tests.Queue;
 
 public class Par2PreparationTests
 {
+    [Fact]
+    public async Task ObfuscatedParityIdentifiesVideoWithoutPublishingIndexOrRecoveryVolumes()
+    {
+        using var client = new SyntheticNntpClient();
+        var video = SyntheticRarArchiveBuilder.CreateDeterministicBytes(48_000, 3);
+        var media = client.AddFile("xQ6jL8cAYMvTyq1o", video, 16_384, "media");
+        var index = client.AddFile("bA9xq4uYKfhx0e3p",
+            SyntheticRarArchiveBuilder.BuildPar2Index([("Episode.mkv", video)]), 1024, "index");
+        var parity = client.AddFile("p4QpcDPuEAxSTmjA83rqINz97qlXzS0m",
+            Packet("PAR 2.0\0RecvSlic", new byte[48_000]), 16_384, "parity");
+        var subtitle = client.AddFile("Episode.srt", "1\n00:00:01,000 --> 00:00:02,000\nHello"u8.ToArray(), 1024, "sub");
+        var audio = client.AddFile("Episode.flac", new byte[256], 1024, "audio");
+        await using var harness = await QueueImportHarness.CreateAsync(true, ensureArticleExistenceCategories: "tv");
+
+        var history = await harness.ImportNzbAsync(client, [parity, media, subtitle, index, audio]);
+
+        Assert.True(history.DownloadStatus == HistoryItem.DownloadStatusOption.Completed, history.FailMessage);
+        var mounted = await harness.GetPublishedFilesAsync(history.Id);
+        Assert.Equal(["Episode.flac", "Episode.mkv", "Episode.srt"], mounted.Select(file => file.Name));
+        Assert.Equal(video.Length, mounted.Single(file => file.Name == "Episode.mkv").FileSize);
+        Assert.DoesNotContain(client.StatChecks, id => id.StartsWith("parity-") || id.StartsWith("index-"));
+    }
+
     [Fact]
     public async Task IndependentIndexesContributeDescriptorsWithoutRepeatingPackets()
     {

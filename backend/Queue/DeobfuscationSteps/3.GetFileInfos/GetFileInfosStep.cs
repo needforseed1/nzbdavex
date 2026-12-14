@@ -2,6 +2,7 @@
 using System.Text.RegularExpressions;
 using NzbWebDAV.Exceptions;
 using NzbWebDAV.Models.Nzb;
+using NzbWebDAV.Par2Recovery;
 using NzbWebDAV.Par2Recovery.Packets;
 using NzbWebDAV.Queue.FileProcessors;
 using NzbWebDAV.Utils;
@@ -22,6 +23,12 @@ public static class GetFileInfosStep
         List<FileDesc> par2FileDescriptors
     )
     {
+        // Descriptor extraction has already used these files. Keep the descriptors,
+        // but don't let an obfuscated index or recovery volume become a mountable
+        // file or compete with real payloads for a descriptor.
+        files = files.Where(file => file.MissingFirstSegment
+            ? !file.NzbFile.GetSubjectFileName().EndsWith(".par2", StringComparison.OrdinalIgnoreCase)
+            : !Par2.HasPar2MagicBytes(file.First16KB)).ToList();
         var nameToFileDescMap = GetNameToFileDescMap(par2FileDescriptors);
         var matches = MatchAndValidatePrefixes(files, par2FileDescriptors, nameToFileDescMap);
         var volumeToFileDescMap = GetVolumeToFileDescMap(par2FileDescriptors);
