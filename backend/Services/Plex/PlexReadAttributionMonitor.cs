@@ -506,28 +506,56 @@ public sealed class PlexReadAttributionMonitor(
         lock (_gate) _retainedReads.Remove(id);
     }
 
-    /// <summary>Only fresh, exact-file Plex observations identify a live mount read.</summary>
-    public PlexReadAttribution? MatchLive(Guid? davItemId, string? userAgent, long now)
+    /// <summary>
+    /// Fresh, exact-file Plex observations identify a live mount read. When
+    /// Plex's media path could not be resolved, a single playing session
+    /// whose title names the file being read is accepted as time-only, the
+    /// same rule completed history applies.
+    /// </summary>
+    public PlexReadAttribution? MatchLive(
+        Guid? davItemId,
+        string? userAgent,
+        long now,
+        string? fileName = null)
     {
-        if (davItemId is null || !IsRclone(userAgent)) return null;
+        if (!IsRclone(userAgent)) return null;
         lock (_gate)
         {
-            var recent = _samples.Where(sample => sample.Source == "session"
-                    && sample.DavItemId == davItemId && sample.At >= now - 5_000
+            var exact = davItemId is null ? null : MatchLiveExact(davItemId.Value, now);
+            if (exact is not null) return exact;
+
+            var unresolved = _samples.Where(sample => sample.Source == "session"
+                    && sample.DavItemId is null
+                    && sample.Purpose == "playback"
+                    && sample.At >= now - 5_000
                     && sample.At <= now)
                 .GroupBy(sample => sample.CorrelationKey)
                 .Select(group => group.OrderByDescending(sample => sample.At).First())
                 .ToList();
-            var liveEligible = recent.Where(sample =>
-                    sample.Purpose == "playback"
-                    || (sample.Purpose == "prebuffering"
-                        && _samples.Any(prior => prior.CorrelationKey == sample.CorrelationKey
-                            && prior.DavItemId == davItemId
-                            && prior.Purpose == "playback"
-                            && prior.At < sample.At)))
-                .ToList();
-            return BuildExactPathAttribution(liveEligible, upstreamWaitWindows: null);
+            return unresolved.Count == 1 && PlexTitleMatch.Matches(unresolved[0].Detail, fileName)
+                ? BuildUniqueAttribution(unresolved, "time-only", upstreamWaitWindows: null)
+                : null;
         }
+    }
+
+    // Caller holds _gate.
+    private PlexReadAttribution? MatchLiveExact(Guid davItemId, long now)
+    {
+        var recent = _samples.Where(sample => sample.Source == "session"
+                && sample.DavItemId == davItemId && sample.At >= now - 5_000
+                && sample.At <= now)
+            .GroupBy(sample => sample.CorrelationKey)
+            .Select(group => group.OrderByDescending(sample => sample.At).First())
+            .ToList();
+        var liveEligible = recent.Where(sample =>
+                sample.Purpose == "playback"
+                || (sample.Purpose == "prebuffering"
+                    && _samples.Any(prior => prior.CorrelationKey == sample.CorrelationKey
+                        && prior.DavItemId == davItemId
+                        && prior.Purpose == "playback"
+                        && prior.At < sample.At)))
+            .ToList();
+        return BuildExactPathAttribution(liveEligible, upstreamWaitWindows: null);
     }
 
     private static PlexReadAttribution? BuildExactPathAttribution(

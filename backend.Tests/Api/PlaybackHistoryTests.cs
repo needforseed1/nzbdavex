@@ -695,7 +695,10 @@ public class PlaybackHistoryTests
         Assert.True(PlaybackHistory.MatchesFilter(exact, "playback"));
         Assert.True(PlaybackHistory.MatchesFilter(exact, "mount"));
 
+        var timeOnlyStart = DateTimeOffset.UtcNow.AddMinutes(-30).ToUnixTimeMilliseconds();
         var timeOnlyRow = CreateRow(
+            startedAt: timeOnlyStart,
+            endedAt: timeOnlyStart + 20 * 60_000,
             clientUserAgent: "rclone/v1.74.3",
             bytesServed: 2_000_000);
         timeOnlyRow.PlexPurpose = "intro-detection";
@@ -710,6 +713,21 @@ public class PlaybackHistoryTests
         Assert.True(PlaybackHistory.MatchesFilter(timeOnly, "mount"));
 
         timeOnlyRow.PlexPurpose = "playback";
+        timeOnlyRow.FileName = "The.L.Word.S04E12.Long.Time.Coming.1080p.AMZN.WEB-DL.mkv";
+        // Timing alone also overlaps scans, imports, and reads made while Plex
+        // plays local media. Production showed one Plex episode attributed to
+        // 747 different mount files, so a time-only session must name the file.
+        timeOnlyRow.PlexDetail = "Clarkson's Farm · Season 1 · Shopping";
+        var unrelated = Assert.Single(PlaybackHistory.GroupIntoPlays(
+        [
+            PlaybackHistory.BuildSession(timeOnlyRow, Providers()),
+        ]));
+
+        Assert.False(unrelated.IsPlexPlayback);
+        Assert.False(PlaybackHistory.MatchesFilter(unrelated, "playback"));
+        Assert.True(PlaybackHistory.MatchesFilter(unrelated, "mount"));
+
+        timeOnlyRow.PlexDetail = "The L Word · Season 4 · Long Time Coming";
         var probablePlayback = Assert.Single(PlaybackHistory.GroupIntoPlays(
         [
             PlaybackHistory.BuildSession(timeOnlyRow, Providers()),
@@ -718,6 +736,85 @@ public class PlaybackHistoryTests
         Assert.True(probablePlayback.IsPlexPlayback);
         Assert.True(PlaybackHistory.MatchesFilter(probablePlayback, "playback"));
         Assert.True(PlaybackHistory.MatchesFilter(probablePlayback, "mount"));
+
+        // Punctuation and a disambiguating year differ between Plex titles and
+        // release names.
+        timeOnlyRow.FileName = "Clarksons.Farm.S01E03.1080p.WEB.mkv";
+        timeOnlyRow.PlexDetail = "Clarkson's Farm (2021) · Season 1 · Shopping";
+        Assert.True(Assert.Single(PlaybackHistory.GroupIntoPlays(
+        [
+            PlaybackHistory.BuildSession(timeOnlyRow, Providers()),
+        ])).IsPlexPlayback);
+
+        // A media manager briefly probing another episode of the show being
+        // watched matches the title, but not the sustained-reading rule.
+        timeOnlyRow.EndedAt = timeOnlyRow.StartedAt + 30_000;
+        timeOnlyRow.DurationMs = 30_000;
+        Assert.False(Assert.Single(PlaybackHistory.GroupIntoPlays(
+        [
+            PlaybackHistory.BuildSession(timeOnlyRow, Providers()),
+        ])).IsPlexPlayback);
+    }
+
+    [Theory]
+    [InlineData("python-requests/2.32")]
+    [InlineData("undici")]
+    [InlineData("curl/8.5.0")]
+    [InlineData("Radarr/5.0 (linux)")]
+    public void MatchesFilter_ClientsThatAreNotPlayersNeverCountAsPlayback(string userAgent)
+    {
+        var play = Assert.Single(PlaybackHistory.GroupIntoPlays(
+        [
+            PlaybackHistory.BuildSession(
+                CreateRow(clientUserAgent: userAgent, bytesServed: 900_000_000),
+                Providers()),
+        ]));
+
+        Assert.False(play.IsReliablePlayback);
+        Assert.False(PlaybackHistory.MatchesFilter(play, "playback"));
+        Assert.False(PlaybackHistory.IsLikelyActivePlayback(
+            userAgent, 900_000_000, TimeSpan.FromMinutes(30)));
+    }
+
+    [Fact]
+    public void MatchesFilter_ProxyingMediaServerStillCountsAsPlayback()
+    {
+        // Ether proxies a viewer's stream. Its version suffix is a build label
+        // ("-local", "-prewarm"), present on every request, so it is not intent.
+        var start = DateTimeOffset.UtcNow.AddMinutes(-30).ToUnixTimeMilliseconds();
+        var play = Assert.Single(PlaybackHistory.GroupIntoPlays(
+        [
+            PlaybackHistory.BuildSession(
+                CreateRow(
+                    startedAt: start,
+                    endedAt: start + 20 * 60_000,
+                    clientUserAgent: "Ether/0.3.35-prewarm (+https://github.com/braedonsaunders/ether)",
+                    bytesServed: 600_000_000),
+                Providers()),
+        ]));
+
+        Assert.True(PlaybackHistory.MatchesFilter(play, "playback"));
+    }
+
+    [Fact]
+    public void MatchesFilter_TinyFailureFromAnUnknownClientIsNotPlayback()
+    {
+        var start = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var play = Assert.Single(PlaybackHistory.GroupIntoPlays(
+        [
+            PlaybackHistory.BuildSession(
+                CreateRow(
+                    startedAt: start,
+                    endedAt: start + 2_000,
+                    clientUserAgent: "SomeAutomation/1.0",
+                    bytesServed: 20_000,
+                    endReason: ReadSession.EndReasonCode.Error),
+                Providers()),
+        ]));
+
+        Assert.False(play.IsProbe);
+        Assert.False(PlaybackHistory.MatchesFilter(play, "playback"));
+        Assert.True(PlaybackHistory.MatchesFilter(play, "failed"));
     }
 
     [Fact]
@@ -1043,10 +1140,13 @@ public class PlaybackHistoryTests
     public void MatchesFilter_SubstantialDirectReadIsPlaybackRegardlessOfUserAgent(
         string userAgent)
     {
+        var start = DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeMilliseconds();
         var play = Assert.Single(PlaybackHistory.GroupIntoPlays(
         [
             PlaybackHistory.BuildSession(
                 CreateRow(
+                    startedAt: start,
+                    endedAt: start + 5 * 60_000,
                     clientUserAgent: userAgent,
                     bytesServed: 54_000_000),
                 Providers()),
@@ -1056,6 +1156,29 @@ public class PlaybackHistoryTests
         Assert.False(play.IsRcloneActivity);
         Assert.True(play.IsReliablePlayback);
         Assert.True(PlaybackHistory.MatchesFilter(play, "playback"));
+    }
+
+    [Theory]
+    [InlineData("Dalvik/2.1.0 (Linux; U; Android 16)")]
+    [InlineData("Mozilla/5.0 Chrome/138")]
+    [InlineData("Ether/0.4.0-local (+https://github.com/braedonsaunders/ether)")]
+    public void MatchesFilter_ShortBurstFromAnUnidentifiedClientIsNotPlayback(string userAgent)
+    {
+        // Production Ether reads opened 17 titles in one evening, each with a
+        // 25-250 MB burst lasting seconds: inspection, not viewing.
+        var start = DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeMilliseconds();
+        var play = Assert.Single(PlaybackHistory.GroupIntoPlays(
+        [
+            PlaybackHistory.BuildSession(
+                CreateRow(
+                    startedAt: start,
+                    endedAt: start + 12_000,
+                    clientUserAgent: userAgent,
+                    bytesServed: 166_000_000),
+                Providers()),
+        ]));
+
+        Assert.False(PlaybackHistory.MatchesFilter(play, "playback"));
     }
 
     [Fact]

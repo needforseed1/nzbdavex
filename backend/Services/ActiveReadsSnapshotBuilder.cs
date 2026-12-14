@@ -59,7 +59,11 @@ public sealed class ActiveReadsSnapshotBuilder(
             .OrderByDescending(provider => provider.Segments)
             .ToList();
 
-        var plex = plexMonitor?.MatchLive(entry.DavItemId, entry.ClientUserAgent, now.ToUnixTimeMilliseconds());
+        var plex = plexMonitor?.MatchLive(
+            entry.DavItemId,
+            entry.ClientUserAgent,
+            now.ToUnixTimeMilliseconds(),
+            entry.FileName);
         return new ActiveReadSnapshot(
             entry.Id,
             entry.FileName,
@@ -68,8 +72,7 @@ public sealed class ActiveReadsSnapshotBuilder(
             PlaybackHistory.IsLikelyActivePlayback(
                 entry.ClientUserAgent,
                 entry.BytesRead,
-                (live?.ActiveUpstreamWaits ?? 0) > 0 ||
-                (live?.ZeroFilledSegments ?? 0) > 0) || plex is not null,
+                entry.LastActivityAt - entry.StartedAt) || plex is not null,
             PlaybackHistory.IsRcloneUserAgent(entry.ClientUserAgent),
             entry.StartedAt.ToUnixTimeMilliseconds(),
             entry.LastActivityAt.ToUnixTimeMilliseconds(),

@@ -119,12 +119,21 @@ public class ActiveReadsSnapshotBuilderTests
             Id = Guid.NewGuid(),
             ClientUserAgent = "Mozilla/5.0 Chrome/138",
             BytesRead = PlaybackHistory.ProbeMaxBytesServed,
+            LastActivityAt = entry.StartedAt + PlaybackHistory.SustainedPlaybackMinSpan,
         };
         using var genericPayload = JsonDocument.Parse(
             builder.BuildPayload([genericEntry], now));
         var genericRead = Assert.Single(
             genericPayload.RootElement.GetProperty("reads").EnumerateArray());
         Assert.True(genericRead.GetProperty("isLikelyPlayback").GetBoolean());
+
+        // A web player or media server opening a title with a short burst is
+        // inspecting it, not yet playing it.
+        using var burstPayload = JsonDocument.Parse(builder.BuildPayload(
+            [genericEntry with { Id = Guid.NewGuid(), LastActivityAt = entry.StartedAt.AddSeconds(30) }],
+            now));
+        Assert.False(Assert.Single(burstPayload.RootElement.GetProperty("reads").EnumerateArray())
+            .GetProperty("isLikelyPlayback").GetBoolean());
     }
 
     private static ActiveReadSessionSnapshot Session(

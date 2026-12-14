@@ -3,6 +3,7 @@ using NzbWebDAV.Config;
 using NzbWebDAV.Database.Models.Metrics;
 using NzbWebDAV.Models;
 using NzbWebDAV.Services;
+using NzbWebDAV.Services.Plex;
 using static NzbWebDAV.Api.Controllers.GetPlaybackSessions.GetPlaybackSessionsResponse;
 
 namespace NzbWebDAV.Api.Controllers.GetPlaybackSessions;
@@ -28,6 +29,16 @@ public static class PlaybackHistory
     /// file open while transferring very little.
     /// </summary>
     internal const long ProbeMaxBytesServed = 8_000_000;
+
+    /// <summary>
+    /// Media servers and web players open a title with a burst of tens to
+    /// hundreds of megabytes (header, tail index, initial buffer) and close it
+    /// within seconds when they were only inspecting it. Production Ether
+    /// reads showed 17 titles opened this way in one evening, each for under a
+    /// minute. An unidentified client therefore also needs to keep reading
+    /// for this long before its activity counts as viewing.
+    /// </summary>
+    internal static readonly TimeSpan SustainedPlaybackMinSpan = TimeSpan.FromMinutes(2);
 
     // rclone hides the process reading its shared filesystem mount. These
     // thresholds only classify patterns with strong evidence and leave
@@ -65,6 +76,33 @@ public static class PlaybackHistory
         "exoplayer",
         "applecoremedia",
         "avplayer",
+        // Android's platform media player; plain Dalvik is any app's HTTP stack.
+        "stagefright",
+        "libmpv",
+    ];
+
+    // Clients that read media without anyone watching it: generic HTTP
+    // libraries used by servers and scripts, and media managers. Build or
+    // feature labels in a user agent (Ether's "-local" or "-prewarm" builds
+    // carry them for every request, real viewing included) are not intent.
+    private static readonly string[] NonPlaybackUserAgentMarkers =
+    [
+        "undici",
+        "node-fetch",
+        "axios/",
+        "python-requests",
+        "python-urllib",
+        "aiohttp",
+        "curl/",
+        "wget/",
+        "go-http-client",
+        "sonarr",
+        "radarr",
+        "lidarr",
+        "readarr",
+        "whisparr",
+        "bazarr",
+        "prowlarr",
     ];
 
     private static readonly JsonSerializerOptions ProviderStatsJsonOptions = new()
@@ -359,6 +397,13 @@ public static class PlaybackHistory
             .ThenByDescending(x => x.EndedAtUnix)
             .ToList();
         ClassifyLikelyBackgroundActivity(plays);
+
+        // Background-shaped mount reads are not viewing merely because some
+        // Plex session ran at the same time. Only an exact-path observation
+        // proves Plex was reading this file.
+        foreach (var play in plays.Where(play =>
+                     play.IsLikelyBackgroundActivity && play.PlexConfidence != "exact-path"))
+            play.IsPlexPlayback = false;
         return plays;
     }
 
@@ -442,6 +487,20 @@ public static class PlaybackHistory
                 .Select(session => session.Counters)));
         var isProbe = IsProbe(bytesServed, last.EndReason, issues);
         var isRcloneActivity = IsRcloneUserAgent(first.ClientUserAgent);
+        // Finished direct reads are classified by what they did, not what
+        // they called themselves: the user agent is frequently just Dalvik,
+        // stagefright, or a browser after proxies and player stacks. Two
+        // exceptions: clients known not to be players never count, and a
+        // failed or troubled read below the probe size counts only when a
+        // known player made it (an unidentified 20 KB failure is not a play).
+        var isReliablePlayback = !isProbe
+                                 && !isRcloneActivity
+                                 && !IsNonPlaybackClient(group)
+                                 && QualifiesAsDirectPlayback(
+                                     bytesServed,
+                                     endedMs - startedMs,
+                                     group.Any(session =>
+                                         IsRecognizedPlaybackUserAgent(session.ClientUserAgent)));
         var isSymlinkResolution = isRcloneActivity && group.All(session =>
             (session.FileName ?? System.IO.Path.GetFileName(session.Path))
             .EndsWith(".rclonelink", StringComparison.OrdinalIgnoreCase));
@@ -512,10 +571,7 @@ public static class PlaybackHistory
             HasDiagnostics = group.Any(x => x.HasDiagnostics),
             IsProbe = isProbe,
             IsRcloneActivity = isRcloneActivity,
-            // Finished direct reads are classified by what they did, not what
-            // they called themselves. The user agent is frequently just
-            // Dalvik, stagefright, or a browser after proxies and player stacks.
-            IsReliablePlayback = !isProbe && !isRcloneActivity,
+            IsReliablePlayback = isReliablePlayback,
             IsLikelyBackgroundActivity = isSymlinkResolution,
             MountPurpose = isSymlinkResolution ? "symlink-resolution" : null,
             ContentCompletedAtUnix = content?.CompletedAtUnix,
@@ -531,14 +587,27 @@ public static class PlaybackHistory
             // Reading a .rclonelink descriptor is proven mount metadata. A
             // playing Plex session that merely happened at the same time must
             // not promote those few bytes into Playback. An exact-path
-            // prebuffering observation proves Plex was actively buffering this
-            // exact media file, so it remains visible as Playback.
+            // playback or prebuffering observation proves Plex read this exact
+            // media file. Timing alone also matches scans, imports, and reads
+            // made while Plex plays local media, so a time-only session also
+            // needs its title to name the file that was read, and the read must
+            // be sustained: a media manager probing another episode of the
+            // show being watched also matches the title.
             IsPlexPlayback = !isSymlinkResolution
                              && plex is not null
-                             && ((plex.PlexPurpose == "playback"
-                                  && plex.PlexConfidence is "exact-path" or "time-only")
-                                 || (plex.PlexPurpose == "prebuffering"
-                                     && plex.PlexConfidence == "exact-path")),
+                             && (plex.PlexConfidence == "exact-path"
+                                 ? plex.PlexPurpose is "playback" or "prebuffering"
+                                 : plex.PlexConfidence == "time-only"
+                                   && plex.PlexPurpose == "playback"
+                                   && endedMs - startedMs >= SustainedPlaybackMinSpan.TotalMilliseconds
+                                   && PlexTitleMatch.Matches(
+                                       plex.PlexDetail,
+                                       [
+                                           content?.Title,
+                                           content?.NzbName,
+                                           System.IO.Path.GetFileName(first.Path.TrimEnd('/')),
+                                           ..group.Select(session => session.FileName),
+                                       ])),
             Issues = issues,
             Counters = counters,
             Providers = providers,
@@ -868,6 +937,28 @@ public static class PlaybackHistory
     internal static bool IsRcloneUserAgent(string? userAgent) =>
         userAgent?.Contains("rclone", StringComparison.OrdinalIgnoreCase) == true;
 
+    /// <summary>
+    /// A known player (VLC, mpv, Infuse, ...) is only ever opened by a person,
+    /// so any non-probe read from one counts. Other direct clients must move a
+    /// substantial amount of data over a sustained period.
+    /// </summary>
+    internal static bool QualifiesAsDirectPlayback(
+        long bytesServed,
+        long spanMs,
+        bool recognizedPlayer) =>
+        recognizedPlayer
+        || (bytesServed >= ProbeMaxBytesServed
+            && spanMs >= SustainedPlaybackMinSpan.TotalMilliseconds);
+
+    internal static bool IsNonPlaybackUserAgent(string? userAgent) =>
+        !string.IsNullOrWhiteSpace(userAgent) &&
+        NonPlaybackUserAgentMarkers.Any(marker =>
+            userAgent.Contains(marker, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Every read in the group came from a client known not to be a player.</summary>
+    internal static bool IsNonPlaybackClient(IEnumerable<SessionDto> sessions) =>
+        sessions.All(session => IsNonPlaybackUserAgent(session.ClientUserAgent));
+
     internal static bool IsRecognizedPlaybackUserAgent(string? userAgent)
     {
         if (string.IsNullOrWhiteSpace(userAgent)) return false;
@@ -877,19 +968,19 @@ public static class PlaybackHistory
 
     /// <summary>
     /// Live reads do not yet have the completed-session probe classification.
-    /// Known players can be shown immediately; otherwise wait until the direct
-    /// client has transferred enough data to look like playback. A request
-    /// currently suffering viewer-impacting trouble is shown even if it failed
-    /// before reaching the byte threshold.
+    /// Known players can be shown immediately; other direct clients must meet
+    /// the same byte and sustained-reading rule as completed history.
     /// </summary>
     internal static bool IsLikelyActivePlayback(
         string? userAgent,
         long bytesRead,
-        bool hasViewerImpact) =>
+        TimeSpan activeFor) =>
         !IsRcloneUserAgent(userAgent) &&
-        (IsRecognizedPlaybackUserAgent(userAgent) ||
-         bytesRead >= ProbeMaxBytesServed ||
-         hasViewerImpact);
+        !IsNonPlaybackUserAgent(userAgent) &&
+        QualifiesAsDirectPlayback(
+            bytesRead,
+            (long)activeFor.TotalMilliseconds,
+            IsRecognizedPlaybackUserAgent(userAgent));
 
     private static CountersDto MergeCounters(IEnumerable<CountersDto> counters)
     {

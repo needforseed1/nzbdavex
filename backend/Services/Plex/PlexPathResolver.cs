@@ -19,8 +19,22 @@ public sealed class PlexPathResolver(ConfigManager configManager)
             plexMediaPath,
             configManager.GetPlexPathPrefix(),
             configManager.GetPlexLocalPathPrefix());
-        if (localPath is null) return null;
+        if (localPath is not null && TryResolveLink(localPath, out var mapped)) return mapped;
 
+        // Plex and NzbDAVex often mount the library at the same path. A prefix
+        // pair written for the host (for example /mnt/user/media) then points
+        // at a directory this container cannot see, which silently disabled
+        // every exact match. Fall back to Plex's own path when the mapped one
+        // does not resolve.
+        return !string.Equals(localPath, plexMediaPath, StringComparison.Ordinal)
+               && TryResolveLink(plexMediaPath, out var unmapped)
+            ? unmapped
+            : null;
+    }
+
+    private static bool TryResolveLink(string localPath, out Guid id)
+    {
+        id = default;
         try
         {
             var info = SymlinkAndStrmUtil.GetSymlinkOrStrmInfo(new FileInfo(localPath));
@@ -30,14 +44,14 @@ public sealed class PlexPathResolver(ConfigManager configManager)
                 SymlinkAndStrmUtil.StrmInfo strm => strm.TargetUrl,
                 _ => null,
             };
-            return TryExtractDavItemId(target, out var id) ? id : null;
+            return TryExtractDavItemId(target, out id);
         }
         catch (Exception e) when (e is IOException
                                   or UnauthorizedAccessException
                                   or ArgumentException
                                   or NotSupportedException)
         {
-            return null;
+            return false;
         }
     }
 

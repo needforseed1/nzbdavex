@@ -558,6 +558,57 @@ public class PlexReadAttributionMonitorTests
         Assert.Null(multiLive.Product);
     }
 
+    [Fact]
+    public void LiveAttributionAcceptsAnUnresolvedSessionOnlyWhenItsTitleNamesTheFile()
+    {
+        using var client = new PlexClient();
+        var monitor = CreateMonitor(client);
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var server = new PlexServerInfo("Plex", "1", "server");
+        monitor.RecordSessions(
+        [
+            new PlexSessionObservation
+            {
+                SessionKey = "one",
+                State = "playing",
+                Title = "The L Word · Season 4 · Long Time Coming",
+                MediaPartPath = "/library/not-a-link.mkv",
+            },
+        ], server, now);
+
+        Assert.Equal("time-only", monitor.MatchLive(
+            Guid.NewGuid(), "rclone/v1.75", now, "The.L.Word.S04E12.1080p.mkv")?.Confidence);
+        Assert.Null(monitor.MatchLive(
+            Guid.NewGuid(), "rclone/v1.75", now, "Clarksons.Farm.S01E03.mkv"));
+    }
+
+    [Fact]
+    public void HostPrefixMappingFallsBackToPlexPathWhenTheMappedPathIsAbsent()
+    {
+        // Plex and NzbDAVex mounted the library at the same path, but the
+        // prefix pair was written for the host. Production never produced an
+        // exact match because the mapped directory did not exist in-container.
+        var directory = Directory.CreateTempSubdirectory("nzbdavex-plex-prefix-");
+        try
+        {
+            var id = Guid.NewGuid();
+            var mediaPath = Path.Combine(directory.FullName, "episode.mkv");
+            File.CreateSymbolicLink(mediaPath, $"/mount/.ids/{id}");
+            var config = new ConfigManager();
+            config.ApplyChanges(new Dictionary<string, string?>
+            {
+                ["plex.path-prefix"] = directory.FullName,
+                ["plex.local-path-prefix"] = Path.Combine(directory.FullName, "missing-host-root"),
+            });
+
+            Assert.Equal(id, new PlexPathResolver(config).ResolveDavItemId(mediaPath));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     private static PlexReadAttributionMonitor CreateMonitor(PlexClient client)
     {
         var config = new ConfigManager();

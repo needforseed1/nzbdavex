@@ -103,7 +103,8 @@ public class PlaybackHistoryPagingTests
     [InlineData("long-gap", false)]
     [InlineData("exact-gap", true)]
     [InlineData("android-stacks", true)]
-    [InlineData("null-and-empty-client", true)]
+    [InlineData("null-and-empty-client", false)]
+    [InlineData("null-and-empty-client-sustained", true)]
     [InlineData("mount-read", false)]
     [InlineData("since-excludes-older", false)]
     [InlineData("since-includes-end", true)]
@@ -138,8 +139,15 @@ public class PlaybackHistoryPagingTests
                 newer.ClientUserAgent = "STAGEFRIGHT/1.2";
                 break;
             case "null-and-empty-client":
+                // An unidentified client needs sustained reading, not just bytes.
                 older.ClientIp = older.ClientUserAgent = null;
                 newer.ClientIp = newer.ClientUserAgent = "";
+                break;
+            case "null-and-empty-client-sustained":
+                older.ClientIp = older.ClientUserAgent = null;
+                newer.ClientIp = newer.ClientUserAgent = "";
+                newer.StartedAt = older.EndedAt + 200_000;
+                newer.EndedAt = newer.StartedAt + newer.DurationMs;
                 break;
             case "mount-read":
                 older.ClientUserAgent = newer.ClientUserAgent = "rclone/v1.75";

@@ -17,7 +17,11 @@ internal static class PlaybackPageClassification
         long? sinceMs,
         CancellationToken cancellationToken = default)
     {
-        var candidates = plays.Where(play => play.IsProbe && !play.IsRcloneActivity).ToList();
+        var candidates = plays.Where(play =>
+                play.IsProbe
+                && !play.IsRcloneActivity
+                && !PlaybackHistory.IsNonPlaybackClient(play.Sessions))
+            .ToList();
         if (candidates.Count == 0) return;
 
         var candidateIds = JsonSerializer.Serialize(candidates.Select(play => play.Key));
@@ -27,7 +31,7 @@ internal static class PlaybackPageClassification
         // use lowercase, so normalize the JSON IDs before the indexed lookup.
         // Identity and gap rules mirror PlaybackHistory.GroupIntoPlays: Android
         // HTTP/media stacks share an identity; other user agents remain exact.
-        var playbackKeys = await metrics.Database.SqlQuery<string>($"""
+        var playbackKeys = await metrics.Database.SqlQuery<PlayTotal>($"""
             WITH CandidateRows AS (
                 SELECT Id, DavItemId, Path
                 FROM ReadSessions
@@ -70,21 +74,36 @@ internal static class PlaybackPageClassification
                     ) AS PlayNumber
                 FROM PreviousEnds
             ), PlayTotals AS (
-                SELECT Id, SUM(BytesServed) OVER (
-                    PARTITION BY ContentKey, ClientAddress, ClientIdentity, PlayNumber
-                ) AS PlayBytes
+                SELECT Id,
+                    SUM(BytesServed) OVER (
+                        PARTITION BY ContentKey, ClientAddress, ClientIdentity, PlayNumber
+                    ) AS PlayBytes,
+                    MAX(EndedAt) OVER (
+                        PARTITION BY ContentKey, ClientAddress, ClientIdentity, PlayNumber
+                    ) - MIN(StartedAt) OVER (
+                        PARTITION BY ContentKey, ClientAddress, ClientIdentity, PlayNumber
+                    ) AS PlaySpanMs
                 FROM PlayGroups
             )
-            SELECT LOWER(Id) AS Value FROM PlayTotals
+            SELECT LOWER(Id) AS Id, PlayBytes, PlaySpanMs FROM PlayTotals
             WHERE PlayBytes >= {PlaybackHistory.ProbeMaxBytesServed}
               AND Id IN (SELECT Id FROM CandidateRows)
             """).ToListAsync(cancellationToken).ConfigureAwait(false);
 
-        var keys = playbackKeys.ToHashSet(StringComparer.Ordinal);
-        foreach (var play in candidates.Where(play => keys.Contains(play.Key)))
+        // The same rule as an unsplit play: a known player qualifies on bytes;
+        // any other client must also have kept reading for a sustained span.
+        var totals = playbackKeys.ToDictionary(row => row.Id, StringComparer.Ordinal);
+        foreach (var play in candidates)
         {
+            if (!totals.TryGetValue(play.Key, out var total)) continue;
+            var recognizedPlayer = play.Sessions.Any(session =>
+                PlaybackHistory.IsRecognizedPlaybackUserAgent(session.ClientUserAgent));
+            if (!PlaybackHistory.QualifiesAsDirectPlayback(
+                    total.PlayBytes, total.PlaySpanMs, recognizedPlayer)) continue;
             play.IsProbe = false;
             play.IsReliablePlayback = true;
         }
     }
+
+    internal sealed record PlayTotal(string Id, long PlayBytes, long PlaySpanMs);
 }
