@@ -10,6 +10,7 @@ public partial class DavMultipartFile
     public Guid Id { get; set; } // foreign key to DavItem.Id
 
     [MemoryPackOrder(1)]
+    [MultipartMetadata]
     public Meta Metadata { get; set; }
 
     // navigation helpers

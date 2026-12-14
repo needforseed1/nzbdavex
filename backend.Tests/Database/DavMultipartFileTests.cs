@@ -6,6 +6,51 @@ namespace NzbWebDAV.Tests.Database;
 
 public partial class DavMultipartFileTests
 {
+    // Serialized with the original f255fee model, independent of the compatibility reader.
+    [Fact]
+    public void AugustEmptyTailReadsAsCompleteFile()
+    {
+        var bytes = Convert.FromBase64String(
+            "AhBYAAAAAAAAAAAAAAAAAAAAAAcBPgEEBAQE/wEAAAADEBMTAQAAAPv///8EAAAAaGVhZAIICAAAAAAAAAAAZAAAAAAAAAACCAgKAAAAAAAAAGQAAAAAAAAAAP//////////AAAAAAAAAAA=");
+        var meta = MemoryPackSerializer.Deserialize<DavMultipartFile>(bytes)!.Metadata;
+
+        Assert.False(meta.IsLazy);
+        Assert.Equal("head", Assert.Single(Assert.Single(meta.FileParts).SegmentIds));
+        Assert.Empty(meta.PendingParts);
+        Assert.Null(meta.ExpectedRarFileSize);
+    }
+
+    [Fact]
+    public void AugustResolvedTailFollowsPendingMiddleAfterReload()
+    {
+        var bytes = Convert.FromBase64String(
+            "AhCEzAAAAAAAAAAAAAAAAAAAAAAABwE+AQ0ENT7/AQAAAAMQExMBAAAA+////wQAAABoZWFkAggIAAAAAAAAAABkAAAAAAAAAAIICAoAAAAAAAAAZAAAAAAAAAAB+v///wUAAABhLm1rdv////8BAAAAAxITCAEAAAD5////BgAAAG1pZGRsZQIICAAAAAAAAAAAZAAAAAAAAABVAAAAAAAAAAEAAAADEBMTAQAAAPv///8EAAAAdGFpbAIICAAAAAAAAAAAZAAAAAAAAAACCAgKAAAAAAAAAGQAAAAAAAAA");
+        var file = MemoryPackSerializer.Deserialize<DavMultipartFile>(bytes)!;
+        var meta = MemoryPackSerializer.Deserialize<DavMultipartFile>(MemoryPackSerializer.Serialize(file))!.Metadata;
+
+        Assert.True(meta.IsLazy);
+        Assert.Equal("a.mkv", meta.PathInArchive);
+        Assert.Equal("head", Assert.Single(Assert.Single(meta.FileParts).SegmentIds));
+        Assert.Equal(["middle", "tail"], meta.PendingParts.Select(p => p.SegmentIds.Single()));
+        Assert.Equal(90, meta.PendingParts[1].EstimatedDataSize);
+        Assert.Equal(new LongRange(0, 100), meta.PendingParts[1].SegmentIdByteRange);
+        Assert.Null(meta.ExpectedRarFileSize);
+    }
+
+    [Fact]
+    public void CurrentMetadataRetainsHeaderEvidence()
+    {
+        var file = new DavMultipartFile
+        {
+            Metadata = new() { ExpectedRarFileSize = 5_000_000_000, RarHeaderIdentity = "fingerprint" }
+        };
+        var bytes = MemoryPackSerializer.Serialize(file);
+        var meta = MemoryPackSerializer.Deserialize<DavMultipartFile>(bytes)!.Metadata;
+
+        Assert.Equal(5_000_000_000, meta.ExpectedRarFileSize);
+        Assert.Equal("fingerprint", meta.RarHeaderIdentity);
+    }
+
     [Fact]
     public void PendingHeaderPrefixSurvivesBlobRoundTrip()
     {
