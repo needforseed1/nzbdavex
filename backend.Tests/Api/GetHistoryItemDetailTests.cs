@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using NzbWebDAV.Api.Controllers.ClearWatchdogEntries;
 using NzbWebDAV.Api.Controllers.GetHistoryItemDetail;
 using NzbWebDAV.Api.Controllers.GetWatchdogEntries;
 using NzbWebDAV.Api.SabControllers.GetHistory;
@@ -8,6 +9,7 @@ using NzbWebDAV.Api.SabControllers.GetQueue;
 using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models;
+using NzbWebDAV.Database.Models.Metrics;
 using NzbWebDAV.Services;
 
 namespace NzbWebDAV.Tests.Api;
@@ -479,5 +481,525 @@ public class GetHistoryItemDetailTests
         });
         Assert.Equal(0, byImporting.History.TotalCount);
         Assert.Empty(byImporting.History.Slots);
+    }
+
+    [Fact]
+    public async Task BuildDetailAsync_IncludesSegmentsEncryptedMountPathsAndHealthHistory()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new DavDatabaseContext(new DbContextOptionsBuilder<DavDatabaseContext>()
+            .UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+
+        var config = new ConfigManager();
+        config.UpdateValues([
+            new() { ConfigName = "api.key", ConfigValue = "test-key" },
+            new() { ConfigName = "api.strm-key", ConfigValue = "strm-secret" },
+            new() { ConfigName = "rclone.mount-dir", ConfigValue = "/mnt/user/media/remote/nzbdav" },
+            new() { ConfigName = "media.library-dir", ConfigValue = "/mnt/user/media" },
+            new() { ConfigName = "arr.instances", ConfigValue = "{\"RadarrInstances\":[{\"Host\":\"http://radarr:7878\",\"ApiKey\":\"abc\"}],\"SonarrInstances\":[],\"QueueRules\":[]}" },
+        ]);
+
+        var clickId = Guid.NewGuid();
+        var winningQueueItemId = Guid.NewGuid();
+        var catFolder = DavItem.New(
+            Guid.NewGuid(), DavItem.ContentFolder, "movies", null,
+            DavItem.ItemType.Directory, DavItem.ItemSubType.Directory,
+            null, null, null, null);
+        var releaseFolder = DavItem.New(
+            Guid.NewGuid(), catFolder, "Practical.Magic.2.2026", null,
+            DavItem.ItemType.Directory, DavItem.ItemSubType.Directory,
+            null, null, null, null);
+        var releaseDate = DateTimeOffset.UtcNow.AddDays(-5);
+        var lastCheck = DateTimeOffset.UtcNow.AddMinutes(-15);
+        // Simulate post-import state: HistoryItemId is null, NzbBlobId links to winningQueueItemId.
+        var videoFile = DavItem.New(
+            Guid.NewGuid(), releaseFolder, "Practical.Magic.2.2026.mkv", 69_900_000_000,
+            DavItem.ItemType.UsenetFile, DavItem.ItemSubType.MultipartFile,
+            releaseDate, lastCheck, historyItemId: null, fileBlobId: null, nzbBlobId: winningQueueItemId);
+
+        db.Items.AddRange(catFolder, releaseFolder, videoFile);
+        db.MultipartFiles.Add(new DavMultipartFile
+        {
+            Id = videoFile.Id,
+            Metadata = new DavMultipartFile.Meta
+            {
+                ArchivePassword = "secret",
+                FileParts =
+                [
+                    new DavMultipartFile.FilePart { SegmentIds = ["seg1", "seg2", "seg3"] },
+                ],
+                PendingParts =
+                [
+                    new DavMultipartFile.PendingPart { SegmentIds = ["seg4", "seg5"] },
+                ],
+            },
+        });
+        db.NzbNames.Add(new NzbName { Id = winningQueueItemId, FileName = "Practical.Magic.2.2026.nzb" });
+        db.WatchdogEntries.Add(new WatchdogEntry
+        {
+            ClickId = clickId,
+            QueueItemId = winningQueueItemId,
+            AttemptedAt = DateTimeOffset.UtcNow.AddHours(-2),
+            ContentType = "movies",
+            RequestedTitle = "Practical.Magic.2.2026",
+            CandidateTitle = "Practical.Magic.2.2026",
+            IndexerName = "NZBGeek",
+            Size = 69_900_000_000,
+            RankIndex = 0,
+            Result = WatchdogEntry.Outcome.QueueCompleted,
+            DurationMs = 450,
+            IsWinner = true,
+        });
+        var olderCheck = new HealthCheckResult
+        {
+            Id = Guid.NewGuid(),
+            CreatedAt = DateTimeOffset.UtcNow.AddHours(-3),
+            DavItemId = videoFile.Id,
+            Path = videoFile.Path,
+            Result = HealthCheckResult.HealthResult.Healthy,
+            RepairStatus = HealthCheckResult.RepairAction.None,
+            Details = new HealthCheckDetails { DurationMs = 1200, CheckedSegments = 5, TotalSegments = 5 },
+        };
+        var latestUnhealthy = new HealthCheckResult
+        {
+            Id = Guid.NewGuid(),
+            CreatedAt = DateTimeOffset.UtcNow.AddMinutes(-15),
+            DavItemId = videoFile.Id,
+            Path = videoFile.Path,
+            Result = HealthCheckResult.HealthResult.Unhealthy,
+            RepairStatus = HealthCheckResult.RepairAction.ActionNeeded,
+            Message = "Missing article seg4",
+            Details = new HealthCheckDetails { DurationMs = 800, CheckedSegments = 3, TotalSegments = 5, Manual = true },
+        };
+        db.HealthCheckResults.AddRange(olderCheck, latestUnhealthy);
+        await db.SaveChangesAsync();
+
+        // Lookup by ClickId (distinct from winningQueueItemId) still finds mounted file via winner's QueueItemId!
+        var detail = await GetHistoryItemDetailController.BuildDetailAsync(
+            clickId, db, config, includeReads: false, blobExists: id => id == winningQueueItemId);
+
+        Assert.NotNull(detail);
+        Assert.Equal("File", detail.Kind);
+        Assert.True(detail.Encrypted);
+        Assert.Equal(5, detail.SegmentCount);
+        Assert.Equal(releaseDate.ToUnixTimeSeconds(), detail.ReleaseDateUnix);
+        Assert.Equal(2, detail.MountPaths.Count);
+        Assert.Equal("/mnt/user/media/remote/nzbdav/completed-symlinks/movies/Practical.Magic.2.2026/Practical.Magic.2.2026.mkv", detail.MountPaths[0]);
+        Assert.Contains("/mnt/user/media/remote/nzbdav/.ids/", detail.MountPaths[1]);
+        Assert.EndsWith(videoFile.Id.ToString(), detail.MountPaths[1]);
+
+        Assert.NotNull(detail.Health);
+        Assert.Equal("Unhealthy", detail.Health.Status);
+        Assert.Equal(latestUnhealthy.Id.ToString(), detail.Health.RepairResultId);
+        Assert.True(detail.Health.CanRepairViaArr);
+        Assert.Equal(2, detail.Health.History.Count);
+        Assert.Equal("Unhealthy", detail.Health.History[0].Result);
+        Assert.True(detail.Health.History[0].Manual);
+        Assert.Equal("Missing article seg4", detail.Health.History[0].Message);
+        Assert.Equal("Healthy", detail.Health.History[1].Result);
+    }
+
+    [Fact]
+    public void BuildReadsSummary_ComputesMedianFirstByteAndRecentSessions()
+    {
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var sessions = new List<ReadSession>
+        {
+            new()
+            {
+                Id = Guid.NewGuid(),
+                EndedAt = nowMs - 60_000,
+                DurationMs = 15_000,
+                Path = "/content/movies/test.mkv",
+                BytesServed = 330_900_000,
+                FirstByteMs = 2196,
+                ClientUserAgent = "rclone/v1.68.2",
+                EndReason = ReadSession.EndReasonCode.Completed,
+            },
+            new()
+            {
+                Id = Guid.NewGuid(),
+                EndedAt = nowMs - 120_000,
+                DurationMs = 12_000,
+                Path = "/content/movies/test.mkv",
+                BytesServed = 331_700_000,
+                FirstByteMs = 1017,
+                ClientUserAgent = "rclone/v1.68.2",
+                EndReason = ReadSession.EndReasonCode.Completed,
+            },
+            new()
+            {
+                Id = Guid.NewGuid(),
+                EndedAt = nowMs - 180_000,
+                DurationMs = 10_000,
+                Path = "/content/movies/test.mkv",
+                BytesServed = 336_700_000,
+                FirstByteMs = 0,
+                PlexPlayer = "Apple TV",
+                EndReason = ReadSession.EndReasonCode.Completed,
+            },
+        };
+
+        var summary = GetHistoryItemDetailController.BuildReadsSummary(sessions);
+        Assert.Equal(3, summary.Count);
+        Assert.Equal(999_300_000, summary.TotalBytesServed);
+        Assert.Equal(1017, summary.MedianFirstByteMs);
+        Assert.Equal("WebDAV", summary.LastClient);
+        Assert.Equal(3, summary.Recent.Count);
+        Assert.Equal("WebDAV", summary.Recent[0].Source);
+        Assert.Equal(2196, summary.Recent[0].FirstByteMs);
+        Assert.Equal("Apple TV", summary.Recent[2].Source);
+        Assert.Equal(0, summary.Recent[2].FirstByteMs);
+    }
+
+    [Fact]
+    public async Task BuildDetailAsync_ReportsPartialImportSampledHealthInsteadOfUnchecked()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new DavDatabaseContext(new DbContextOptionsBuilder<DavDatabaseContext>()
+            .UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+
+        var config = new ConfigManager();
+        config.UpdateValues([
+            new() { ConfigName = "api.key", ConfigValue = "test-key" },
+            new() { ConfigName = "api.strm-key", ConfigValue = "strm-secret" },
+        ]);
+
+        var queueItemId = Guid.NewGuid();
+        var catFolder = DavItem.New(
+            Guid.NewGuid(), DavItem.ContentFolder, "tv-dav", null,
+            DavItem.ItemType.Directory, DavItem.ItemSubType.Directory,
+            null, null, null, null);
+        var releaseFolder = DavItem.New(
+            Guid.NewGuid(), catFolder, "Sopranos.S02E13", null,
+            DavItem.ItemType.Directory, DavItem.ItemSubType.Directory,
+            null, null, null, null);
+        var videoFile = DavItem.New(
+            Guid.NewGuid(), releaseFolder, "Sopranos.S02E13.mkv", 28_340_000_000,
+            DavItem.ItemType.UsenetFile, DavItem.ItemSubType.NzbFile,
+            DateTimeOffset.UtcNow, lastHealthCheck: null, historyItemId: null, fileBlobId: null, nzbBlobId: queueItemId);
+
+        db.Items.AddRange(catFolder, releaseFolder, videoFile);
+        db.NzbFiles.Add(new DavNzbFile
+        {
+            Id = videoFile.Id,
+            SegmentIds = Enumerable.Range(0, 1000).Select(i => $"seg-{i}").ToArray(),
+        });
+        db.WatchdogEntries.Add(new WatchdogEntry
+        {
+            ClickId = queueItemId,
+            QueueItemId = queueItemId,
+            AttemptedAt = DateTimeOffset.UtcNow.AddMinutes(-5),
+            ContentType = "tv-dav",
+            RequestedTitle = "Sopranos.S02E13",
+            CandidateTitle = "Sopranos.S02E13",
+            IndexerName = "NZBGeek",
+            Size = 28_340_000_000,
+            RankIndex = 0,
+            Result = WatchdogEntry.Outcome.QueueCompleted,
+            DurationMs = 500,
+            HealthStatsJson = JsonSerializer.Serialize(new
+            {
+                TotalArticles = 504,
+                FoundArticles = 504,
+                MissingArticles = 0,
+                Providers = Array.Empty<object>(),
+            }),
+            IsWinner = true,
+        });
+        await db.SaveChangesAsync();
+
+        var detail = await GetHistoryItemDetailController.BuildDetailAsync(
+            queueItemId, db, config, includeReads: false, blobExists: _ => false);
+
+        Assert.NotNull(detail?.Health);
+        Assert.Equal("Healthy", detail.Health.Status);
+        Assert.Equal("sampled", detail.Health.Scope);
+        Assert.Equal(504, detail.Health.CheckedArticles);
+        Assert.Equal(1000, detail.Health.TotalArticles);
+        Assert.NotNull(detail.Health.LastCheckUnix);
+    }
+
+    [Fact]
+    public async Task BuildDetailAndHistory_HidesNzbBlobIdWhenBlobMissingOnDisk()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new DavDatabaseContext(new DbContextOptionsBuilder<DavDatabaseContext>()
+            .UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+
+        var config = new ConfigManager();
+        config.UpdateValues([new() { ConfigName = "api.key", ConfigValue = "test-key" }]);
+
+        var presentId = Guid.NewGuid();
+        var missingId = Guid.NewGuid();
+        db.NzbNames.AddRange(
+            new NzbName { Id = presentId, FileName = "Present.nzb" },
+            new NzbName { Id = missingId, FileName = "Pruned.nzb" });
+        db.HistoryItems.AddRange(
+            new HistoryItem
+            {
+                Id = presentId,
+                CreatedAt = DateTime.Now.AddMinutes(-2),
+                FileName = "Present.nzb",
+                JobName = "Present",
+                Category = "movies",
+                DownloadStatus = HistoryItem.DownloadStatusOption.Completed,
+                TotalSegmentBytes = 1000,
+                NzbBlobId = presentId,
+            },
+            new HistoryItem
+            {
+                Id = missingId,
+                CreatedAt = DateTime.Now.AddMinutes(-1),
+                FileName = "Pruned.nzb",
+                JobName = "Pruned",
+                Category = "movies",
+                DownloadStatus = HistoryItem.DownloadStatusOption.Completed,
+                TotalSegmentBytes = 1000,
+                NzbBlobId = missingId,
+            });
+        await db.SaveChangesAsync();
+
+        bool BlobExists(Guid id) => id == presentId;
+
+        var presentDetail = await GetHistoryItemDetailController.BuildDetailAsync(
+            presentId, db, config, includeReads: false, blobExists: BlobExists);
+        var missingDetail = await GetHistoryItemDetailController.BuildDetailAsync(
+            missingId, db, config, includeReads: false, blobExists: BlobExists);
+
+        Assert.Equal(presentId.ToString(), presentDetail?.NzbBlobId);
+        Assert.Null(missingDetail?.NzbBlobId);
+
+        var controller = new GetHistoryController(
+            new Microsoft.AspNetCore.Http.DefaultHttpContext(),
+            new DavDatabaseClient(db),
+            config,
+            new ProviderUsageTracker(),
+            settlementSignal: null,
+            longPollTimeout: null,
+            blobExists: BlobExists);
+        var history = await controller.GetHistoryAsync(new GetHistoryRequest { Limit = 10 });
+        var slotsById = history.History.Slots.ToDictionary(s => s.NzoId);
+
+        Assert.Equal(presentId.ToString(), slotsById[presentId.ToString()].NzbBlobId);
+        Assert.Null(slotsById[missingId.ToString()].NzbBlobId);
+    }
+
+    [Fact]
+    public async Task BuildDetailAsync_HandlesSidecarPrimaryFileAndStrmMountPaths()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new DavDatabaseContext(new DbContextOptionsBuilder<DavDatabaseContext>()
+            .UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+
+        var symlinkConfig = new ConfigManager();
+        symlinkConfig.UpdateValues([
+            new() { ConfigName = "api.key", ConfigValue = "test-key" },
+            new() { ConfigName = "api.strm-key", ConfigValue = "strm-secret" },
+            new() { ConfigName = "api.import-strategy", ConfigValue = "symlinks" },
+            new() { ConfigName = "rclone.mount-dir", ConfigValue = "/mnt/remote/nzbdav" },
+        ]);
+
+        var historyId = Guid.NewGuid();
+        var catFolder = DavItem.New(
+            Guid.NewGuid(), DavItem.ContentFolder, "movies", null,
+            DavItem.ItemType.Directory, DavItem.ItemSubType.Directory,
+            null, null, null, null);
+        var releaseFolder = DavItem.New(
+            Guid.NewGuid(), catFolder, "Dune.2021", null,
+            DavItem.ItemType.Directory, DavItem.ItemSubType.Directory,
+            null, null, historyId, null);
+        var videoFile = DavItem.New(
+            Guid.NewGuid(), releaseFolder, "Dune.2021.mkv", 25_000_000_000,
+            DavItem.ItemType.UsenetFile, DavItem.ItemSubType.NzbFile,
+            null, null, historyId, null);
+        var subtitleFile = DavItem.New(
+            Guid.NewGuid(), releaseFolder, "Dune.2021.en.srt", 45_000,
+            DavItem.ItemType.UsenetFile, DavItem.ItemSubType.NzbFile,
+            null, null, historyId, null);
+
+        db.Items.AddRange(catFolder, releaseFolder, videoFile, subtitleFile);
+        db.HistoryItems.Add(new HistoryItem
+        {
+            Id = historyId,
+            CreatedAt = DateTime.Now,
+            FileName = "Dune.2021.nzb",
+            JobName = "Dune.2021",
+            Category = "movies",
+            DownloadStatus = HistoryItem.DownloadStatusOption.Completed,
+            TotalSegmentBytes = 25_000_045_000,
+            DownloadDirId = releaseFolder.Id,
+        });
+        await db.SaveChangesAsync();
+
+        var symlinkDetail = await GetHistoryItemDetailController.BuildDetailAsync(
+            historyId, db, symlinkConfig, includeReads: false, blobExists: _ => false);
+
+        Assert.NotNull(symlinkDetail);
+        Assert.Equal("Folder", symlinkDetail.Kind);
+        Assert.Equal(2, symlinkDetail.MountPaths.Count);
+        Assert.Equal("/mnt/remote/nzbdav/completed-symlinks/movies/Dune.2021", symlinkDetail.MountPaths[0]);
+        Assert.Contains($"/.ids/", symlinkDetail.MountPaths[1]);
+        Assert.Contains(videoFile.Id.ToString(), symlinkDetail.MountPaths[1]);
+
+        var strmConfig = new ConfigManager();
+        strmConfig.UpdateValues([
+            new() { ConfigName = "api.key", ConfigValue = "test-key" },
+            new() { ConfigName = "api.import-strategy", ConfigValue = "strm" },
+            new() { ConfigName = "api.completed-downloads-dir", ConfigValue = "/data/strm-completed" },
+        ]);
+
+        var strmDetail = await GetHistoryItemDetailController.BuildDetailAsync(
+            historyId, db, strmConfig, includeReads: false, blobExists: _ => false);
+
+        Assert.NotNull(strmDetail);
+        var strmPath = Assert.Single(strmDetail.MountPaths);
+        Assert.Equal("/data/strm-completed/movies/Dune.2021", strmPath);
+    }
+
+    [Fact]
+    public async Task GetHistoryAsync_SearchMatchesWatchdogCandidateAndProviderHost()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new DavDatabaseContext(new DbContextOptionsBuilder<DavDatabaseContext>()
+            .UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+
+        var config = new ConfigManager();
+        config.UpdateValues([new() { ConfigName = "api.key", ConfigValue = "test-key" }]);
+
+        var matchedId = Guid.NewGuid();
+        var otherId = Guid.NewGuid();
+        db.HistoryItems.AddRange(
+            new HistoryItem
+            {
+                Id = matchedId,
+                CreatedAt = DateTime.Now.AddMinutes(-10),
+                FileName = "Show.S01E01.nzb",
+                JobName = "Show.S01E01",
+                Category = "tv",
+                DownloadStatus = HistoryItem.DownloadStatusOption.Completed,
+                TotalSegmentBytes = 1000,
+            },
+            new HistoryItem
+            {
+                Id = otherId,
+                CreatedAt = DateTime.Now.AddMinutes(-5),
+                FileName = "Other.Show.nzb",
+                JobName = "Other.Show",
+                Category = "tv",
+                DownloadStatus = HistoryItem.DownloadStatusOption.Completed,
+                TotalSegmentBytes = 1000,
+            });
+        db.WatchdogEntries.Add(new WatchdogEntry
+        {
+            ClickId = matchedId,
+            QueueItemId = matchedId,
+            AttemptedAt = DateTimeOffset.UtcNow.AddMinutes(-10),
+            ContentType = "tv",
+            RequestedTitle = "Show.S01E01",
+            CandidateTitle = "Show.S01E01.PROPER.2160p",
+            IndexerName = "NZBGeek",
+            ProviderHost = "news.eweka.nl (100%)",
+            Size = 1000,
+            RankIndex = 0,
+            Result = WatchdogEntry.Outcome.QueueCompleted,
+            DurationMs = 500,
+            IsWinner = true,
+        });
+        await db.SaveChangesAsync();
+
+        var controller = new GetHistoryController(
+            new Microsoft.AspNetCore.Http.DefaultHttpContext(),
+            new DavDatabaseClient(db),
+            config,
+            new ProviderUsageTracker(),
+            settlementSignal: null,
+            longPollTimeout: null,
+            blobExists: _ => false);
+
+        var byProvider = await controller.GetHistoryAsync(new GetHistoryRequest { Limit = 10, Search = "eweka" });
+        Assert.Equal(matchedId.ToString(), Assert.Single(byProvider.History.Slots).NzoId);
+
+        var byCandidate = await controller.GetHistoryAsync(new GetHistoryRequest { Limit = 10, Search = "PROPER.2160p" });
+        Assert.Equal(matchedId.ToString(), Assert.Single(byCandidate.History.Slots).NzoId);
+    }
+
+    [Fact]
+    public async Task ClearWatchdogEntries_DeletesTargetedClickIdsWithoutAffectingOthers()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new DavDatabaseContext(new DbContextOptionsBuilder<DavDatabaseContext>()
+            .UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+
+        var clickA = Guid.NewGuid();
+        var clickB = Guid.NewGuid();
+        db.WatchdogEntries.AddRange(
+            new WatchdogEntry
+            {
+                ClickId = clickA,
+                AttemptedAt = DateTimeOffset.UtcNow.AddMinutes(-2),
+                ContentType = "tv-dav",
+                RequestedTitle = "Show.A",
+                CandidateTitle = "Show.A.Attempt1",
+                IndexerName = "NZBGeek",
+                Size = 1000,
+                RankIndex = 0,
+                Result = WatchdogEntry.Outcome.PreVerifyDead,
+                DurationMs = 100,
+                IsWinner = false,
+            },
+            new WatchdogEntry
+            {
+                ClickId = clickA,
+                QueueItemId = clickA,
+                AttemptedAt = DateTimeOffset.UtcNow.AddMinutes(-1),
+                ContentType = "tv-dav",
+                RequestedTitle = "Show.A",
+                CandidateTitle = "Show.A.Attempt2",
+                IndexerName = "NZBGeek",
+                Size = 1000,
+                RankIndex = 1,
+                Result = WatchdogEntry.Outcome.QueueCompleted,
+                DurationMs = 500,
+                IsWinner = true,
+            },
+            new WatchdogEntry
+            {
+                ClickId = clickB,
+                QueueItemId = clickB,
+                AttemptedAt = DateTimeOffset.UtcNow,
+                ContentType = "tv-dav",
+                RequestedTitle = "Show.B",
+                CandidateTitle = "Show.B",
+                IndexerName = "DrunkenSlug",
+                Size = 2000,
+                RankIndex = 0,
+                Result = WatchdogEntry.Outcome.QueueCompleted,
+                DurationMs = 400,
+                IsWinner = true,
+            });
+        await db.SaveChangesAsync();
+
+        var deleted = await ClearWatchdogEntriesController.DeleteAsync(db, [clickA]);
+        Assert.Equal(2, deleted);
+
+        var remaining = await db.WatchdogEntries.AsNoTracking().ToListAsync();
+        Assert.Equal(clickB, Assert.Single(remaining).ClickId);
+
+        var clearedAll = await ClearWatchdogEntriesController.DeleteAsync(db, clickIds: null);
+        Assert.Equal(1, clearedAll);
+        Assert.Empty(await db.WatchdogEntries.AsNoTracking().ToListAsync());
     }
 }

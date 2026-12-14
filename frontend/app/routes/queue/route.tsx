@@ -153,8 +153,11 @@ export default function Queue(props: Route.ComponentProps) {
         historyItemId ? `h:${historyItemId}` : null,
     );
     const [pendingRemoval, setPendingRemoval] = useState<RemovalTarget | null>(null);
+    const [selectedWatchdogIds, setSelectedWatchdogIds] = useState<Set<string>>(() => new Set());
+    const [removingWatchdogIds, setRemovingWatchdogIds] = useState<Set<string>>(() => new Set());
     const [clearingWatchdog, setClearingWatchdog] = useState(false);
     const [nowMs, setNowMs] = useState(() => Date.now());
+    const [healthUpdate, setHealthUpdate] = useState<{ itemId: string, seq: number } | null>(null);
 
     const uploadCategory = resolveUploadCategory(
         historyCategory,
@@ -302,7 +305,11 @@ export default function Queue(props: Route.ComponentProps) {
         },
     }), [baseHistoryEvents, isWatchdogEnabled, refreshWatchdog]);
 
-    initializeQueueHistoryWebsocket(queueEvents, historyEvents, isQueueLive, isHistoryLive);
+    const onHealthItemStatus = useCallback((itemId: string) => {
+        setHealthUpdate(prev => ({ itemId, seq: (prev?.seq ?? 0) + 1 }));
+    }, []);
+
+    initializeQueueHistoryWebsocket(queueEvents, historyEvents, isQueueLive, isHistoryLive, onHealthItemStatus);
 
     const dropzone = useQueueDropzone(setUploadingFiles, uploadQueueRef, manualCategoryRef, onFilesAdded);
     initializeUploadController(isUploadingRef, uploadQueueRef, uploadingFiles, setUploadingFiles);
@@ -330,11 +337,8 @@ export default function Queue(props: Route.ComponentProps) {
         [allRows, selectedRowKey],
     );
 
-    // Selection state (applies to removable queue + history rows)
-    const selectableRows = useMemo(
-        () => visibleRows.filter(r => r.kind === "queue" || r.kind === "history"),
-        [visibleRows],
-    );
+    // Selection state (applies to all visible queue, history, and watchdog rows)
+    const selectableRows = visibleRows;
     const selectedQueueIds = useMemo(
         () => new Set(
             selectableRows
@@ -351,7 +355,16 @@ export default function Queue(props: Route.ComponentProps) {
         ),
         [selectableRows],
     );
-    const selectedCount = selectedQueueIds.size + selectedHistoryIds.size;
+    const selectedVisibleWatchdogIds = useMemo(
+        () => new Set(
+            selectableRows
+                .filter((r): r is Extract<UnifiedQueueRow, { kind: "watchdog" }> =>
+                    r.kind === "watchdog" && selectedWatchdogIds.has(r.group.clickId))
+                .map(r => r.group.clickId),
+        ),
+        [selectableRows, selectedWatchdogIds],
+    );
+    const selectedCount = selectedQueueIds.size + selectedHistoryIds.size + selectedVisibleWatchdogIds.size;
     const headerCheckboxState: "all" | "some" | "none" =
         selectedCount === 0 ? "none"
             : selectedCount === selectableRows.length && selectableRows.length > 0 ? "all"
@@ -366,13 +379,46 @@ export default function Queue(props: Route.ComponentProps) {
     const onSelectAll = useCallback((isSelected: boolean) => {
         const qIds = new Set<string>();
         const hIds = new Set<string>();
+        const wIds = new Set<string>();
         for (const r of selectableRows) {
             if (r.kind === "queue") qIds.add(r.slot.nzo_id);
             else if (r.kind === "history") hIds.add(r.slot.nzo_id);
+            else wIds.add(r.group.clickId);
         }
         if (qIds.size > 0) queueEvents.onSelectQueueSlots(qIds, isSelected);
         if (hIds.size > 0) historyEvents.onSelectHistorySlots(hIds, isSelected);
+        if (wIds.size > 0) {
+            setSelectedWatchdogIds(prev => {
+                const next = new Set(prev);
+                for (const id of wIds) {
+                    if (isSelected) next.add(id);
+                    else next.delete(id);
+                }
+                return next;
+            });
+        }
     }, [selectableRows, queueEvents, historyEvents]);
+
+    const deleteWatchdogClickIds = useCallback(async (clickIds: string[]): Promise<boolean> => {
+        if (clickIds.length === 0) return true;
+        const form = new FormData();
+        form.append("intent", "delete");
+        for (const id of clickIds) form.append("clickId", id);
+        try {
+            const resp = await fetch("/settings/watchdog-attempts", { method: "POST", body: form });
+            if (!resp.ok) return false;
+            const idSet = new Set(clickIds);
+            setWatchdogEntries(prev => prev.filter(e => !idSet.has(e.clickId) && !(e.queueItemId && idSet.has(e.queueItemId))));
+            setSelectedWatchdogIds(prev => {
+                const next = new Set(prev);
+                for (const id of idSet) next.delete(id);
+                return next;
+            });
+            return true;
+        } catch {
+            return false;
+        }
+    }, []);
 
     const requestRowRemoval = useCallback((row: UnifiedQueueRow) => {
         if (row.kind === "queue") {
@@ -391,23 +437,41 @@ export default function Queue(props: Route.ComponentProps) {
             setPendingRemoval({
                 kind: "single-history",
                 id: row.slot.nzo_id,
+                watchdogClickId: row.watchdogGroup?.clickId,
                 rowKey: row.key,
                 title: row.slot.nzb_name || row.slot.name,
                 hasError: !!row.slot.fail_message,
                 errorMessage: row.slot.fail_message || undefined,
+            });
+        } else {
+            setPendingRemoval({
+                kind: "single-watchdog",
+                clickId: row.group.clickId,
+                rowKey: row.key,
+                title: row.group.requestedTitle,
+                errorMessage: row.group.detailsAttempt?.failReason || undefined,
             });
         }
     }, [queueEvents, selectedRowKey]);
 
     const requestBulkRemoval = useCallback(() => {
         if (selectedCount === 0) return;
+        const watchdogClickIds = new Set(selectedVisibleWatchdogIds);
+        const linkedHistoryWatchdogIds = new Set<string>();
+        for (const r of selectableRows) {
+            if (r.kind === "history" && selectedHistoryIds.has(r.slot.nzo_id) && r.watchdogGroup?.clickId) {
+                linkedHistoryWatchdogIds.add(r.watchdogGroup.clickId);
+            }
+        }
         setPendingRemoval({
             kind: "bulk",
             queueIds: new Set(selectedQueueIds),
             historyIds: new Set(selectedHistoryIds),
+            watchdogClickIds,
+            linkedHistoryWatchdogIds,
             count: selectedCount,
         });
-    }, [selectedCount, selectedQueueIds, selectedHistoryIds]);
+    }, [selectedCount, selectedQueueIds, selectedHistoryIds, selectedVisibleWatchdogIds, selectableRows]);
 
     const executeRemoval = useCallback(async (deleteCompletedFiles?: boolean) => {
         const target = pendingRemoval;
@@ -442,6 +506,9 @@ export default function Queue(props: Route.ComponentProps) {
                     const data = await resp.json();
                     if (data.status === true) {
                         historyEvents.onRemoveHistorySlots(ids);
+                        if (target.watchdogClickId) {
+                            await deleteWatchdogClickIds([target.watchdogClickId]);
+                        }
                         if (selectedRowKey === target.rowKey) setSelectedRowKey(null);
                         return;
                     }
@@ -451,7 +518,19 @@ export default function Queue(props: Route.ComponentProps) {
             return;
         }
 
-        // Bulk removal across queue + history
+        if (target.kind === "single-watchdog") {
+            setRemovingWatchdogIds(prev => new Set(prev).add(target.clickId));
+            const ok = await deleteWatchdogClickIds([target.clickId]);
+            setRemovingWatchdogIds(prev => {
+                const next = new Set(prev);
+                next.delete(target.clickId);
+                return next;
+            });
+            if (ok && selectedRowKey === target.rowKey) setSelectedRowKey(null);
+            return;
+        }
+
+        // Bulk removal across queue + history + watchdog
         if (target.queueIds.size > 0) {
             const uploadingIds = new Set(
                 combinedQueueSlots
@@ -482,6 +561,7 @@ export default function Queue(props: Route.ComponentProps) {
             }
         }
 
+        const watchdogIdsToDelete = new Set(target.watchdogClickIds);
         if (target.historyIds.size > 0) {
             historyEvents.onRemovingHistorySlots(target.historyIds, true);
             try {
@@ -493,6 +573,7 @@ export default function Queue(props: Route.ComponentProps) {
                 });
                 if (resp.ok && (await resp.json()).status === true) {
                     historyEvents.onRemoveHistorySlots(target.historyIds);
+                    for (const cid of target.linkedHistoryWatchdogIds) watchdogIdsToDelete.add(cid);
                 } else {
                     historyEvents.onRemovingHistorySlots(target.historyIds, false);
                 }
@@ -501,13 +582,28 @@ export default function Queue(props: Route.ComponentProps) {
             }
         }
 
+        if (watchdogIdsToDelete.size > 0) {
+            const list = Array.from(watchdogIdsToDelete);
+            setRemovingWatchdogIds(prev => {
+                const next = new Set(prev);
+                for (const id of list) next.add(id);
+                return next;
+            });
+            await deleteWatchdogClickIds(list);
+            setRemovingWatchdogIds(prev => {
+                const next = new Set(prev);
+                for (const id of list) next.delete(id);
+                return next;
+            });
+        }
+
         if (selectedRowKey) {
             const keyId = selectedRowKey.slice(2);
-            if (target.queueIds.has(keyId) || target.historyIds.has(keyId)) {
+            if (target.queueIds.has(keyId) || target.historyIds.has(keyId) || watchdogIdsToDelete.has(keyId)) {
                 setSelectedRowKey(null);
             }
         }
-    }, [pendingRemoval, queueEvents, historyEvents, combinedQueueSlots, selectedRowKey]);
+    }, [pendingRemoval, queueEvents, historyEvents, combinedQueueSlots, selectedRowKey, deleteWatchdogClickIds]);
 
     const clearWatchdog = useCallback(async () => {
         if (!window.confirm("Clear all watchdog attempt logs? Queue and history items are kept.")) return;
@@ -516,6 +612,7 @@ export default function Queue(props: Route.ComponentProps) {
             const resp = await fetch("/settings/watchdog-attempts", { method: "POST" });
             if (resp.ok) {
                 setWatchdogEntries([]);
+                setSelectedWatchdogIds(new Set());
                 if (selectedRowKey?.startsWith("w:")) setSelectedRowKey(null);
             }
         } finally {
@@ -689,6 +786,8 @@ export default function Queue(props: Route.ComponentProps) {
                                         key={row.key}
                                         row={row}
                                         isActiveDetail={selectedRowKey === row.key}
+                                        isWatchdogSelected={row.kind === "watchdog" && selectedWatchdogIds.has(row.group.clickId)}
+                                        isWatchdogRemoving={row.kind === "watchdog" && removingWatchdogIds.has(row.group.clickId)}
                                         nowMs={nowMs}
                                         onOpenDetails={() => setSelectedRowKey(row.key)}
                                         onToggleSelect={isSelected => {
@@ -696,6 +795,13 @@ export default function Queue(props: Route.ComponentProps) {
                                                 queueEvents.onSelectQueueSlots(new Set([row.slot.nzo_id]), isSelected);
                                             } else if (row.kind === "history") {
                                                 historyEvents.onSelectHistorySlots(new Set([row.slot.nzo_id]), isSelected);
+                                            } else {
+                                                setSelectedWatchdogIds(prev => {
+                                                    const next = new Set(prev);
+                                                    if (isSelected) next.add(row.group.clickId);
+                                                    else next.delete(row.group.clickId);
+                                                    return next;
+                                                });
                                             }
                                         }}
                                         onRemove={() => requestRowRemoval(row)}
@@ -725,6 +831,7 @@ export default function Queue(props: Route.ComponentProps) {
             {/* Slide-over Details Drawer */}
             <ItemDetailDrawer
                 row={activeRow}
+                healthUpdate={healthUpdate}
                 onClose={() => setSelectedRowKey(null)}
                 onRemove={requestRowRemoval}
                 onWatchdogRefresh={refreshWatchdog}
@@ -738,14 +845,18 @@ export default function Queue(props: Route.ComponentProps) {
                         ? "Remove from Queue?"
                         : pendingRemoval?.kind === "single-history"
                             ? "Remove from History?"
-                            : "Remove selected items?"
+                            : pendingRemoval?.kind === "single-watchdog"
+                                ? "Remove from Queue?"
+                                : "Remove selected items?"
                 }
                 message={
                     pendingRemoval?.kind === "single-queue" || pendingRemoval?.kind === "single-history"
                         ? pendingRemoval.title
-                        : pendingRemoval
-                            ? `${pendingRemoval.count} selected item(s) will be removed`
-                            : ""
+                        : pendingRemoval?.kind === "single-watchdog"
+                            ? `${pendingRemoval.title} (removes log entry; mounted files are kept)`
+                            : pendingRemoval
+                                ? `${pendingRemoval.count} selected item(s) will be removed`
+                                : ""
                 }
                 checkboxMessage={
                     pendingRemoval?.kind === "single-history" && !pendingRemoval.hasError
@@ -754,7 +865,11 @@ export default function Queue(props: Route.ComponentProps) {
                             ? "Delete mounted files for completed history items"
                             : undefined
                 }
-                errorMessage={pendingRemoval?.kind === "single-history" ? pendingRemoval.errorMessage : undefined}
+                errorMessage={
+                    pendingRemoval?.kind === "single-history" || pendingRemoval?.kind === "single-watchdog"
+                        ? pendingRemoval.errorMessage
+                        : undefined
+                }
                 onConfirm={executeRemoval}
                 onCancel={() => setPendingRemoval(null)}
             />
@@ -765,6 +880,8 @@ export default function Queue(props: Route.ComponentProps) {
 function UnifiedRow({
     row,
     isActiveDetail,
+    isWatchdogSelected,
+    isWatchdogRemoving,
     nowMs,
     onOpenDetails,
     onToggleSelect,
@@ -772,6 +889,8 @@ function UnifiedRow({
 }: {
     row: UnifiedQueueRow,
     isActiveDetail: boolean,
+    isWatchdogSelected: boolean,
+    isWatchdogRemoving: boolean,
     nowMs: number,
     onOpenDetails: () => void,
     onToggleSelect: (selected: boolean) => void,
@@ -787,12 +906,12 @@ function UnifiedRow({
         ? !!row.slot.isSelected
         : row.kind === "history"
             ? !!row.slot.isSelected
-            : false;
+            : isWatchdogSelected;
     const isRemoving = row.kind === "queue"
         ? !!row.slot.isRemoving
         : row.kind === "history"
             ? !!row.slot.isRemoving
-            : false;
+            : isWatchdogRemoving;
 
     const attemptsCount = row.kind === "watchdog"
         ? row.group.attempts.length
@@ -829,6 +948,7 @@ function UnifiedRow({
     const nzbDownloadUrl = getRowNzbDownloadUrl(row);
 
     const canRemove = row.kind === "history"
+        || row.kind === "watchdog"
         || (row.kind === "queue" && !(row.slot.isUploading && row.slot.status === "uploading"));
 
     const rowClass = [
@@ -850,15 +970,13 @@ function UnifiedRow({
             }}
         >
             <td className={styles.colCheck} onClick={e => e.stopPropagation()}>
-                {(row.kind === "queue" || row.kind === "history") && (
-                    <input
-                        type="checkbox"
-                        className={styles.checkbox}
-                        checked={isSelected}
-                        onChange={e => onToggleSelect(e.target.checked)}
-                        aria-label={`Select ${title}`}
-                    />
-                )}
+                <input
+                    type="checkbox"
+                    className={styles.checkbox}
+                    checked={isSelected}
+                    onChange={e => onToggleSelect(e.target.checked)}
+                    aria-label={`Select ${title}`}
+                />
             </td>
 
             <td className={styles.colName}>
@@ -988,8 +1106,9 @@ function watchdogEntriesEqual(a: WatchdogEntry[], b: WatchdogEntry[]): boolean {
 
 type RemovalTarget =
     | { kind: "single-queue", id: string, rowKey: string, title: string }
-    | { kind: "single-history", id: string, rowKey: string, title: string, hasError: boolean, errorMessage?: string }
-    | { kind: "bulk", queueIds: Set<string>, historyIds: Set<string>, count: number };
+    | { kind: "single-history", id: string, watchdogClickId?: string, rowKey: string, title: string, hasError: boolean, errorMessage?: string }
+    | { kind: "single-watchdog", clickId: string, rowKey: string, title: string, errorMessage?: string }
+    | { kind: "bulk", queueIds: Set<string>, historyIds: Set<string>, watchdogClickIds: Set<string>, linkedHistoryWatchdogIds: Set<string>, count: number };
 
 export type PresentationHistorySlot = HistorySlot & {
     isSelected?: boolean,

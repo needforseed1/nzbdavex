@@ -23,6 +23,7 @@ public class GetHistoryController(
     internal static readonly TimeSpan DefaultStreamingLongPollTimeout = TimeSpan.FromSeconds(15);
     private readonly QueueManager.ItemSettlementSignal? _settlementSignal;
     private readonly TimeSpan? _longPollTimeout;
+    private readonly Func<Guid, bool>? _blobExists;
 
     internal GetHistoryController(
         HttpContext httpContext,
@@ -30,11 +31,13 @@ public class GetHistoryController(
         ConfigManager configManager,
         ProviderUsageTracker providerUsageTracker,
         QueueManager.ItemSettlementSignal? settlementSignal,
-        TimeSpan? longPollTimeout)
+        TimeSpan? longPollTimeout,
+        Func<Guid, bool>? blobExists = null)
         : this(httpContext, dbClient, configManager, providerUsageTracker)
     {
         _settlementSignal = settlementSignal;
         _longPollTimeout = longPollTimeout;
+        _blobExists = blobExists;
     }
     internal async Task<GetHistoryResponse> GetHistoryAsync(GetHistoryRequest request)
     {
@@ -115,6 +118,25 @@ public class GetHistoryController(
         var davItemsDict = davItems
             .ToDictionary(x => x.Id, x => x);
 
+        // verify NZB blobs still have metadata + disk file before exposing download links
+        var blobIds = historyItems.Where(x => x.NzbBlobId.HasValue)
+            .Select(x => x.NzbBlobId!.Value).Distinct().ToArray();
+        var blobExists = _blobExists ?? BlobStore.Exists;
+        HashSet<Guid> downloadableBlobIds;
+        if (blobIds.Length == 0)
+        {
+            downloadableBlobIds = [];
+        }
+        else
+        {
+            var namedBlobIds = await dbClient.Ctx.NzbNames.AsNoTracking()
+                .Where(x => blobIds.Contains(x.Id))
+                .Select(x => x.Id)
+                .ToListAsync(request.CancellationToken)
+                .ConfigureAwait(false);
+            downloadableBlobIds = namedBlobIds.Where(blobExists).ToHashSet();
+        }
+
         // get slots (in-memory provider counts only survive until app restart)
         var providerUsages = providerUsageTracker.SnapshotMany(historyItems.Select(x => x.Id));
         var configuredProviders = configManager.GetUsenetProviderConfig().Providers;
@@ -137,7 +159,8 @@ public class GetHistoryController(
                     x.DownloadDirId != null ? davItemsDict.GetValueOrDefault(x.DownloadDirId.Value) : null,
                     configManager,
                     displayUsage,
-                    nicknamesByHost
+                    nicknamesByHost,
+                    nzbBlobAvailable: x.NzbBlobId is { } bid && downloadableBlobIds.Contains(bid)
                 );
             })
             .ToList();
@@ -207,7 +230,14 @@ public class GetHistoryController(
                     && q.Category == "Movies")
                 || (matchesStreamingSeries
                     && q.SubmissionSource == SabRequestSource.StreamingSubmissionSource
-                    && q.Category == "TV"));
+                    && q.Category == "TV")
+                || ctx.WatchdogEntries.Any(w =>
+                    (w.QueueItemId == q.Id || w.ClickId == q.Id)
+                    && (EF.Functions.Like(w.CandidateTitle, pattern, "\\")
+                        || EF.Functions.Like(w.RequestedTitle, pattern, "\\")
+                        || EF.Functions.Like(w.IndexerName, pattern, "\\")
+                        || (w.ProviderHost != null && EF.Functions.Like(w.ProviderHost, pattern, "\\"))
+                        || (w.FailReason != null && EF.Functions.Like(w.FailReason, pattern, "\\")))));
         }
 
         return query;

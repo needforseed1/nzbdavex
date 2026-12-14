@@ -12,6 +12,7 @@ const topicNames = {
     queueItemRemoved: 'qr',
     historyItemAdded: 'ha',
     historyItemRemoved: 'hr',
+    healthItemStatus: 'hs',
 };
 
 const topicSubscriptions = {
@@ -24,6 +25,7 @@ const topicSubscriptions = {
     [topicNames.queueItemRemoved]: 'event',
     [topicNames.historyItemAdded]: 'event',
     [topicNames.historyItemRemoved]: 'event',
+    [topicNames.healthItemStatus]: 'state',
 };
 
 export function initializeQueueHistoryWebsocket(
@@ -31,6 +33,7 @@ export function initializeQueueHistoryWebsocket(
     historyEvents: HistoryEvents,
     isQueueLive: boolean,
     isHistoryLive: boolean,
+    onHealthItemStatus?: (itemId: string) => void,
 ) {
     const onWebsocketMessage = useCallback((topic: string, message: string) => {
         if (topic == topicNames.queueItemAdded) {
@@ -55,11 +58,16 @@ export function initializeQueueHistoryWebsocket(
         else if (topic == topicNames.historyItemRemoved) {
             if (isHistoryLive) historyEvents.onRemoveHistorySlots(new Set<string>(message.split(',')));
         }
+        else if (topic == topicNames.healthItemStatus) {
+            const itemId = message.split('|')[0];
+            if (itemId) onHealthItemStatus?.(itemId);
+        }
     }, [
         queueEvents,
         historyEvents,
         isQueueLive,
-        isHistoryLive
+        isHistoryLive,
+        onHealthItemStatus,
     ]);
 
     useEffect(() => {

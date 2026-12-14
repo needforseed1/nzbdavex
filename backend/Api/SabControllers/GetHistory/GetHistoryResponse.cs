@@ -85,7 +85,8 @@ public class GetHistoryResponse : SabBaseResponse
             DavItem? downloadFolder,
             ConfigManager configManager,
             IReadOnlyDictionary<string, long>? providerUsage = null,
-            IReadOnlyDictionary<string, string?>? nicknamesByHost = null
+            IReadOnlyDictionary<string, string?>? nicknamesByHost = null,
+            bool nzbBlobAvailable = true
         )
         {
             return new HistorySlot()
@@ -105,7 +106,7 @@ public class GetHistoryResponse : SabBaseResponse
                 HealthDurationMs = historyItem.HealthDurationMs,
                 HealthWaitDurationMs = historyItem.HealthWaitDurationMs,
                 FailMessage = historyItem.FailMessage ?? "",
-                NzbBlobId = historyItem.NzbBlobId?.ToString(),
+                NzbBlobId = nzbBlobAvailable ? historyItem.NzbBlobId?.ToString() : null,
                 Indexer = historyItem.IndexerName,
                 Providers = providerUsage is { Count: > 0 }
                     ? providerUsage

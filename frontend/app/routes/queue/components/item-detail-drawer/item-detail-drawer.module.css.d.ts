@@ -8,6 +8,9 @@ declare const styles: {
   readonly "candidateCell": string;
   readonly "cardSection": string;
   readonly "closeBtn": string;
+  readonly "detailSection": string;
+  readonly "detailSectionSummary": string;
+  readonly "detailSectionTitle": string;
   readonly "dot": string;
   readonly "dotBad": string;
   readonly "dotLive": string;
@@ -21,6 +24,8 @@ declare const styles: {
   readonly "failureMessage": string;
   readonly "fileRow": string;
   readonly "fileRowAction": string;
+  readonly "fileRowActionBtn": string;
+  readonly "fileRowActions": string;
   readonly "fileRowName": string;
   readonly "fileRowSize": string;
   readonly "filesList": string;
@@ -31,12 +36,16 @@ declare const styles: {
   readonly "healthValue": string;
   readonly "inlineError": string;
   readonly "inlineLink": string;
+  readonly "jobStatusSuffix": string;
   readonly "liveProviderChip": string;
   readonly "liveProviders": string;
   readonly "loadingNote": string;
   readonly "metaGrid": string;
   readonly "metaSection": string;
   readonly "monoValue": string;
+  readonly "mountPathBtn": string;
+  readonly "mountPathCopied": string;
+  readonly "mountPathList": string;
   readonly "mutedValue": string;
   readonly "numCol": string;
   readonly "outcomeBad": string;
@@ -71,6 +80,11 @@ declare const styles: {
   readonly "slideIn": string;
   readonly "statusInline": string;
   readonly "tableWrap": string;
+  readonly "timelineDetail": string;
+  readonly "timelineList": string;
+  readonly "timelineRow": string;
+  readonly "timelineSub": string;
+  readonly "timelineWhen": string;
   readonly "timingChip": string;
   readonly "timingChipLabel": string;
   readonly "timingChipTotal": string;

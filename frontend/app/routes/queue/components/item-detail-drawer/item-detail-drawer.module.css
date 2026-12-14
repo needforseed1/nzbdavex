@@ -638,6 +638,13 @@
     font-variant-numeric: tabular-nums;
 }
 
+.fileRowActions {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+}
+
 .fileRowAction {
     color: var(--accent);
     text-decoration: none;
@@ -646,6 +653,21 @@
 }
 
 .fileRowAction:hover {
+    text-decoration: underline;
+}
+
+.fileRowActionBtn {
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    font: inherit;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.fileRowActionBtn:hover {
     text-decoration: underline;
 }
 
@@ -665,6 +687,111 @@
     font-size: 12px;
 }
 
+.detailSection {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.detailSectionTitle {
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+}
+
+.detailSectionSummary {
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+}
+
+.timelineList {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.timelineRow {
+    display: grid;
+    grid-template-columns: 112px minmax(0, 1fr);
+    gap: 6px 14px;
+    align-items: baseline;
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+}
+
+.timelineWhen {
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+
+.timelineDetail {
+    color: var(--text-secondary);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    min-width: 0;
+    word-break: break-word;
+}
+
+.timelineSub {
+    color: var(--text-muted);
+    font-size: 12px;
+}
+
+.mountPathList {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.mountPathBtn {
+    width: 100%;
+    text-align: left;
+    padding: 6px 9px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.45;
+    word-break: break-all;
+    cursor: pointer;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    margin-left: -9px;
+    width: calc(100% + 18px);
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.mountPathBtn:hover {
+    background: var(--bg-surface);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
+}
+
+.mountPathCopied {
+    flex-shrink: 0;
+    color: var(--success);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.jobStatusSuffix {
+    color: var(--text-muted);
+    font-weight: 400;
+}
+
 @media (max-width: 640px) {
     .header {
         padding: 16px;
@@ -677,5 +804,10 @@
     .metaGrid {
         grid-template-columns: 92px minmax(0, 1fr);
         gap: 8px 10px;
+    }
+
+    .timelineRow {
+        grid-template-columns: 92px minmax(0, 1fr);
+        gap: 6px 10px;
     }
 }

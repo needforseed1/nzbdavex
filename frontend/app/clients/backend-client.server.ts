@@ -351,10 +351,16 @@ class BackendClient {
         return data;
     }
 
-    public async clearWatchdogEntries(): Promise<number> {
+    public async clearWatchdogEntries(clickIds?: string[]): Promise<number> {
         const url = BACKEND_URL + `/api/clear-watchdog-entries`;
         const apiKey = FRONTEND_BACKEND_API_KEY;
-        const response = await fetch(url, { method: "POST", headers: { "x-api-key": apiKey } });
+        const headers: Record<string, string> = { "x-api-key": apiKey };
+        let body: string | undefined;
+        if (clickIds && clickIds.length > 0) {
+            headers["Content-Type"] = "application/json";
+            body = JSON.stringify({ clickIds });
+        }
+        const response = await fetch(url, { method: "POST", headers, body });
         if (!response.ok) {
             throw new Error(`Failed to clear watchdog entries: ${(await response.json()).error}`);
         }
@@ -551,7 +557,12 @@ export type HistoryItemDetail = {
     indexer?: string | null,
     nzbBlobId?: string | null,
     lastPlayedAtUnix?: number | null,
+    kind?: string | null,
+    encrypted?: boolean | null,
+    segmentCount?: number | null,
+    releaseDateUnix?: number | null,
     mountPath?: string | null,
+    mountPaths?: string[],
     explorePath?: string | null,
     health?: HistoryItemDetailHealth | null,
     files: HistoryItemDetailFile[],
@@ -564,10 +575,28 @@ export type HistoryItemDetail = {
 
 export type HistoryItemDetailHealth = {
     status: "Healthy" | "Unhealthy" | "Unverified" | "Unchecked" | string,
+    scope?: "full" | "sampled" | "partial" | string | null,
+    checkedArticles?: number | null,
+    totalArticles?: number | null,
     lastCheckUnix?: number | null,
     nextCheckUnix?: number | null,
     unhealthyFileCount: number,
     recheckItemIds: string[],
+    repairResultId?: string | null,
+    canRepairViaArr?: boolean,
+    history?: HistoryItemDetailHealthHistoryEntry[],
+}
+
+export type HistoryItemDetailHealthHistoryEntry = {
+    id: string,
+    createdAtUnix: number,
+    result: "Healthy" | "Unhealthy" | "Unverified" | string,
+    repairStatus: string,
+    message?: string | null,
+    durationMs?: number | null,
+    checkedSegments?: number | null,
+    totalSegments?: number | null,
+    manual: boolean,
 }
 
 export type HistoryItemDetailFile = {
@@ -576,6 +605,9 @@ export type HistoryItemDetailFile = {
     path: string,
     sizeBytes: number,
     subType: string,
+    segmentCount?: number | null,
+    encrypted?: boolean | null,
+    idPath?: string | null,
     lastHealthCheckUnix?: number | null,
     nextHealthCheckUnix?: number | null,
     streamUrl?: string | null,
@@ -586,6 +618,18 @@ export type HistoryItemDetailReads = {
     lastReadAtUnix?: number | null,
     totalBytesServed: number,
     lastClient?: string | null,
+    medianFirstByteMs?: number | null,
+    recent?: HistoryItemDetailReadEntry[],
+}
+
+export type HistoryItemDetailReadEntry = {
+    id: string,
+    endedAtUnix: number,
+    source: string,
+    bytesServed: number,
+    firstByteMs?: number | null,
+    durationMs: number,
+    endReason: string,
 }
 
 export type WatchdogOutcome =

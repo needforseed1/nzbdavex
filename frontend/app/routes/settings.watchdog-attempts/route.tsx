@@ -35,6 +35,20 @@ export async function action({ request }: Route.ActionArgs) {
             return Response.json({ error: error?.message ?? "Could not retry saved NZB" }, { status: 502 });
         }
     }
+    if (intent === "delete") {
+        const rawClickIds = form.getAll("clickId")
+            .map(v => String(v).trim())
+            .filter(Boolean);
+        if (rawClickIds.length === 0) {
+            return Response.json({ error: "No watchdog entries specified." }, { status: 400 });
+        }
+        try {
+            const deleted = await backendClient.clearWatchdogEntries(rawClickIds);
+            return { deleted };
+        } catch (error: any) {
+            return Response.json({ error: error?.message ?? "Could not delete watchdog entries" }, { status: 502 });
+        }
+    }
     if (intent !== "clear") return new Response("Unknown action", { status: 400 });
     const deleted = await backendClient.clearWatchdogEntries();
     return { deleted };
