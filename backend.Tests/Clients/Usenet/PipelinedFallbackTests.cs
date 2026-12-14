@@ -643,11 +643,11 @@ public class PipelinedFallbackTests
     }
 
     [Fact]
-    public async Task BackgroundHealthScanDoesNotPromoteBackupOnlyAheadOfPrimaryAfterRepeatedMisses()
+    public async Task WithoutBackgroundBudgetBackupOnlyDoesNotDisplacePrimaryAfterRepeatedMisses()
     {
         // Primary misses the first 64 articles (triggering LacksCurrentFile >= 95%),
-        // then carries the remaining articles. BackupOnly must never displace Primary
-        // into first-try selection.
+        // then carries the remaining articles. Without a background budget
+        // the shared recovery gate remains the only admission path.
         var primary = new CoveragePipelineClient(id => id.StartsWith("present-", StringComparison.Ordinal));
         var backupOnly = new CoveragePipelineClient(_ => true);
         using var client = new MultiProviderNntpClient([
@@ -672,6 +672,103 @@ public class PipelinedFallbackTests
             // Primary still answered the later batch; BackupOnly was not queried.
             Assert.Equal(backupCallsBefore, backupOnly.Batches.Count);
         }
+    }
+
+    [Fact]
+    public async Task BackgroundRecheckGroupsOnlyUnresolvedIdsAndDoesNotLeakRoutingToNextFile()
+    {
+        var primary = new CoveragePipelineClient(id => id == "primary-hit");
+        var backup = new CoveragePipelineClient(id => id != "primary-hit" && id != "missing");
+        var backupProvider = CreateProvider(backup, ProviderType.BackupOnly, "backup", 1);
+        using var client = new MultiProviderNntpClient([
+            CreateProvider(primary, ProviderType.Pooled, "primary", 0), backupProvider,
+        ], new ProviderUsageTracker());
+        using var budget = new BackgroundHealthBudget(1).Enter();
+        using (StatCoverageTracker.BeginFile())
+        using (MultiProviderNntpClient.BeginHealthCheckBackupScope())
+        {
+            for (var i = 0; i < 2; i++)
+                Assert.Empty(await client.CheckSegmentsCollectMissingPipelinedAsync(
+                    Enumerable.Range(i * 32, 32).Select(n => $"seed-{n}").ToArray(), 32, CancellationToken.None));
+
+            var before = primary.Batches.Count;
+            var result = await client.CheckSegmentsCollectMissingPipelinedAsync(
+                ["a", "primary-hit", "b", "c", "missing", "d"], 2, CancellationToken.None)
+                .WaitAsync(LaneArrivalTimeout);
+
+            Assert.Equal(["missing"], result);
+            Assert.Equal(["primary-hit", "missing"], Assert.Single(primary.Batches.Skip(before)));
+            Assert.True(StatCoverageTracker.UsingRescueProvider);
+        }
+
+        Assert.Equal(0, backupProvider.IdleConnections);
+        using (StatCoverageTracker.BeginFile())
+        using (MultiProviderNntpClient.BeginHealthCheckBackupScope())
+        {
+            var before = backup.Batches.Count;
+            Assert.Empty(await client.CheckSegmentsCollectMissingPipelinedAsync(
+                ["primary-hit"], 32, CancellationToken.None));
+            Assert.Equal(before, backup.Batches.Count);
+        }
+    }
+
+    [Fact]
+    public async Task BackgroundRecheckNeverConfirmsMissingFromSilentPrimaryAfterPromotion()
+    {
+        var offline = false;
+        var primary = new CoveragePipelineClient(_ => false,
+            beforeBatch: (_, _) => offline ? Task.FromException(new IOException("offline")) : Task.CompletedTask);
+        var backup = new CoveragePipelineClient(id => id != "gap");
+        using var client = new MultiProviderNntpClient([
+            CreateProvider(primary, ProviderType.Pooled, "primary", 0),
+            CreateProvider(backup, ProviderType.BackupOnly, "backup", 1),
+        ], new ProviderUsageTracker());
+        using var budget = new BackgroundHealthBudget(2).Enter();
+        using var file = StatCoverageTracker.BeginFile();
+        using var scope = MultiProviderNntpClient.BeginHealthCheckBackupScope();
+
+        for (var i = 0; i < 2; i++)
+            Assert.Empty(await client.CheckSegmentsCollectMissingPipelinedAsync(
+                Enumerable.Range(i * 32, 32).Select(n => $"seed-{n}").ToArray(), 32, CancellationToken.None));
+
+        offline = true;
+        await Assert.ThrowsAsync<NzbWebDAV.Exceptions.UsenetArticleUnverifiableException>(() =>
+            client.CheckSegmentsCollectMissingPipelinedAsync(["good", "gap"], 32, CancellationToken.None));
+        Assert.True(StatCoverageTracker.UsingRescueProvider);
+    }
+
+    [Fact]
+    public async Task BackgroundScanKeepsWireDepthAndCheckpointsThroughGroupedGaps()
+    {
+        var primary = new CoveragePipelineClient(_ => false);
+        var backup = new CoveragePipelineClient(id => !id.StartsWith("hole-"));
+        var lastResort = new CoveragePipelineClient(_ => false);
+        using var client = new MultiProviderNntpClient([
+            CreateProvider(primary, ProviderType.Pooled, "primary", 0),
+            CreateProvider(backup, ProviderType.BackupAndStats, "stats", 1),
+            CreateProvider(lastResort, ProviderType.BackupOnly, "backup", 2),
+        ], new ProviderUsageTracker());
+        using var budget = new BackgroundHealthBudget(1).Enter();
+        using var file = StatCoverageTracker.BeginFile();
+        using var scope = MultiProviderNntpClient.BeginHealthCheckBackupScope();
+
+        var ids = Enumerable.Range(0, 231)
+            .Select(i => i is 99 or 210 ? $"hole-{i}" : $"article-{i}").ToArray();
+        var damage = new HealthDamageScan();
+        var checkpoint = 0;
+        var stopped = await damage.ScanMissingAsync(ids, 0, 1, 32, 50,
+            (batch, ct) => client.CheckSegmentsCollectMissingPipelinedAsync(batch, 32, ct),
+            (offset, _) => { checkpoint = offset; return Task.CompletedTask; }, CancellationToken.None,
+            nextBatchSize: () => StatCoverageTracker.UsingRescueProvider ? 128 : 32)
+            .WaitAsync(LaneArrivalTimeout);
+
+        Assert.False(stopped);
+        Assert.Equal(ids.Length, checkpoint);
+        Assert.Equal(ids.Length, damage.CheckedCount);
+        Assert.Equal(["hole-210", "hole-99"], damage.MissingArticles);
+        Assert.Equal(ids, backup.Batches.SelectMany(batch => batch));
+        Assert.All(backup.Batches, batch => Assert.InRange(batch.Length, 1, 32));
+        Assert.Equal(["hole-99", "hole-210"], Assert.Single(lastResort.Batches));
     }
 
     [Fact]

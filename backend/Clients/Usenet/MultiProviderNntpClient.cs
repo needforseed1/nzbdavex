@@ -1845,12 +1845,27 @@ public class MultiProviderNntpClient(
                 pool = routablePool;
             }
 
+            if (VerdictCollectorContext.Value is { BackgroundWorkers: { } workers } collector &&
+                ReferenceEquals(collector.Owner, this))
+            {
+                var worker = pool.Where(p => workers.Contains(p) && !p.IsTripped && !_statTrust.IsStatUntrusted(p.Host))
+                    .OrderBy(p => StatSpreadScore(p, priority))
+                    .ThenBy(p => EffectivePriority(p, priority)).FirstOrDefault();
+                if (worker is not null)
+                {
+                    worker.ReservePending();
+                    reserved = worker;
+                    // Keep the ordinary pool available if this attempt fails.
+                    return [worker, .. pool.Where(p => !ReferenceEquals(p, worker))];
+                }
+            }
+
             // STAT transfers no article bodies, so spread health-eligible traffic by
             // normalized occupancy. Pending reservations prevent a burst of lanes
             // from all selecting the same provider. Prefer capacity that has already
             // established a usable socket; cold providers remain in the fallback
             // chain and rejoin primary selection as soon as prewarm or a probe
-            // publishes a connection. BackupOnly providers remain rescue-only.
+            // publishes a connection. Unproven backups remain rescue-only.
             // Within a file, servers that lack nearly all of it are skipped so
             // the batch waits for one that carries it.
             var carrying = pool.Where(x => !_statCoverage.LacksCurrentFile(x.Host)).ToList();
@@ -2331,6 +2346,8 @@ public class MultiProviderNntpClient(
 
         public object Owner { get; }
         public int RecoveryLaneLimit { get; init; } = 1;
+        public HashSet<MultiConnectionNntpClient>? BackgroundWorkers { get; init; }
+        public int BackgroundBatchSize { get; init; }
         public IReadOnlyCollection<MultiConnectionNntpClient> EligibleProviders => _bits.Keys;
 
         public void RecordMissing(string segmentId, MultiConnectionNntpClient provider)
@@ -2411,6 +2428,38 @@ public class MultiProviderNntpClient(
         return replacement;
     }
 
+    // Background rechecks learn from real replies rather than running a
+    // second canary. Never promote on silence, a lone gap or global history.
+    private HashSet<MultiConnectionNntpClient>? SelectBackgroundWorkers(List<MultiConnectionNntpClient> eligible)
+    {
+        if (BackgroundHealthBudget.Current is null || !BackupRecoveryCoordinator.IsScopeActive)
+            return null;
+
+        var primaries = SelectStatFirstTryTier(eligible, preferPrimaryOnly: true).ToList();
+        HashSet<MultiConnectionNntpClient>? workers = null;
+        if (primaries.Count > 0 && primaries.All(p =>
+                StatCoverageTracker.FileBatchMissRate(p.Host) >= StatCoverageTracker.FileSkipRate))
+        {
+            // Keep the configured tier order. Only bypass BackupAndStats
+            // when it too has returned near-total misses for this file.
+            var candidates = eligible.Where(p => p.ProviderType == ProviderType.BackupAndStats).ToList();
+            if (candidates.All(p => StatCoverageTracker.FileBatchMissRate(p.Host) >= StatCoverageTracker.FileSkipRate))
+                candidates = eligible.Where(p => p.ProviderType == ProviderType.BackupOnly).ToList();
+            var proven = candidates.Where(p => !p.IsTripped && !_statTrust.IsStatUntrusted(p.Host) &&
+                StatCoverageTracker.FileBatchMissRate(p.Host) <= 0.10).ToList();
+            if (proven.Count > 0)
+            {
+                var unmetered = proven.Where(p => p.ByteLimit is null or <= 0).ToHashSet();
+                workers = unmetered.Count > 0 ? unmetered : proven.ToHashSet();
+            }
+        }
+        if (workers is not null && !StatCoverageTracker.UsingRescueProvider)
+            Log.Information("health-stat background promoted providers={Providers}",
+                string.Join(',', workers.Select(p => p.Host)));
+        StatCoverageTracker.UsingRescueProvider = workers is not null;
+        return workers;
+    }
+
     public override async Task<IReadOnlyList<string>> CheckSegmentsCollectMissingPipelinedAsync(
         IReadOnlyList<string> segmentIds,
         int depth,
@@ -2418,8 +2467,12 @@ public class MultiProviderNntpClient(
     {
         if (segmentIds.Count == 0) return [];
         var previousCollector = VerdictCollectorContext.Value;
-        VerdictCollectorContext.Value = new StatVerdictCollector(
-            this, SelectStatEligibleProviders(cancellationToken));
+        var eligible = SelectStatEligibleProviders(cancellationToken);
+        VerdictCollectorContext.Value = new StatVerdictCollector(this, eligible)
+        {
+            BackgroundWorkers = SelectBackgroundWorkers(eligible),
+            BackgroundBatchSize = segmentIds.Count,
+        };
         try
         {
             return await base.CheckSegmentsCollectMissingPipelinedAsync(
@@ -4057,6 +4110,13 @@ public class MultiProviderNntpClient(
                             .ConfigureAwait(false);
 
                     var providerDepth = ResolveHealthDepth(provider, depth);
+                    // Other providers may have covered most of this batch
+                    // while we waited for a recovery slot.
+                    if (healthBudget is not null && !foundSegments.IsEmpty)
+                    {
+                        targets = targets.Where(id => !foundSegments.ContainsKey(id)).ToArray();
+                        if (targets.Length == 0) return;
+                    }
                     var recoveryConcurrency = healthBudget is not null
                         ? 1
                         : ResolveRecoveryConcurrency(provider, targets.Length, laneShare);
@@ -4240,6 +4300,9 @@ public class MultiProviderNntpClient(
                             plan?.RecordAttempt(
                                 provider, targets.Length, received, found, missing,
                                 elapsedMs, attemptFailed);
+                        if (healthBudget is not null && !attemptFailed && !callerCancelled &&
+                            received == collector.BackgroundBatchSize && collector.BackgroundWorkers is null)
+                            StatCoverageTracker.RecordFileBatch(provider.Host, found, missing);
                         BackgroundHealthDiagnosticsCapture.Record(provider.Id, provider.Host,
                             targets.Length, received, found, missing, attemptFailed ? 1 : 0, elapsedMs);
                     }
@@ -4467,6 +4530,7 @@ public class MultiProviderNntpClient(
             if (providerReservation is null) break;
             var provider = providerReservation.Provider;
             remainingProviders.Remove(provider);
+            var backgroundWorker = firstTry && collector?.BackgroundWorkers?.Contains(provider) == true;
             var isLastProvider = remainingProviders.Count == 0;
             var commandTimeout = isLastProvider
                 ? ProviderOperationTimeout
@@ -4511,7 +4575,9 @@ public class MultiProviderNntpClient(
                 plan!.Tail!, plan, provider, resolved, remainingProviders, batch, fallbackDepth, attemptCts, hedgeCts.Token);
             try
             {
-                if (provider.ProviderType == ProviderType.BackupOnly &&
+                if (backgroundWorker && provider.ProviderType == ProviderType.BackupOnly)
+                    BackupRecoveryCoordinator.TrackWorker(provider);
+                else if (provider.ProviderType == ProviderType.BackupOnly &&
                     plan?.IsPromotedBackup(provider) != true)
                 {
                     // Health lanes use BackupOnly immediately only when an
@@ -4663,7 +4729,10 @@ public class MultiProviderNntpClient(
                 providerReservation.Dispose();
                 if (!gateSkipped)
                 {
-                    if (firstTry) _statCoverage.Record(provider.Host, found, missing);
+                    if (firstTry && !backgroundWorker) _statCoverage.Record(provider.Host, found, missing);
+                    if (collector is not null && BackgroundHealthBudget.Current is not null &&
+                        !lastAttemptFailed && received == segmentIds.Count)
+                        StatCoverageTracker.RecordFileBatch(provider.Host, found, missing);
                     plan?.RecordAttempt(provider, attempted.Count, received, found, missing,
                         stopwatch.ElapsedMilliseconds, lastAttemptFailed, providerFaulted);
                     BackgroundHealthDiagnosticsCapture.Record(provider.Id, provider.Host,
@@ -4674,6 +4743,9 @@ public class MultiProviderNntpClient(
 
             cancellationToken.ThrowIfCancellationRequested();
             pending = stillPending;
+            // Collect gaps across pipeline chunks. The outer multi-verdict
+            // pass confirms only these IDs against the full eligible snapshot.
+            if (backgroundWorker && !lastAttemptFailed) break;
         }
 
         return new PipelinedStatPassState(pending, lastAttemptFailed, anyCompletedAttempt, lastException);
@@ -4695,6 +4767,9 @@ public class MultiProviderNntpClient(
         private readonly Dictionary<MultiConnectionNntpClient, int> _active = [];
 
         public static bool IsScopeActive => ReuseScope.Value is not null;
+
+        public static void TrackWorker(MultiConnectionNntpClient provider) =>
+            ReuseScope.Value?.TryAdd(provider, 0);
 
         public static IDisposable BeginReuseScope()
         {

@@ -35,6 +35,23 @@ internal sealed class StatCoverageTracker
         return file;
     }
 
+    // Full-batch rescues provide an unbiased sample of this file, but must
+    // never change another file's first-try order. Ignore gap-only replies.
+    internal static void RecordFileBatch(string host, int found, int missing) =>
+        CurrentFile.Value?.FullBatches.Add(host, found, missing);
+
+    internal static double? FileBatchMissRate(string host) =>
+        CurrentFile.Value?.FullBatches.Rate(host, FileMinimumSamples);
+
+    internal static bool UsingRescueProvider
+    {
+        get => CurrentFile.Value?.UsingRescueProvider == true;
+        set
+        {
+            if (CurrentFile.Value is { } file) file.UsingRescueProvider = value;
+        }
+    }
+
     public void Record(string host, int found, int missing)
     {
         if (found + missing <= 0) return;
@@ -115,6 +132,8 @@ internal sealed class StatCoverageTracker
         private readonly object _lock = new();
         private readonly Dictionary<string, double> _contributed = new(StringComparer.OrdinalIgnoreCase);
         public Counts Counts { get; } = new();
+        public Counts FullBatches { get; } = new();
+        public volatile bool UsingRescueProvider;
 
         public double TakeContribution(string host, double answers)
         {
