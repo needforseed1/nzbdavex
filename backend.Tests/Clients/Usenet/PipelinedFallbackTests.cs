@@ -1,8 +1,11 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using NzbWebDAV.Clients.Usenet;
+using NzbWebDAV.Clients.Usenet.Concurrency;
 using NzbWebDAV.Clients.Usenet.Connections;
+using NzbWebDAV.Clients.Usenet.Contexts;
 using NzbWebDAV.Clients.Usenet.Models;
+using NzbWebDAV.Exceptions;
 using NzbWebDAV.Models;
 using NzbWebDAV.Services;
 using UsenetSharp.Exceptions;
@@ -336,6 +339,96 @@ public class PipelinedFallbackTests
 
         Assert.Equal(1, provider.LiveConnections);
         Assert.Equal(1, provider.IdleConnections);
+    }
+
+    [Fact]
+    public async Task MissingBodyOnSingleSegmentChunkDoesNotRetryPrimaryOrTearDownConnection()
+    {
+        var primaryClient = new RecordingPipelineClient([], missingBodies: new HashSet<string> { "a" });
+        var backupClient = new RecordingPipelineClient([]);
+        var primary = CreateProvider(primaryClient, ProviderType.Pooled, "primary", 0);
+        var backup = CreateProvider(backupClient, ProviderType.BackupAndStats, "backup", 1);
+        using var client = new MultiProviderNntpClient([primary, backup], new ProviderUsageTracker());
+
+        await DisposeBodiesAsync(client.DecodedBodiesPipelinedAsync(
+            ["a", "b", "c"], 1, CancellationToken.None));
+
+        Assert.Equal(0, primaryClient.BodyCalls);
+        Assert.Equal(1, backupClient.BodyCalls);
+        Assert.Equal([["a"], ["b"], ["c"]], primaryClient.BodyBatches);
+        Assert.Equal(1, primary.LiveConnections);
+        Assert.Equal(1, primary.IdleConnections);
+    }
+
+    [Fact]
+    public async Task ConsecutiveMissingBodiesRotateToBackupAndPersistForPlaybackSessionOnly()
+    {
+        var allMissing = new HashSet<string> { "a", "b", "c", "d", "e", "f", "g" };
+        var primaryClient = new RecordingPipelineClient([], missingBodies: allMissing);
+        var backupClient = new RecordingPipelineClient([]);
+        var primary = CreateProvider(primaryClient, ProviderType.Pooled, "primary", 0);
+        var backup = CreateProvider(backupClient, ProviderType.BackupAndStats, "backup", 1);
+        using var client = new MultiProviderNntpClient([primary, backup], new ProviderUsageTracker());
+        var sessionId = Guid.NewGuid();
+        var request1 = new PlaybackRequestDiagnostics(
+            sessionId, "/media/ep.mkv", "ep.mkv", requestedRange: "bytes=0-100");
+        var request2 = new PlaybackRequestDiagnostics(
+            sessionId, "/media/ep.mkv", "ep.mkv", requestedRange: "bytes=101-200");
+        var otherSession = new PlaybackRequestDiagnostics(
+            Guid.NewGuid(), "/media/other.mkv", "other.mkv", requestedRange: "bytes=0-100");
+
+        using var highPriority = ContextualCancellationTokenSource.CreateLinkedTokenSource(CancellationToken.None);
+        highPriority.SetContext(new DownloadPriorityContext { Priority = SemaphorePriority.High });
+
+        // First request: 2 consecutive misses on primary ("a", "b") rescue directly on backup
+        // without re-querying primary, then rotate the remaining segments ("c", "d") to backup.
+        using (PlaybackDiagnosticContext.Begin(request1))
+            await DisposeBodiesAsync(client.DecodedBodiesPipelinedAsync(
+                ["a", "b", "c", "d"], 2, highPriority.Token));
+
+        Assert.Equal(0, primaryClient.BodyCalls);
+        Assert.Equal(2, backupClient.BodyCalls);
+        Assert.Equal([["a", "b"], ["b", "c"]], primaryClient.BodyBatches);
+        Assert.Equal([["c", "d"]], backupClient.BodyBatches);
+        Assert.Equal(1, request1.Snapshot().ProviderRotations);
+
+        // Second range request in the same playback session starts directly on backup.
+        using (PlaybackDiagnosticContext.Begin(request2))
+            await DisposeBodiesAsync(client.DecodedBodiesPipelinedAsync(
+                ["e", "f"], 2, highPriority.Token));
+
+        Assert.Equal(2, primaryClient.BodyBatches.Count);
+        Assert.Equal([["c", "d"], ["e", "f"]], backupClient.BodyBatches);
+
+        // A separate playback session is unaffected and still tries primary first.
+        using (PlaybackDiagnosticContext.Begin(otherSession))
+            await DisposeBodiesAsync(client.DecodedBodiesPipelinedAsync(
+                ["g"], 1, highPriority.Token));
+
+        Assert.Equal(3, primaryClient.BodyBatches.Count);
+        Assert.Equal(["g"], primaryClient.BodyBatches[^1]);
+    }
+
+    [Fact]
+    public async Task SingleIsolatedMissingBodyRescuesOnceWithoutDemotingPrimary()
+    {
+        var primaryClient = new RecordingPipelineClient([], missingBodies: new HashSet<string> { "a" });
+        var backupClient = new RecordingPipelineClient([]);
+        var primary = CreateProvider(primaryClient, ProviderType.Pooled, "primary", 0);
+        var backup = CreateProvider(backupClient, ProviderType.BackupAndStats, "backup", 1);
+        using var client = new MultiProviderNntpClient([primary, backup], new ProviderUsageTracker());
+        var diagnostics = new PlaybackRequestDiagnostics(
+            Guid.NewGuid(), "/media/test.mkv", "test.mkv", requestedRange: null);
+
+        using (PlaybackDiagnosticContext.Begin(diagnostics))
+            await DisposeBodiesAsync(client.DecodedBodiesPipelinedAsync(
+                ["a", "b", "c", "d"], 2, CancellationToken.None));
+
+        Assert.Equal(0, primaryClient.BodyCalls);
+        Assert.Equal(1, backupClient.BodyCalls);
+        Assert.Empty(backupClient.BodyBatches);
+        Assert.Equal([["a", "b"], ["b", "c"], ["d"]], primaryClient.BodyBatches);
+        Assert.Equal(0, diagnostics.Snapshot().ProviderRotations);
     }
 
     [Fact]
@@ -1848,7 +1941,8 @@ public class PipelinedFallbackTests
         bool failAfterResults = false,
         int? failBodyAfterResults = null,
         bool stallAfterResults = false,
-        bool transportStallAfterResults = false) : NntpClient
+        bool transportStallAfterResults = false,
+        IReadOnlySet<string>? missingBodies = null) : NntpClient
     {
         public List<string[]> Batches { get; } = [];
         public List<string[]> BodyBatches { get; } = [];
@@ -1910,11 +2004,12 @@ public class PipelinedFallbackTests
                 if (index == failBodyAfterResults)
                     throw new IOException("Simulated BODY batch failure.");
 
+                var missing = missingBodies?.Contains(segmentIds[index]) == true;
                 yield return new PipelinedBodyResult
                 {
                     SegmentId = segmentIds[index],
-                    Found = true,
-                    Stream = new YencStream(new MemoryStream()),
+                    Found = !missing,
+                    Stream = missing ? null : new YencStream(new MemoryStream()),
                 };
                 await Task.Yield();
             }
@@ -1929,6 +2024,8 @@ public class PipelinedFallbackTests
         public override Task<UsenetDecodedBodyResponse> DecodedBodyAsync(SegmentId segmentId, CancellationToken cancellationToken)
         {
             BodyCalls++;
+            if (missingBodies?.Contains((string)segmentId) == true)
+                throw new UsenetArticleNotFoundException((string)segmentId);
             return Task.FromResult(new UsenetDecodedBodyResponse
             {
                 SegmentId = segmentId,

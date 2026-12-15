@@ -85,6 +85,9 @@ public class MultiProviderNntpClient(
     // a late-propagating article is found again soon.
     private static readonly TimeSpan PlaybackMissLifetime = TimeSpan.FromMinutes(2);
     private const int PlaybackMissCapacity = 4096;
+    private const int PlaybackMissingRotationThreshold = 2;
+    private static readonly TimeSpan PlaybackSessionMissingLifetime = TimeSpan.FromMinutes(30);
+    private const int PlaybackSessionMissingCapacity = 128;
     private const int StatRecoveryConcurrencyLimit = 4;
     private const int HealthLaneGrowthHeadroom =
         UsenetStreamingClient.ConcurrentConnectionAttemptLimit;
@@ -190,6 +193,10 @@ public class MultiProviderNntpClient(
 
     private readonly object _selectLock = new();
     private readonly MissingArticleCache _playbackMisses = new(PlaybackMissLifetime, PlaybackMissCapacity);
+    private readonly PlaybackSessionMissingTracker _playbackSessionMissing = new(
+        PlaybackMissingRotationThreshold,
+        PlaybackSessionMissingLifetime,
+        PlaybackSessionMissingCapacity);
     private int _prepSpreadCursor;
     private IReadOnlyList<MultiConnectionNntpClient> Providers => providers;
     private ConnectionLifetimeBudget? ConnectionBudget => connectionBudget;
@@ -788,15 +795,19 @@ public class MultiProviderNntpClient(
         bool statOperation = false,
         Func<INntpClient, CancellationToken, Task>? prepFallbackProbe = null,
         string? playbackSegmentId = null,
-        bool bodyOrArticleOperation = false
+        bool bodyOrArticleOperation = false,
+        MultiConnectionNntpClient? alreadyMissedProvider = null
     ) where T : UsenetResponse
     {
         var playback = PlaybackDiagnosticContext.Current;
         var attribution = AttributionContext.Value;
         if (attribution != null) attribution.Host = attribution.ProviderId = null;
         ExceptionDispatchInfo? lastException = null;
-        List<(string Host, SegmentFetch.FetchStatus Reason)>? priorMisses = null;
-        var attemptedProviders = 0;
+        List<(string Host, SegmentFetch.FetchStatus Reason)>? priorMisses =
+            alreadyMissedProvider is null
+                ? null
+                : [(alreadyMissedProvider.Id, SegmentFetch.FetchStatus.Missing)];
+        var attemptedProviders = alreadyMissedProvider is null ? 0 : 1;
         var providerCheckIncomplete = false;
         var prepFallback = cancellationToken.GetContext<PrepFallbackContext>();
         var playbackAcquisition = playbackSegmentId is not null && prepFallback is null &&
@@ -806,13 +817,27 @@ public class MultiProviderNntpClient(
             throw new UsenetArticleNotFoundException(playbackSegmentId!);
         var deferredPlaybackProviders = new HashSet<MultiConnectionNntpClient>();
         var excluded = attribution?.ExcludedProviderIds;
+        HashSet<MultiConnectionNntpClient>? excludedProviders = null;
+        if (excluded is not null || alreadyMissedProvider is not null)
+        {
+            excludedProviders = excluded is null
+                ? []
+                : providers.Where(p => excluded.Contains(p.Id) || p.PrepOnly).ToHashSet();
+            if (alreadyMissedProvider is not null)
+                excludedProviders.Add(alreadyMissedProvider);
+        }
         var orderedProviders = statOperation
             ? SelectOrderedProvidersForStat(cancellationToken, out var reserved)
             : SelectOrderedProviders(cancellationToken, out reserved,
-                excluded: excluded is null ? null : providers.Where(p => excluded.Contains(p.Id) || p.PrepOnly).ToHashSet(),
+                excluded: excludedProviders,
                 prep: prepFallback);
-        if (excluded is not null && orderedProviders.Count == 0)
-            throw new UsenetArticleUnverifiableException([playbackSegmentId!], []);
+        if (orderedProviders.Count == 0)
+        {
+            if (excluded is not null)
+                throw new UsenetArticleUnverifiableException([playbackSegmentId!], []);
+            if (alreadyMissedProvider is not null)
+                throw new UsenetArticleNotFoundException(playbackSegmentId!);
+        }
         using var releasePending = new ScopeReleaser(() => reserved?.ReleasePending());
         // A circuit breaker or quarantine can omit an eligible STAT provider.
         // Its silence cannot establish that an article is missing everywhere.
@@ -1121,6 +1146,18 @@ public class MultiProviderNntpClient(
                     else if (result.ResponseType == UsenetResponseType.NoArticleWithThatMessageId)
                         _statTrust.RecordBodyOutcome(provider.Host, playbackSegmentId, found: false);
                 }
+                if (streamingResponse && playback is not null)
+                {
+                    _playbackSessionMissing.RecordHit(playback.SessionId, provider.Id);
+                    if (priorMisses is not null)
+                    {
+                        foreach (var miss in priorMisses)
+                        {
+                            if (miss.Reason == SegmentFetch.FetchStatus.Missing)
+                                _playbackSessionMissing.RecordRescuedMiss(playback.SessionId, miss.Host);
+                        }
+                    }
+                }
                 var priorFailureCount = priorMisses?.Count ?? 0;
                 Action? onBodyCompleted = null;
                 Action<Exception, long>? onBodyFailure = null;
@@ -1259,7 +1296,7 @@ public class MultiProviderNntpClient(
                 // current ready capacity, without treating this as a missing
                 // article or poisoning the provider's breaker/health evidence.
                 lastException = ExceptionDispatchInfo.Capture(e);
-                var remaining = OrderPlaybackProviders(orderedProviders.Skip(i + 1));
+                var remaining = OrderPlaybackProviders(orderedProviders.Skip(i + 1), playback?.SessionId);
                 if (deferredPlaybackProviders.Add(provider))
                 {
                     // A ready peer can still lack this article. Revisit the
@@ -1667,9 +1704,10 @@ public class MultiProviderNntpClient(
             var healthy = enabled.Where(x => !x.IsTripped).ToList();
             var pool = healthy.Count > 0 ? healthy : enabled;
 
+            var playbackSessionId = PlaybackDiagnosticContext.Current?.SessionId;
             if (priority == SemaphorePriority.High)
             {
-                var playbackOrdered = OrderPlaybackProviders(pool);
+                var playbackOrdered = OrderPlaybackProviders(pool, playbackSessionId);
                 reserved = playbackOrdered.FirstOrDefault();
                 reserved?.ReservePending();
                 return playbackOrdered;
@@ -1694,7 +1732,8 @@ public class MultiProviderNntpClient(
             // orders equally-ready candidates, so backups remain rescue-only
             // while a pooled provider can serve the operation.
             var byTier = pool
-                .OrderBy(ReadinessRank)
+                .OrderBy(x => GetPlaybackSessionMissingRank(playbackSessionId, x.Id))
+                .ThenBy(ReadinessRank)
                 .ThenBy(x => x.ProviderType);
             var prioritized = cascadeEnabled?.Invoke() == true
                 ? byTier.ThenBy(provider => EffectivePriority(provider, priority))
@@ -2044,11 +2083,21 @@ public class MultiProviderNntpClient(
     private static int ReadinessRank(MultiConnectionNntpClient provider) =>
         provider.WarmConnections > 0 ? 0 : provider.LiveConnections > 0 ? 1 : 2;
 
+    private int GetPlaybackSessionMissingRank(Guid? playbackSessionId, string providerId) =>
+        playbackSessionId is { } sessionId
+            ? _playbackSessionMissing.GetDemotionRank(sessionId, providerId)
+            : 0;
+
     private List<MultiConnectionNntpClient> OrderPlaybackProviders(
-        IEnumerable<MultiConnectionNntpClient> candidates) => candidates
+        IEnumerable<MultiConnectionNntpClient> candidates,
+        Guid? playbackSessionId = null) => candidates
+        // Providers that repeatedly returned 430 Missing for this playback
+        // session (while another provider rescued the articles) are demoted
+        // behind remaining providers for the rest of this session only.
+        .OrderBy(provider => GetPlaybackSessionMissingRank(playbackSessionId, provider.Id))
         // Preserve account roles: saturation of pooled accounts must not turn
         // rescue-only or metered backups into primary playback providers.
-        .OrderBy(provider => provider.ProviderType)
+        .ThenBy(provider => provider.ProviderType)
         .ThenBy(provider => PlaybackReadyCapacity(provider) > 0 ? 0 : provider.LiveConnections > 0 ? 1 : 2)
         // When every peer is busy, spread demand against established sockets,
         // not the maximum number that might eventually finish connecting.
@@ -4879,6 +4928,7 @@ public class MultiProviderNntpClient(
         var primary = orderedProviders.Count > 0 ? orderedProviders[0] : null;
         if (primary == null) yield break;
         var failedProviders = new HashSet<MultiConnectionNntpClient>();
+        var consecutivePrimaryMisses = 0;
 
         for (var offset = 0; offset < segmentIds.Count;)
         {
@@ -4888,6 +4938,7 @@ public class MultiProviderNntpClient(
             var chunk = Slice(segmentIds, offset, chunkSize);
             var nextIndex = 0;
             var rescueFrom = chunk.Count;
+            var missedOnPrimary = false;
             var rotatePrimary = false;
             var retryUnstartedChunk = false;
             var rotationReason = "none";
@@ -4989,6 +5040,9 @@ public class MultiProviderNntpClient(
                     if (result.Found)
                     {
                         nextIndex++;
+                        consecutivePrimaryMisses = 0;
+                        if (playback is not null)
+                            _playbackSessionMissing.RecordHit(playback.SessionId, primary.Id);
                         _statTrust.RecordBodyOutcome(primary.Host, result.SegmentId, found: true);
                         usageTracker.RecordSuccess(primary.Id);
                         // The pipeline answers many segments on one connection, so
@@ -5013,7 +5067,27 @@ public class MultiProviderNntpClient(
                         playback!.RecordBackupOutcome(
                             primary.Id, primary.Host, result.SegmentId,
                             "missing", chunkTimer.ElapsedMilliseconds);
+                    missedOnPrimary = true;
                     rescueFrom = nextIndex;
+                    // When the missing article was the final response of this
+                    // pipelined chunk, drain the trailing EOF so the transport
+                    // marks the batch complete and returns the socket to the pool
+                    // instead of tearing it down as pipeline-incomplete.
+                    if (nextIndex == chunk.Count - 1)
+                    {
+                        try
+                        {
+                            if (await enumerator.MoveNextAsync().ConfigureAwait(false))
+                                throw new IOException("Pipelined BODY chunk returned too many responses.");
+                        }
+                        catch (Exception e) when (!e.IsCancellationException())
+                        {
+                            Log.Debug(e, "Pipelined BODY chunk failed on primary provider {Provider} after its final response.",
+                                primary.Host);
+                            rotatePrimary = true;
+                            rotationReason = e.GetType().Name;
+                        }
+                    }
                     break;
                 }
 
@@ -5037,6 +5111,49 @@ public class MultiProviderNntpClient(
                     rescueFrom = nextIndex;
             }
 
+            if (missedOnPrimary)
+            {
+                var missedPrimary = primary;
+                var segmentId = chunk[rescueFrom];
+                var rescued = await RescuePipelinedBody(
+                    segmentId,
+                    new PipelinedBodyResult { SegmentId = segmentId, Found = false, Stream = null },
+                    cancellationToken,
+                    alreadyMissedProvider: missedPrimary).ConfigureAwait(false);
+                if (rescued.Found)
+                {
+                    consecutivePrimaryMisses++;
+                    if (consecutivePrimaryMisses >= PlaybackMissingRotationThreshold ||
+                        (playback is not null && _playbackSessionMissing.IsDemoted(playback.SessionId, missedPrimary.Id)))
+                    {
+                        rotatePrimary = true;
+                        rotationReason = "missing-articles";
+                    }
+                }
+                if (rotatePrimary)
+                {
+                    var replacement = SelectReplacementPipelinedProvider(
+                        missedPrimary, failedProviders, cancellationToken, ref reserved);
+                    if (!ReferenceEquals(missedPrimary, replacement))
+                        playback?.RecordProviderRotation(
+                            missedPrimary.Host,
+                            replacement.Host,
+                            replacement.ProviderType == ProviderType.BackupOnly,
+                            chunk.Count - (rescueFrom + 1),
+                            rotationReason);
+                    else
+                        playback?.RecordPipelineReset(
+                            missedPrimary.Host,
+                            chunk.Count - (rescueFrom + 1),
+                            rotationReason);
+                    primary = replacement;
+                    consecutivePrimaryMisses = 0;
+                }
+                yield return rescued;
+                offset += rescueFrom + 1;
+                continue;
+            }
+
             if (rotatePrimary)
             {
                 var failedProvider = primary;
@@ -5055,6 +5172,7 @@ public class MultiProviderNntpClient(
                         chunk.Count - rescueFrom,
                         rotationReason);
                 primary = replacement;
+                consecutivePrimaryMisses = 0;
                 if (retryUnstartedChunk && !ReferenceEquals(failedProvider, replacement)) continue;
             }
 
@@ -5081,6 +5199,7 @@ public class MultiProviderNntpClient(
         var primary = orderedProviders.Count > 0 ? orderedProviders[0] : null;
         if (primary == null) yield break;
         var failedProviders = new HashSet<MultiConnectionNntpClient>();
+        var consecutivePrimaryMisses = 0;
 
         for (var offset = 0; offset < segmentIds.Count;)
         {
@@ -5090,6 +5209,7 @@ public class MultiProviderNntpClient(
             var chunk = Slice(segmentIds, offset, chunkSize);
             var nextIndex = 0;
             var rescueFrom = chunk.Count;
+            var missedOnPrimary = false;
             var rotatePrimary = false;
             var retryUnstartedChunk = false;
             var rotationReason = "none";
@@ -5163,6 +5283,9 @@ public class MultiProviderNntpClient(
                     if (result.Found)
                     {
                         nextIndex++;
+                        consecutivePrimaryMisses = 0;
+                        if (playback is not null)
+                            _playbackSessionMissing.RecordHit(playback.SessionId, primary.Id);
                         _statTrust.RecordBodyOutcome(primary.Host, result.SegmentId, found: true);
                         usageTracker.RecordSuccess(primary.Id);
                         if (primaryIsPlaybackBackup)
@@ -5178,7 +5301,23 @@ public class MultiProviderNntpClient(
                         playback!.RecordBackupOutcome(
                             primary.Id, primary.Host, result.SegmentId,
                             "missing", chunkTimer.ElapsedMilliseconds);
+                    missedOnPrimary = true;
                     rescueFrom = nextIndex;
+                    if (nextIndex == chunk.Count - 1)
+                    {
+                        try
+                        {
+                            if (await enumerator.MoveNextAsync().ConfigureAwait(false))
+                                throw new IOException("Pipelined ARTICLE chunk returned too many responses.");
+                        }
+                        catch (Exception e) when (!e.IsCancellationException())
+                        {
+                            Log.Debug(e, "Pipelined ARTICLE chunk failed on primary provider {Provider} after its final response.",
+                                primary.Host);
+                            rotatePrimary = true;
+                            rotationReason = e.GetType().Name;
+                        }
+                    }
                     break;
                 }
 
@@ -5202,6 +5341,49 @@ public class MultiProviderNntpClient(
                     rescueFrom = nextIndex;
             }
 
+            if (missedOnPrimary)
+            {
+                var missedPrimary = primary;
+                var segmentId = chunk[rescueFrom];
+                var rescued = await RescuePipelinedArticle(
+                    segmentId,
+                    new PipelinedArticleResult { SegmentId = segmentId, Found = false },
+                    cancellationToken,
+                    alreadyMissedProvider: missedPrimary).ConfigureAwait(false);
+                if (rescued.Found)
+                {
+                    consecutivePrimaryMisses++;
+                    if (consecutivePrimaryMisses >= PlaybackMissingRotationThreshold ||
+                        (playback is not null && _playbackSessionMissing.IsDemoted(playback.SessionId, missedPrimary.Id)))
+                    {
+                        rotatePrimary = true;
+                        rotationReason = "missing-articles";
+                    }
+                }
+                if (rotatePrimary)
+                {
+                    var replacement = SelectReplacementPipelinedProvider(
+                        missedPrimary, failedProviders, cancellationToken, ref reserved);
+                    if (!ReferenceEquals(missedPrimary, replacement))
+                        playback?.RecordProviderRotation(
+                            missedPrimary.Host,
+                            replacement.Host,
+                            replacement.ProviderType == ProviderType.BackupOnly,
+                            chunk.Count - (rescueFrom + 1),
+                            rotationReason);
+                    else
+                        playback?.RecordPipelineReset(
+                            missedPrimary.Host,
+                            chunk.Count - (rescueFrom + 1),
+                            rotationReason);
+                    primary = replacement;
+                    consecutivePrimaryMisses = 0;
+                }
+                yield return rescued;
+                offset += rescueFrom + 1;
+                continue;
+            }
+
             if (rotatePrimary)
             {
                 var failedProvider = primary;
@@ -5220,6 +5402,7 @@ public class MultiProviderNntpClient(
                         chunk.Count - rescueFrom,
                         rotationReason);
                 primary = replacement;
+                consecutivePrimaryMisses = 0;
                 if (retryUnstartedChunk && !ReferenceEquals(failedProvider, replacement)) continue;
             }
 
@@ -5239,11 +5422,17 @@ public class MultiProviderNntpClient(
     private async Task<PipelinedBodyResult> RescuePipelinedBody(
         string segmentId,
         PipelinedBodyResult fallback,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        MultiConnectionNntpClient? alreadyMissedProvider = null)
     {
         try
         {
-            var rescued = await DecodedBodyAsync(segmentId, cancellationToken).ConfigureAwait(false);
+            var rescued = await RunFromPoolWithBackup(
+                (x, attemptToken) => x.DecodedBodyAsync(segmentId, attemptToken),
+                cancellationToken,
+                playbackSegmentId: segmentId,
+                bodyOrArticleOperation: true,
+                alreadyMissedProvider: alreadyMissedProvider).ConfigureAwait(false);
             return new PipelinedBodyResult
             {
                 SegmentId = segmentId,
@@ -5269,11 +5458,19 @@ public class MultiProviderNntpClient(
     private async Task<PipelinedArticleResult> RescuePipelinedArticle(
         string segmentId,
         PipelinedArticleResult fallback,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        MultiConnectionNntpClient? alreadyMissedProvider = null)
     {
         try
         {
-            var rescued = await DecodedArticleAsync(segmentId, cancellationToken).ConfigureAwait(false);
+            var rescued = await RunFromPoolWithBackup(
+                (x, attemptToken) => x.DecodedArticleAsync(segmentId, attemptToken),
+                cancellationToken,
+                prepFallbackProbe: (x, attemptToken) =>
+                    VerifyArticleExistsAsync(x, segmentId, attemptToken),
+                playbackSegmentId: segmentId,
+                bodyOrArticleOperation: true,
+                alreadyMissedProvider: alreadyMissedProvider).ConfigureAwait(false);
             return new PipelinedArticleResult
             {
                 SegmentId = segmentId,
@@ -6265,6 +6462,113 @@ public class MultiProviderNntpClient(
     private sealed class OffsetProgress(IProgress<int> target, int offset) : IProgress<int>
     {
         public void Report(int value) => target.Report(offset + value);
+    }
+
+    private sealed class PlaybackSessionMissingTracker(
+        int threshold,
+        TimeSpan sessionLifetime,
+        int maxSessions)
+    {
+        private readonly object _lock = new();
+        private readonly Dictionary<Guid, SessionState> _sessions = new();
+
+        public void RecordHit(Guid sessionId, string providerId)
+        {
+            lock (_lock)
+            {
+                if (!_sessions.TryGetValue(sessionId, out var session)) return;
+                session.LastTouched = DateTimeOffset.UtcNow;
+                session.ConsecutiveMisses.Remove(providerId);
+            }
+        }
+
+        public bool RecordRescuedMiss(Guid sessionId, string providerId)
+        {
+            var now = DateTimeOffset.UtcNow;
+            lock (_lock)
+            {
+                PruneExpiredLocked(now);
+                if (!_sessions.TryGetValue(sessionId, out var session))
+                {
+                    if (_sessions.Count >= maxSessions)
+                        EvictOldestLocked();
+                    session = new SessionState(now);
+                    _sessions[sessionId] = session;
+                }
+                else
+                {
+                    session.LastTouched = now;
+                }
+
+                if (session.DemotionRanks.ContainsKey(providerId))
+                    return true;
+
+                var misses = session.ConsecutiveMisses.GetValueOrDefault(providerId) + 1;
+                session.ConsecutiveMisses[providerId] = misses;
+                if (misses < threshold)
+                    return false;
+
+                session.DemotionRanks[providerId] = ++session.NextDemotionRank;
+                return true;
+            }
+        }
+
+        public int GetDemotionRank(Guid sessionId, string providerId)
+        {
+            var now = DateTimeOffset.UtcNow;
+            lock (_lock)
+            {
+                if (!_sessions.TryGetValue(sessionId, out var session))
+                    return 0;
+                if (now - session.LastTouched > sessionLifetime)
+                {
+                    _sessions.Remove(sessionId);
+                    return 0;
+                }
+                session.LastTouched = now;
+                return session.DemotionRanks.GetValueOrDefault(providerId);
+            }
+        }
+
+        public bool IsDemoted(Guid sessionId, string providerId) =>
+            GetDemotionRank(sessionId, providerId) > 0;
+
+        private void PruneExpiredLocked(DateTimeOffset now)
+        {
+            List<Guid>? expired = null;
+            foreach (var (id, state) in _sessions)
+            {
+                if (now - state.LastTouched > sessionLifetime)
+                    (expired ??= []).Add(id);
+            }
+            if (expired is null) return;
+            foreach (var id in expired)
+                _sessions.Remove(id);
+        }
+
+        private void EvictOldestLocked()
+        {
+            Guid? oldestId = null;
+            var oldestTime = DateTimeOffset.MaxValue;
+            foreach (var (id, state) in _sessions)
+            {
+                if (state.LastTouched < oldestTime)
+                {
+                    oldestTime = state.LastTouched;
+                    oldestId = id;
+                }
+            }
+            if (oldestId is { } idToRemove)
+                _sessions.Remove(idToRemove);
+        }
+
+        private sealed class SessionState(DateTimeOffset now)
+        {
+            public DateTimeOffset LastTouched { get; set; } = now;
+            public int NextDemotionRank { get; set; }
+            public Dictionary<string, int> ConsecutiveMisses { get; } = new(StringComparer.Ordinal);
+            public Dictionary<string, int> DemotionRanks { get; } = new(StringComparer.Ordinal);
+        }
     }
 
     public override void Dispose()
