@@ -29,6 +29,18 @@ public sealed record PlaybackBackupProviderStat(
     long Errors);
 
 /// <summary>
+/// Per-provider fetch outcomes observed across all provider roles during one
+/// playback request or session, so pooled and backup-and-stats providers report
+/// rescues, missing articles, timeouts, and errors durably alongside bytes.
+/// </summary>
+public sealed record PlaybackProviderOutcomeStat(
+    string ProviderId,
+    long Rescued,
+    long Missing,
+    long Timeouts,
+    long Errors);
+
+/// <summary>
 /// One wall-clock interval where at least one upstream read belonging to the
 /// session was waiting. Concurrent waits are merged before these leave memory.
 /// </summary>
@@ -62,7 +74,8 @@ public sealed record PlaybackRequestDelta(
     double ReadAheadMeasuredMilliseconds,
     long? MinimumReadAheadBytes,
     IReadOnlyList<PlaybackBackupProviderStat> BackupProviders,
-    string? ErrorNote);
+    string? ErrorNote,
+    IReadOnlyList<PlaybackProviderOutcomeStat>? ProviderOutcomes = null);
 
 public sealed record PlaybackSessionTotals(
     int RequestCount,
@@ -101,7 +114,8 @@ public sealed record PlaybackSessionTotals(
     long? AverageReadAheadBytes,
     long? MinimumReadAheadBytes,
     IReadOnlyList<PlaybackBackupProviderStat> BackupProviders,
-    string? ErrorNote);
+    string? ErrorNote,
+    IReadOnlyList<PlaybackProviderOutcomeStat>? ProviderOutcomes = null);
 
 internal sealed record PlaybackDiagnosticSnapshot(
     Guid SessionId,
@@ -155,7 +169,8 @@ internal sealed record PlaybackMetricsSnapshot(
     int ZeroFilledSegments,
     long ZeroFilledBytes,
     int BodyStallRecoveries,
-    IReadOnlyList<PlaybackBackupProviderStat> BackupProviders)
+    IReadOnlyList<PlaybackBackupProviderStat> BackupProviders,
+    IReadOnlyList<PlaybackProviderOutcomeStat>? ProviderOutcomes = null)
 {
     public string BackupSummary =>
         BackupProviders.Count == 0

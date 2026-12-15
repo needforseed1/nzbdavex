@@ -1,3 +1,5 @@
+using NzbWebDAV.Database.Models.Metrics;
+
 namespace NzbWebDAV.Services;
 
 /// <summary>
@@ -9,6 +11,8 @@ internal sealed class PlaybackMetricsAccumulator
 {
     private readonly object _lock = new();
     private readonly Dictionary<string, BackupTotals> _backups =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, ProviderOutcomeTotals> _providerOutcomes =
         new(StringComparer.OrdinalIgnoreCase);
     private int _upstreamStalls;
     private long _maxUpstreamStallMs;
@@ -184,6 +188,34 @@ internal sealed class PlaybackMetricsAccumulator
         }
     }
 
+    public void RecordProviderOutcome(
+        string providerId,
+        SegmentFetch.FetchStatus status,
+        bool rescued)
+    {
+        if (string.IsNullOrWhiteSpace(providerId)) return;
+        if (status == SegmentFetch.FetchStatus.Ok && !rescued) return;
+        lock (_lock)
+        {
+            var totals = GetOrAddProviderOutcome(providerId);
+            switch (status)
+            {
+                case SegmentFetch.FetchStatus.Ok:
+                    totals.Rescued++;
+                    break;
+                case SegmentFetch.FetchStatus.Missing:
+                    totals.Missing++;
+                    break;
+                case SegmentFetch.FetchStatus.Timeout:
+                    totals.Timeouts++;
+                    break;
+                default:
+                    totals.Errors++;
+                    break;
+            }
+        }
+    }
+
     public void Fold(PlaybackRequestDelta delta)
     {
         lock (_lock)
@@ -212,6 +244,19 @@ internal sealed class PlaybackMetricsAccumulator
                 current.Missing += backup.Missing;
                 current.Timeouts += backup.Timeouts;
                 current.Errors += backup.Errors;
+            }
+
+            if (delta.ProviderOutcomes is not null)
+            {
+                foreach (var outcome in delta.ProviderOutcomes)
+                {
+                    if (string.IsNullOrWhiteSpace(outcome.ProviderId)) continue;
+                    var current = GetOrAddProviderOutcome(outcome.ProviderId);
+                    current.Rescued += outcome.Rescued;
+                    current.Missing += outcome.Missing;
+                    current.Timeouts += outcome.Timeouts;
+                    current.Errors += outcome.Errors;
+                }
             }
         }
     }
@@ -254,8 +299,34 @@ internal sealed class PlaybackMetricsAccumulator
                         x.Value.Errors))
                     .OrderByDescending(x => x.Rescued)
                     .ThenBy(x => x.Host, StringComparer.OrdinalIgnoreCase)
+                    .ToList(),
+                _providerOutcomes
+                    .Select(x => new PlaybackProviderOutcomeStat(
+                        x.Key,
+                        x.Value.Rescued,
+                        x.Value.Missing,
+                        x.Value.Timeouts,
+                        x.Value.Errors))
                     .ToList());
         }
+    }
+
+    private ProviderOutcomeTotals GetOrAddProviderOutcome(string providerId)
+    {
+        if (!_providerOutcomes.TryGetValue(providerId, out var totals))
+        {
+            totals = new ProviderOutcomeTotals();
+            _providerOutcomes[providerId] = totals;
+        }
+        return totals;
+    }
+
+    private sealed class ProviderOutcomeTotals
+    {
+        public long Rescued;
+        public long Missing;
+        public long Timeouts;
+        public long Errors;
     }
 
     private BackupTotals GetOrAddBackup(string providerId, string providerHost)

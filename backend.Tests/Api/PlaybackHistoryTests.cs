@@ -1294,6 +1294,120 @@ public class PlaybackHistoryTests
         Assert.Equal("error: segment 12 unavailable", errored.ErrorNote);
     }
 
+    [Fact]
+    public void MergeProviderOutcomes_AddsZeroDeliveryPrimaryAndPopulatesBackupAndStatsRescues()
+    {
+        var providers = new Dictionary<string, UsenetProviderConfig.ConnectionDetails>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["nh-1"] = Provider("nh-1", "news-eu.newshosting.com", "Newshosting", ProviderType.Pooled),
+            ["eweka-1"] = Provider("eweka-1", "news.eweka.nl", "Eweka", ProviderType.BackupAndStats),
+        };
+        var existing = new List<GetPlaybackSessionsResponse.ProviderDto>
+        {
+            new()
+            {
+                ProviderId = "eweka-1",
+                Host = "news.eweka.nl",
+                Nickname = "Eweka",
+                Segments = 148,
+                Bytes = 100_000_000,
+                Attempts = 0,
+                Rescued = 0,
+                Missing = 0,
+                Timeouts = 0,
+                Errors = 0,
+                IsBackup = true,
+            },
+        };
+        var outcomes = new Dictionary<string, PlaybackProviderOutcomeStat>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["nh-1"] = new PlaybackProviderOutcomeStat("nh-1", Rescued: 0, Missing: 314, Timeouts: 1, Errors: 0),
+            ["eweka-1"] = new PlaybackProviderOutcomeStat("eweka-1", Rescued: 148, Missing: 0, Timeouts: 0, Errors: 0),
+        };
+
+        var merged = PlaybackHistory.MergeProviderOutcomes(existing, outcomes, providers);
+
+        Assert.Equal(2, merged.Count);
+        var eweka = Assert.Single(merged, p => p.ProviderId == "eweka-1");
+        Assert.Equal(148, eweka.Segments);
+        Assert.Equal(148, eweka.Rescued);
+        Assert.True(eweka.IsBackup);
+
+        var newshosting = Assert.Single(merged, p => p.ProviderId == "nh-1");
+        Assert.Equal("Newshosting", newshosting.Nickname);
+        Assert.Equal(0, newshosting.Segments);
+        Assert.Equal(0, newshosting.Bytes);
+        Assert.Equal(314, newshosting.Missing);
+        Assert.Equal(1, newshosting.Timeouts);
+        Assert.False(newshosting.IsBackup);
+    }
+
+    [Fact]
+    public void SerializeProviderStats_PersistsAllRoleOutcomesIncludingZeroDeliveryPrimary()
+    {
+        var totals = new PlaybackSessionTotals(
+            RequestCount: 1,
+            FirstByteMs: 100,
+            MaxOffset: 1000,
+            UpstreamStalls: 0,
+            MaxUpstreamStallMs: 0,
+            TotalUpstreamStallMs: 0,
+            UpstreamWaitWallMs: 0,
+            MaxUpstreamWaitWallMs: 0,
+            UpstreamWaitWindows: [],
+            HeadOfLineStalls: 0,
+            TotalHeadOfLineStallMs: 0,
+            ActiveUpstreamWaits: 0,
+            DownstreamStalls: 0,
+            MaxDownstreamStallMs: 0,
+            TotalDownstreamStallMs: 0,
+            ActiveDownstreamWaits: 0,
+            FallbackRescues: 5,
+            ProviderRotations: 1,
+            FallbackBudgetExhaustions: 0,
+            CacheHits: 0,
+            CacheMisses: 5,
+            ConnectionPermitWaits: 0,
+            MaxConnectionPermitWaitMs: 0,
+            ProviderPoolWaits: 0,
+            MaxProviderPoolWaitMs: 0,
+            ZeroFilledSegments: 0,
+            ZeroFilledBytes: 0,
+            BodyStallRecoveries: 0,
+            AverageReadAheadBytes: null,
+            MinimumReadAheadBytes: null,
+            BackupProviders: [],
+            ErrorNote: null,
+            ProviderOutcomes:
+            [
+                new PlaybackProviderOutcomeStat("nh-1", Rescued: 0, Missing: 2, Timeouts: 0, Errors: 0),
+                new PlaybackProviderOutcomeStat("eweka-1", Rescued: 2, Missing: 0, Timeouts: 0, Errors: 0),
+            ]);
+
+        var json = PlaybackSessionRecorder.BuildProviderStatsJson(
+            new Dictionary<string, long> { ["eweka-1"] = 5 },
+            new Dictionary<string, long> { ["eweka-1"] = 3_500_000 },
+            totals);
+
+        var providers = new Dictionary<string, UsenetProviderConfig.ConnectionDetails>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["nh-1"] = Provider("nh-1", "news-eu.newshosting.com", "Newshosting", ProviderType.Pooled),
+            ["eweka-1"] = Provider("eweka-1", "news.eweka.nl", "Eweka", ProviderType.BackupAndStats),
+        };
+        var parsed = PlaybackHistory.BuildProviders(json, providers);
+
+        Assert.Equal(2, parsed.Count);
+        var eweka = Assert.Single(parsed, p => p.ProviderId == "eweka-1");
+        Assert.Equal(5, eweka.Segments);
+        Assert.Equal(2, eweka.Rescued);
+        Assert.True(eweka.IsBackup);
+
+        var newshosting = Assert.Single(parsed, p => p.ProviderId == "nh-1");
+        Assert.Equal(0, newshosting.Segments);
+        Assert.Equal(2, newshosting.Missing);
+        Assert.False(newshosting.IsBackup);
+    }
+
     private static GetPlaybackSessionsResponse.SessionDto Session(
         long startedAt,
         long endedAt,

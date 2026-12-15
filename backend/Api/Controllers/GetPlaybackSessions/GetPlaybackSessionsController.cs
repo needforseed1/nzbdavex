@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using NzbWebDAV.Config;
 using NzbWebDAV.Database;
 using NzbWebDAV.Database.Models.Metrics;
+using NzbWebDAV.Services;
 using NzbWebDAV.Services.Plex;
 
 namespace NzbWebDAV.Api.Controllers.GetPlaybackSessions;
@@ -83,6 +84,8 @@ public class GetPlaybackSessionsController(
         var plays = groupedPlays
             .Where(play => PlaybackHistory.MatchesFilter(play, filter))
             .ToList();
+        await BackfillProviderOutcomesFromFetchesAsync(metrics, plays, providersById, ct)
+            .ConfigureAwait(false);
         var plexStatus = plexMonitor.GetStatus();
 
         return Ok(new GetPlaybackSessionsResponse
@@ -236,6 +239,107 @@ public class GetPlaybackSessionsController(
         }
 
         return new ContentLookup(byDavItem, byHistoryItem);
+    }
+
+    /// <summary>
+    /// Backfills per-provider rescue/missing/timeout/error counts from retained
+    /// SegmentFetches for plays on this page, so historical rows recorded before
+    /// all-role ProviderOutcomes persistence still show complete provider stats.
+    /// </summary>
+    private static async Task BackfillProviderOutcomesFromFetchesAsync(
+        MetricsDbContext metrics,
+        IReadOnlyList<GetPlaybackSessionsResponse.PlayDto> plays,
+        IReadOnlyDictionary<string, UsenetProviderConfig.ConnectionDetails> providersById,
+        CancellationToken ct)
+    {
+        if (plays.Count == 0) return;
+
+        var sessionIds = new List<Guid>();
+        var minStartedAtMs = long.MaxValue;
+        foreach (var play in plays)
+        {
+            foreach (var session in play.Sessions)
+            {
+                if (Guid.TryParse(session.Id, out var sessionId))
+                    sessionIds.Add(sessionId);
+                if (session.StartedAtMs < minStartedAtMs)
+                    minStartedAtMs = session.StartedAtMs;
+            }
+        }
+        if (sessionIds.Count == 0) return;
+
+        var fetchWindowStart = Math.Max(0L, minStartedAtMs - 1_000);
+        var rows = await metrics.SegmentFetches.AsNoTracking()
+            .Where(x => x.At >= fetchWindowStart &&
+                        x.ReadSessionId.HasValue &&
+                        sessionIds.Contains(x.ReadSessionId.Value) &&
+                        (x.Status != SegmentFetch.FetchStatus.Ok || x.Retries > 0))
+            .GroupBy(x => new
+            {
+                SessionId = x.ReadSessionId!.Value,
+                x.Provider,
+                x.Status,
+                Rescued = x.Status == SegmentFetch.FetchStatus.Ok && x.Retries > 0,
+            })
+            .Select(g => new
+            {
+                g.Key.SessionId,
+                g.Key.Provider,
+                g.Key.Status,
+                g.Key.Rescued,
+                Count = g.LongCount(),
+            })
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+        if (rows.Count == 0) return;
+
+        var bySession = new Dictionary<Guid, Dictionary<string, (long Rescued, long Missing, long Timeouts, long Errors)>>();
+        foreach (var row in rows)
+        {
+            if (string.IsNullOrWhiteSpace(row.Provider)) continue;
+            if (!bySession.TryGetValue(row.SessionId, out var perProvider))
+            {
+                perProvider = new Dictionary<string, (long, long, long, long)>(StringComparer.OrdinalIgnoreCase);
+                bySession[row.SessionId] = perProvider;
+            }
+            var current = perProvider.GetValueOrDefault(row.Provider);
+            if (row.Rescued)
+                current.Rescued += row.Count;
+            else if (row.Status == SegmentFetch.FetchStatus.Missing)
+                current.Missing += row.Count;
+            else if (row.Status == SegmentFetch.FetchStatus.Timeout)
+                current.Timeouts += row.Count;
+            else if (row.Status != SegmentFetch.FetchStatus.Ok)
+                current.Errors += row.Count;
+            perProvider[row.Provider] = current;
+        }
+
+        foreach (var play in plays)
+        {
+            var playUpdated = false;
+            foreach (var session in play.Sessions)
+            {
+                if (!Guid.TryParse(session.Id, out var sessionId) ||
+                    !bySession.TryGetValue(sessionId, out var perProvider))
+                    continue;
+                var outcomes = perProvider.ToDictionary(
+                    kvp => kvp.Key,
+                    kvp => new PlaybackProviderOutcomeStat(
+                        kvp.Key, kvp.Value.Rescued, kvp.Value.Missing, kvp.Value.Timeouts, kvp.Value.Errors),
+                    StringComparer.OrdinalIgnoreCase);
+                var merged = PlaybackHistory.MergeProviderOutcomes(session.Providers, outcomes, providersById);
+                session.Providers.Clear();
+                session.Providers.AddRange(merged);
+                playUpdated = true;
+            }
+            if (playUpdated)
+            {
+                var mergedPlayProviders = PlaybackHistory.MergeProviders(
+                    play.Sessions.SelectMany(s => s.Providers));
+                play.Providers.Clear();
+                play.Providers.AddRange(mergedPlayProviders);
+            }
+        }
     }
 
     private static long ToUnixSeconds(DateTime value)

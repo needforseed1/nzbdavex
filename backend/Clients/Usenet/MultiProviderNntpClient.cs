@@ -1534,6 +1534,8 @@ public class MultiProviderNntpClient(
     private void RecordFetch(string host, SegmentFetch.FetchStatus status, long durationMs, int retries)
     {
         usageTracker.RecordPrepAttempt(host, status, durationMs);
+        PlaybackDiagnosticContext.Current?.RecordProviderOutcome(
+            host, status, rescued: status == SegmentFetch.FetchStatus.Ok && retries > 0);
         if (metricsWriter == null) return;
         metricsWriter.RecordFetch(new SegmentFetch
         {

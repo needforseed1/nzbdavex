@@ -1,3 +1,4 @@
+using NzbWebDAV.Database.Models.Metrics;
 using NzbWebDAV.Exceptions;
 using NzbWebDAV.Extensions;
 
@@ -242,6 +243,14 @@ internal sealed class PlaybackRequestDiagnostics
             elapsedMs);
     }
 
+    public void RecordProviderOutcome(
+        string providerId,
+        SegmentFetch.FetchStatus status,
+        bool rescued)
+    {
+        _metrics.RecordProviderOutcome(providerId, status, rescued);
+    }
+
     public void RecordFallbackRescue(
         string providerHost,
         string? segmentId,
@@ -414,7 +423,8 @@ internal sealed class PlaybackRequestDiagnostics
             readAhead.MeasuredMilliseconds,
             readAhead.MinimumBytes,
             metrics.BackupProviders,
-            exception is null ? null : Truncate($"{reason}: {exception.Message}", 500));
+            exception is null ? null : Truncate($"{reason}: {exception.Message}", 500),
+            metrics.ProviderOutcomes);
     }
 
     private static string Truncate(string value, int maxLength) =>

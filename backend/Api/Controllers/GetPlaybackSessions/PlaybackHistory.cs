@@ -286,6 +286,7 @@ public static class PlaybackHistory
             })
             .OrderByDescending(x => x.Segments)
             .ThenByDescending(x => x.Rescued)
+            .ThenByDescending(x => x.Missing + x.Timeouts + x.Errors)
             .ThenBy(x => x.Nickname ?? x.Host, StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
@@ -1045,7 +1046,51 @@ public static class PlaybackHistory
         return measured.Count == 0 ? null : measured.Min();
     }
 
-    private static List<ProviderDto> MergeProviders(IEnumerable<ProviderDto> providers) => providers
+    internal static List<ProviderDto> MergeProviderOutcomes(
+        IReadOnlyList<ProviderDto> existing,
+        IReadOnlyDictionary<string, PlaybackProviderOutcomeStat> outcomesByProvider,
+        IReadOnlyDictionary<string, UsenetProviderConfig.ConnectionDetails> providersById)
+    {
+        if (outcomesByProvider.Count == 0) return existing.ToList();
+
+        var existingById = existing
+            .GroupBy(x => x.ProviderId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        var providerIds = new HashSet<string>(existingById.Keys, StringComparer.OrdinalIgnoreCase);
+        providerIds.UnionWith(outcomesByProvider.Keys);
+
+        return providerIds
+            .Select(providerId =>
+            {
+                existingById.TryGetValue(providerId, out var current);
+                outcomesByProvider.TryGetValue(providerId, out var outcome);
+                providersById.TryGetValue(providerId, out var configured);
+                return new ProviderDto
+                {
+                    ProviderId = providerId,
+                    Host = current?.Host ?? configured?.Host ?? providerId,
+                    Nickname = current?.Nickname ?? configured?.Nickname,
+                    Segments = current?.Segments ?? 0,
+                    Bytes = current?.Bytes ?? 0,
+                    Attempts = current?.Attempts ?? 0,
+                    Rescued = Math.Max(current?.Rescued ?? 0, outcome?.Rescued ?? 0),
+                    Missing = Math.Max(current?.Missing ?? 0, outcome?.Missing ?? 0),
+                    Timeouts = Math.Max(current?.Timeouts ?? 0, outcome?.Timeouts ?? 0),
+                    Errors = Math.Max(current?.Errors ?? 0, outcome?.Errors ?? 0),
+                    IsBackup = (current?.IsBackup ?? false) ||
+                        configured?.Type is ProviderType.BackupAndStats
+                            or ProviderType.BackupOnly,
+                };
+            })
+            .OrderByDescending(x => x.Segments)
+            .ThenByDescending(x => x.Rescued)
+            .ThenByDescending(x => x.Missing + x.Timeouts + x.Errors)
+            .ThenBy(x => x.Nickname ?? x.Host, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    internal static List<ProviderDto> MergeProviders(IEnumerable<ProviderDto> providers) => providers
         .GroupBy(x => x.ProviderId, StringComparer.OrdinalIgnoreCase)
         .Select(group => new ProviderDto
         {
@@ -1063,6 +1108,7 @@ public static class PlaybackHistory
         })
         .OrderByDescending(x => x.Segments)
         .ThenByDescending(x => x.Rescued)
+        .ThenByDescending(x => x.Missing + x.Timeouts + x.Errors)
         .ThenBy(x => x.Nickname ?? x.Host, StringComparer.OrdinalIgnoreCase)
         .ToList();
 

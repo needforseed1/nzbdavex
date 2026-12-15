@@ -310,7 +310,8 @@ public class PlaybackSessionStats
                         : null,
                     _minimumReadAheadBytes,
                     metrics.BackupProviders,
-                    _errorNote);
+                    _errorNote,
+                    metrics.ProviderOutcomes);
             }
         }
 

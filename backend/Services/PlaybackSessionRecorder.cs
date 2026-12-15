@@ -127,13 +127,15 @@ public sealed class PlaybackSessionRecorder(
         PlaybackSessionTotals? totals)
     {
         var backups = totals?.BackupProviders ?? [];
-        if (segmentsByProvider.Count == 0 && bytesByProvider.Count == 0 && backups.Count == 0)
+        var outcomes = totals?.ProviderOutcomes ?? [];
+        if (segmentsByProvider.Count == 0 && bytesByProvider.Count == 0 && backups.Count == 0 && outcomes.Count == 0)
             return null;
 
         var providerIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         providerIds.UnionWith(segmentsByProvider.Keys);
         providerIds.UnionWith(bytesByProvider.Keys);
         providerIds.UnionWith(backups.Select(backup => backup.ProviderId));
+        providerIds.UnionWith(outcomes.Select(outcome => outcome.ProviderId));
 
         var stats = providerIds
             .Select(providerId =>
@@ -143,19 +145,25 @@ public sealed class PlaybackSessionRecorder(
                         item.ProviderId,
                         providerId,
                         StringComparison.OrdinalIgnoreCase));
+                var outcome = outcomes.FirstOrDefault(item =>
+                    string.Equals(
+                        item.ProviderId,
+                        providerId,
+                        StringComparison.OrdinalIgnoreCase));
                 return new PlaybackProviderStat(
                     providerId,
                     segmentsByProvider.GetValueOrDefault(providerId),
                     bytesByProvider.GetValueOrDefault(providerId),
                     backup?.Attempts ?? 0,
-                    backup?.Rescued ?? 0,
-                    backup?.Missing ?? 0,
-                    backup?.Timeouts ?? 0,
-                    backup?.Errors ?? 0,
+                    Math.Max(backup?.Rescued ?? 0, outcome?.Rescued ?? 0),
+                    Math.Max(backup?.Missing ?? 0, outcome?.Missing ?? 0),
+                    Math.Max(backup?.Timeouts ?? 0, outcome?.Timeouts ?? 0),
+                    Math.Max(backup?.Errors ?? 0, outcome?.Errors ?? 0),
                     backup is not null);
             })
             .OrderByDescending(stat => stat.Segments)
             .ThenByDescending(stat => stat.Rescued)
+            .ThenByDescending(stat => stat.Missing + stat.Timeouts + stat.Errors)
             .ThenBy(stat => stat.ProviderId, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
