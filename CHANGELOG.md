@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.10.0](https://github.com/needforseed1/nzbdavex/compare/v1.9.0...v1.10.0) (2026-12-15)
+
+### Improvements
+
+* **Queue**, **History**, and **Watchdog** are now merged into a single **Queue** table with a slide-over details drawer showing mounted files, stream links, live health status, recent reads, and watchdog attempts (with per-row deletion). Search and status filters now apply across all history pages, **All** is the default category filter, and `/watchdog` redirects to `/queue`.
+* Preparation and background health checks now promote backup providers that already carry a release, confirm missing articles across providers in parallel, retry stalled check batches on idle connections, and skip redundant RAR header probes when verified PAR2 hashes already match.
+* Stored media inside password-protected solid 7z archives now streams and seeks directly across volumes without full extraction, and 7z archives with unknown volume lengths resolve their boundaries before playback starts.
+* The optional AIOStreams integration adds a playback-cache overlay and reuses verified range targets within an active playback session to reduce repeated probe overhead.
+
+### Fixes
+
+* Pipelined playback now rotates off a primary provider after consecutive missing articles for the rest of that playback session and skips retrying the same missing provider, preventing repeated stalls when a release is available on backups.
+* Playback provider summary tables now include rescued, missing, timeout, and error counts across all provider roles—including primary providers that delivered zero articles—while direct and Plex attribution stays more accurate and conflicting first articles recover cleanly from alternate providers.
+* Imports now require playable video data, verify articles behind blocklisted archives, exclude PAR2 parity volumes from deobfuscation and probe confirmation, and validate RAR volume boundaries, split members, and PAR2 file descriptors more reliably. Legacy multipart file metadata is preserved on read.
+* Library health refreshes unlinked-file filtering, recognizes InfiniDysk mounts properly, and keeps the latest check details accurate on the **Health** page.
+* Provider health benchmarks now include backup-only providers.
+
 ## [1.9.0](https://github.com/needforseed1/nzbdavex/compare/v1.8.0...v1.9.0) (2026-12-11)
 
 ### Improvements
